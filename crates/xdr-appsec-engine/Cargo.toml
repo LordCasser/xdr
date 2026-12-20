@@ -1,0 +1,12 @@
+[package]
+name = "xdr-appsec-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust, zero-unsafe, deterministic multi-dialect lexer, bytecode scanner, and linear DFA application security engine (native + wasm32)"
+
+[dependencies]
+aho-corasick = { workspace = true }
+regex-automata = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

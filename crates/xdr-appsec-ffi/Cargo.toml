@@ -1,0 +1,51 @@
+[package]
+name = "xdr-appsec-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified cross-language RASP runtime, C-ABI/JNI/Node-API/Wasm bridge, DSSE policy manager, RUNTIME_CLASS_DUMP store, and standalone OTLP/JSONL transport"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["transport"]
+transport = [
+    "dep:arc-swap",
+    "dep:flate2",
+    "dep:http",
+    "dep:prost",
+    "dep:rustls",
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tonic",
+    "xdr-proto/client",
+    "xdr-proto/tls",
+]
+node-napi = []
+
+[dependencies]
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+xdr-appsec-engine = { workspace = true }
+xdr-proto = { path = "../xdr-proto", default-features = false }
+
+arc-swap = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }

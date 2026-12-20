@@ -1,0 +1,18 @@
+[package]
+name = "xdr-safepath"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XDR cross-platform TOCTOU-resistant safe file access primitives blocking symlink, reparse-point, and pseudo-fs traversal"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+uuid = { workspace = true }

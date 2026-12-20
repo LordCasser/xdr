@@ -1,0 +1,2144 @@
+//! Unified cross-language RASP runtime: lock-free policy engine, DSSE/TUF-lite policy lifecycle,
+//! workload circuit isolation, 60-second burst deduplication, OCSF event outbox, and dump store.
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeSet;
+use std::collections::{HashMap, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::{self, OpenOptions};
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{ErrorKind, Read};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use serde::{Deserialize, Serialize};
+use xdr_appsec_engine::{
+    AppSecPolicy, DecodedFrame, Engine, EvalResult, FrameKind, OCSF_CLASS_RASP_DETECTION,
+    RequestContext, SinkKind, VerdictAction, VerdictWire, WIRE_MAGIC, decode_frame,
+};
+use xdr_proto::{
+    ControlMode, DsseDoc, POLICY_KIND_APP, ResourceMeta, TrustRotationSummary, TrustState,
+    UpstreamMode, event_to_ocsf_jsonl, pb,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use xdr_proto::{RoleKey, RootTrust};
+
+use crate::dump_store::{DumpEntry, DumpStore};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::dump_store::write_file_atomic_0600;
+
+/// Maximum distinct `(rule_id, route, category)` keys tracked in the 60s burst-dedup ring.
+pub const MAX_DEDUP_KEYS: usize = 2048;
+/// Maximum queued events retained in the bounded in-process outbox before dropping oldest.
+pub const MAX_OUTBOX_EVENTS: usize = 4096;
+
+/// OCSF Inventory Info class UID used for idle keepalive events (`5001`).
+pub const OCSF_CLASS_INVENTORY_INFO: u32 = 5001;
+
+/// Host-injected wall-clock timestamp in Unix milliseconds (used by `wasm32` targets where
+/// `SystemTime::now()` is unavailable, and via `xdr_wasm_set_now_ms`).
+static INJECTED_NOW_MS: AtomicI64 = AtomicI64::new(0);
+
+/// Sets the host-injected wall-clock timestamp in Unix milliseconds (`<= 0` clears it).
+pub fn set_injected_now_ms(now_ms: i64) {
+    INJECTED_NOW_MS.store(now_ms.max(0), Ordering::Release);
+}
+
+/// Returns the host-injected wall-clock timestamp in Unix milliseconds (`0` when unset).
+pub fn injected_now_ms() -> i64 {
+    INJECTED_NOW_MS.load(Ordering::Acquire)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const DEDUP_WINDOW: Duration = Duration::from_secs(60);
+
+#[cfg(any(target_arch = "wasm32", test))]
+const WASM_DEDUP_WINDOW_MS: u64 = 60_000;
+#[cfg(any(target_arch = "wasm32", test))]
+const WASM_DEDUP_WINDOW_TICKS: u64 = 60_000;
+
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STATE_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Data sink mode for the embedded RASP runtime (`"none"` keeps events in the in-process outbox
+/// for explicit `pop_events_jsonl` draining).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RaspDataSink {
+    #[default]
+    None,
+    Jsonl,
+    OtlpHttp,
+    OtlpGrpc,
+}
+
+impl RaspDataSink {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "" | "none" => Ok(Self::None),
+            "jsonl" => Ok(Self::Jsonl),
+            "otlp-http" => Ok(Self::OtlpHttp),
+            "otlp-grpc" => Ok(Self::OtlpGrpc),
+            other => Err(format!(
+                "data_sink 仅支持 none、jsonl、otlp-http 或 otlp-grpc，收到：{other:?}"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Jsonl => "jsonl",
+            Self::OtlpHttp => "otlp-http",
+            Self::OtlpGrpc => "otlp-grpc",
+        }
+    }
+}
+
+/// JSON configuration accepted by `RaspRuntime::new` and all FFI/JNI/Node-API/Wasm `init` exports.
+///
+/// Every field implements `Default` via `#[serde(default)]` so `{}` initializes cleanly with
+/// [`AppSecPolicy::default_compatible()`] and zero background threads.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RaspConfig {
+    pub agent_id: String,
+    pub service_name: String,
+    pub service_version: String,
+    pub runtime_kind: String,
+    pub runtime_version: String,
+    pub hostname: String,
+    pub upstream_mode: String,
+    pub control_mode: String,
+    pub control_endpoint: String,
+    pub data_sink: String,
+    pub otlp_endpoint: String,
+    pub jsonl_path: String,
+    pub state_dir: String,
+    pub static_policy_dsse_path: String,
+    pub trust_state_json: String,
+    pub initial_policy_json: String,
+    pub allow_unsigned_local_policy: bool,
+    pub dump_dir: String,
+    pub tls_ca_cert_pem: String,
+    pub tls_client_cert_pem: String,
+    pub tls_client_key_pem: String,
+    /// Optional background flush interval in milliseconds (defaults to 250ms when 0).
+    pub flush_interval_ms: u64,
+    /// Optional control/static poll interval in milliseconds (defaults to 1000ms when 0).
+    pub poll_interval_ms: u64,
+    /// Optional idle keepalive interval in seconds (`0` reads `XDR_KEEPALIVE_INTERVAL_SECS`,
+    /// defaulting to `1800`s and failing closed on invalid values).
+    pub keepalive_interval_secs: u64,
+}
+
+impl RaspConfig {
+    /// Parses a JSON string into [`RaspConfig`] (empty/whitespace treated as `{}`).
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(trimmed).map_err(|e| format!("RaspConfig JSON 解析失败：{e}"))
+    }
+
+    pub(crate) fn resolved_data_sink(&self) -> Result<RaspDataSink, String> {
+        RaspDataSink::parse(&self.data_sink)
+    }
+
+    pub(crate) fn resolved_control_mode(&self) -> Result<ControlMode, String> {
+        let trimmed = self.control_mode.trim();
+        if trimmed.is_empty() {
+            Ok(ControlMode::Static)
+        } else {
+            ControlMode::parse(trimmed)
+        }
+    }
+
+    pub(crate) fn resolved_upstream_mode(&self) -> Result<UpstreamMode, String> {
+        UpstreamMode::from_optional_str(Some(&self.upstream_mode))
+    }
+
+    pub(crate) fn validate_tls_triple(&self) -> Result<(), String> {
+        let ca = !self.tls_ca_cert_pem.trim().is_empty();
+        let cert = !self.tls_client_cert_pem.trim().is_empty();
+        let key = !self.tls_client_key_pem.trim().is_empty();
+        if (ca || cert || key) && !(ca && cert && key) {
+            return Err(
+                "tls_ca_cert_pem / tls_client_cert_pem / tls_client_key_pem 必须同时配置"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Lock-free active engine wrapper (`ArcSwap` on native `transport` builds, `RwLock` on `wasm32`).
+#[cfg(feature = "transport")]
+struct ActiveEngine {
+    inner: arc_swap::ArcSwap<Engine>,
+}
+
+#[cfg(feature = "transport")]
+impl ActiveEngine {
+    fn new(engine: Engine) -> Self {
+        Self {
+            inner: arc_swap::ArcSwap::from_pointee(engine),
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> arc_swap::Guard<Arc<Engine>> {
+        self.inner.load()
+    }
+
+    fn store(&self, engine: Arc<Engine>) {
+        self.inner.store(engine);
+    }
+}
+
+#[cfg(not(feature = "transport"))]
+struct ActiveEngine {
+    inner: RwLock<Arc<Engine>>,
+}
+
+#[cfg(not(feature = "transport"))]
+impl ActiveEngine {
+    fn new(engine: Engine) -> Self {
+        Self {
+            inner: RwLock::new(Arc::new(engine)),
+        }
+    }
+
+    #[inline]
+    fn load(&self) -> Arc<Engine> {
+        Arc::clone(&self.inner.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn store(&self, engine: Arc<Engine>) {
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = engine;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DedupKey {
+    rule_id: String,
+    route: String,
+    category: String,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DedupStamp {
+    WallMs(u64),
+    Tick(u64),
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug)]
+struct WallClockDedupState {
+    window_start: DedupStamp,
+    suppressed: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug, Default)]
+struct WallClockDedupRing {
+    entries: HashMap<DedupKey, WallClockDedupState>,
+    order: VecDeque<DedupKey>,
+    logical_tick: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WallClockDedupRing {
+    fn record_at_ms(
+        &mut self,
+        rule_id: &str,
+        route: &str,
+        category: &str,
+        now_ms: u64,
+    ) -> DedupDecision {
+        let key = DedupKey {
+            rule_id: rule_id.to_string(),
+            route: route.to_string(),
+            category: category.to_string(),
+        };
+        let now_stamp = if now_ms > 0 {
+            DedupStamp::WallMs(now_ms)
+        } else {
+            self.logical_tick = self.logical_tick.saturating_add(1);
+            DedupStamp::Tick(self.logical_tick)
+        };
+
+        if let Some(state) = self.entries.get_mut(&key) {
+            let within_window = match (state.window_start, now_stamp) {
+                (DedupStamp::WallMs(start), DedupStamp::WallMs(now)) => {
+                    now.saturating_sub(start) < WASM_DEDUP_WINDOW_MS
+                }
+                (DedupStamp::Tick(start), DedupStamp::Tick(now)) => {
+                    now.saturating_sub(start) < WASM_DEDUP_WINDOW_TICKS
+                }
+                _ => false,
+            };
+            if within_window {
+                state.suppressed = state.suppressed.saturating_add(1);
+                return DedupDecision::Suppress;
+            }
+            let suppressed_prior = state.suppressed;
+            state.window_start = now_stamp;
+            state.suppressed = 0;
+            return DedupDecision::Emit { suppressed_prior };
+        }
+
+        while self.entries.len() >= MAX_DEDUP_KEYS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key.clone(),
+            WallClockDedupState {
+                window_start: now_stamp,
+                suppressed: 0,
+            },
+        );
+        self.order.push_back(key);
+        DedupDecision::Emit {
+            suppressed_prior: 0,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug)]
+struct DedupWindowState {
+    window_start: Instant,
+    suppressed: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DedupDecision {
+    Emit { suppressed_prior: u64 },
+    Suppress,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+struct DedupRing {
+    entries: HashMap<DedupKey, DedupWindowState>,
+    order: VecDeque<DedupKey>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug, Default)]
+struct DedupRing {
+    inner: WallClockDedupRing,
+}
+
+impl DedupRing {
+    fn record(&mut self, rule_id: &str, route: &str, category: &str) -> DedupDecision {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let key = DedupKey {
+                rule_id: rule_id.to_string(),
+                route: route.to_string(),
+                category: category.to_string(),
+            };
+            let now = Instant::now();
+            if let Some(state) = self.entries.get_mut(&key) {
+                if now.saturating_duration_since(state.window_start) < DEDUP_WINDOW {
+                    state.suppressed = state.suppressed.saturating_add(1);
+                    return DedupDecision::Suppress;
+                }
+                let suppressed_prior = state.suppressed;
+                state.window_start = now;
+                state.suppressed = 0;
+                return DedupDecision::Emit { suppressed_prior };
+            }
+
+            while self.entries.len() >= MAX_DEDUP_KEYS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+            self.entries.insert(
+                key.clone(),
+                DedupWindowState {
+                    window_start: now,
+                    suppressed: 0,
+                },
+            );
+            self.order.push_back(key);
+            DedupDecision::Emit {
+                suppressed_prior: 0,
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.inner
+                .record_at_ms(rule_id, route, category, now_unix_ms())
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn rewind_all_by(&mut self, delta: Duration) {
+        for state in self.entries.values_mut() {
+            if let Some(earlier) = state.window_start.checked_sub(delta) {
+                state.window_start = earlier;
+            }
+        }
+    }
+}
+
+/// Unified cross-language RASP runtime instance held behind opaque FFI/JNI/N-API/Wasm handles.
+pub struct RaspRuntime {
+    cfg: RaspConfig,
+    agent_id: RwLock<String>,
+    service_name: String,
+    service_version: String,
+    hostname: String,
+    upstream_mode: UpstreamMode,
+    engine: ActiveEngine,
+    applied_app_policy_version: AtomicU64,
+    workload_isolated: AtomicBool,
+    budget_exceeded_count: AtomicU64,
+    decode_error_count: AtomicU64,
+    total_evaluations: AtomicU64,
+    total_blocks: AtomicU64,
+    policy_tampered: AtomicBool,
+    dropped_events: AtomicU64,
+    last_data_event_ms: AtomicU64,
+    trust_state: Mutex<Option<TrustState>>,
+    policy_apply_lock: Mutex<()>,
+    dedup: Mutex<DedupRing>,
+    outbox: Mutex<VecDeque<pb::AgentEvent>>,
+    dump_store: Mutex<DumpStore>,
+    #[cfg(feature = "transport")]
+    transport: Mutex<Option<crate::transport::TransportHandle>>,
+}
+
+impl RaspRuntime {
+    /// Constructs a new [`RaspRuntime`] from JSON configuration bytes (empty defaults to `{}`).
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Arc<Self>, String> {
+        let text = core::str::from_utf8(raw)
+            .map_err(|_| "RaspConfig 不是有效的 UTF-8 文本".to_string())?;
+        Self::from_json_str(text)
+    }
+
+    /// Constructs a new [`RaspRuntime`] from a JSON configuration string.
+    pub fn from_json_str(raw: &str) -> Result<Arc<Self>, String> {
+        let cfg = RaspConfig::from_json_str(raw)?;
+        Self::new(cfg)
+    }
+
+    /// Constructs a new [`RaspRuntime`], performing strict config validation, boot-time persisted
+    /// DSSE re-verification (when `state_dir` is set), and optional background transport startup.
+    pub fn new(cfg: RaspConfig) -> Result<Arc<Self>, String> {
+        let _data_sink = cfg.resolved_data_sink()?;
+        let _control_mode = cfg.resolved_control_mode()?;
+        let upstream_mode = cfg.resolved_upstream_mode()?;
+        cfg.validate_tls_triple()?;
+        if cfg.keepalive_interval_secs > 0 {
+            xdr_proto::parse_keepalive_interval_secs(&cfg.keepalive_interval_secs.to_string())?;
+        }
+
+        let agent_id = if !cfg.agent_id.trim().is_empty() {
+            cfg.agent_id.trim().to_string()
+        } else {
+            default_agent_id()
+        };
+        let service_name = if !cfg.service_name.trim().is_empty() {
+            cfg.service_name.trim().to_string()
+        } else {
+            "xdr-rasp".to_string()
+        };
+        let service_version = if !cfg.service_version.trim().is_empty() {
+            cfg.service_version.trim().to_string()
+        } else {
+            env!("CARGO_PKG_VERSION").to_string()
+        };
+        let hostname = if !cfg.hostname.trim().is_empty() {
+            cfg.hostname.trim().to_string()
+        } else {
+            detect_hostname()
+        };
+
+        let trust_state = load_initial_trust_state(&cfg)?;
+
+        let initial_policy =
+            if cfg.allow_unsigned_local_policy && !cfg.initial_policy_json.trim().is_empty() {
+                AppSecPolicy::from_json_str(&cfg.initial_policy_json)?
+            } else {
+                AppSecPolicy::default_compatible()
+            };
+        let engine = Engine::new(initial_policy)?;
+
+        let dump_dir = if !cfg.dump_dir.trim().is_empty() {
+            Some(PathBuf::from(cfg.dump_dir.trim()))
+        } else {
+            None
+        };
+        let dump_store = DumpStore::new(dump_dir).with_tls_ca(Some(cfg.tls_ca_cert_pem.clone()));
+
+        let rt = Arc::new(Self {
+            cfg: cfg.clone(),
+            agent_id: RwLock::new(agent_id),
+            service_name,
+            service_version,
+            hostname,
+            upstream_mode,
+            engine: ActiveEngine::new(engine),
+            applied_app_policy_version: AtomicU64::new(0),
+            workload_isolated: AtomicBool::new(false),
+            budget_exceeded_count: AtomicU64::new(0),
+            decode_error_count: AtomicU64::new(0),
+            total_evaluations: AtomicU64::new(0),
+            total_blocks: AtomicU64::new(0),
+            policy_tampered: AtomicBool::new(false),
+            dropped_events: AtomicU64::new(0),
+            last_data_event_ms: AtomicU64::new(now_unix_ms()),
+            trust_state: Mutex::new(trust_state),
+            policy_apply_lock: Mutex::new(()),
+            dedup: Mutex::new(DedupRing::default()),
+            outbox: Mutex::new(VecDeque::with_capacity(64)),
+            dump_store: Mutex::new(dump_store),
+            #[cfg(feature = "transport")]
+            transport: Mutex::new(None),
+        });
+
+        // Boot-time mandatory DSSE re-verification of persisted `app-policy.dsse.json`.
+        #[cfg(not(target_arch = "wasm32"))]
+        rt.load_boot_persisted_policy();
+
+        // Optional initial load of static DSSE policy file if present at startup.
+        #[cfg(not(target_arch = "wasm32"))]
+        let _initial_static_fp = rt.load_boot_static_policy();
+
+        // Spawn lightweight background transport worker ONLY when configured.
+        #[cfg(feature = "transport")]
+        if crate::transport::should_spawn(&rt.cfg)? {
+            let handle =
+                crate::transport::spawn(Arc::downgrade(&rt), rt.cfg.clone(), _initial_static_fp)?;
+            *rt.transport.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+
+        Ok(rt)
+    }
+
+    /// Returns the runtime's immutable initial configuration.
+    pub fn config(&self) -> &RaspConfig {
+        &self.cfg
+    }
+
+    /// Returns the currently active `agent_id`.
+    pub fn agent_id(&self) -> String {
+        self.agent_id
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Updates `agent_id` (e.g. after control-plane enrollment).
+    pub fn set_agent_id(&self, new_id: &str) {
+        let trimmed = new_id.trim();
+        if !trimmed.is_empty() {
+            *self.agent_id.write().unwrap_or_else(|e| e.into_inner()) = trimmed.to_string();
+        }
+    }
+
+    /// Returns the currently applied signed application policy version.
+    pub fn applied_app_policy_version(&self) -> u64 {
+        self.applied_app_policy_version.load(Ordering::Acquire)
+    }
+
+    /// Returns the active [`xdr_appsec_engine::AppProtectionMode`] string (`observe_only` / `compatible` / `enforcing`).
+    pub fn app_protection_mode(&self) -> &'static str {
+        self.engine.load().policy().mode.as_str()
+    }
+
+    /// Returns whether workload circuit isolation (HTTP 503) is currently active.
+    pub fn is_workload_isolated(&self) -> bool {
+        self.workload_isolated.load(Ordering::Acquire)
+    }
+
+    /// Returns whether boot-time or static DSSE policy integrity tampering was detected.
+    pub fn is_policy_tampered(&self) -> bool {
+        self.policy_tampered.load(Ordering::Acquire)
+    }
+
+    /// Returns the cumulative count of malformed TLV frames rejected during `eval_tlv`.
+    pub fn decode_error_count(&self) -> u64 {
+        self.decode_error_count.load(Ordering::Relaxed)
+    }
+
+    /// Atomically enables or disables workload entrance circuit isolation (HTTP 503).
+    pub fn set_workload_isolation(&self, isolated: bool) {
+        self.workload_isolated.store(isolated, Ordering::Release);
+    }
+
+    /// Verifies a CNCF DSSE v1 signed `app_policy` bundle against `trust_override_json` (only
+    /// permitted for one-time initial trust bootstrap while `trust_state` is uninitialized) or the
+    /// runtime's pinned [`TrustState`], enforces strict monotonic version progression, atomically
+    /// swaps the compiled [`Engine`], and persists `app-policy.dsse.json` (`0600`) when `state_dir`
+    /// is configured.
+    pub fn apply_policy_dsse(
+        &self,
+        dsse_json: &str,
+        trust_override_json: Option<&str>,
+    ) -> Result<u64, String> {
+        let trimmed_override = trust_override_json.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_override.is_some()
+            && self
+                .trust_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        {
+            return Err(
+                "trust_override_json forbidden once trust_state is initialized".to_string(),
+            );
+        }
+
+        let doc = DsseDoc::from_json_str(dsse_json)?;
+        let env = doc.to_pb()?;
+        let override_trust = match trimmed_override {
+            Some(raw) => {
+                let ts: TrustState = serde_json::from_str(raw)
+                    .map_err(|e| format!("TrustState JSON 解析失败：{e}"))?;
+                ts.validate()?;
+                Some(ts)
+            }
+            None => None,
+        };
+        self.apply_policy_dsse_inner(&env, override_trust, true)
+    }
+
+    /// Verifies and applies a protobuf [`pb::DsseEnvelope`] policy bundle using only the runtime's
+    /// pinned [`TrustState`].
+    pub fn apply_policy_dsse_envelope(
+        &self,
+        env: &pb::DsseEnvelope,
+        persist: bool,
+    ) -> Result<u64, String> {
+        self.apply_policy_dsse_inner(env, None, persist)
+    }
+
+    /// Applies an inline `AppSecPolicy` JSON payload that has ALREADY been authenticated inside a
+    /// DSSE-verified OpenC2 command envelope (`ApplyAppPolicy` without separate `dsse_bundle`).
+    ///
+    /// Rejects unconditionally if an independent `policy_signer` is pinned in `trust_state`.
+    #[cfg(feature = "transport")]
+    pub(crate) fn apply_authenticated_inline_policy(
+        &self,
+        policy_json: &str,
+        policy_version: u64,
+    ) -> Result<u64, String> {
+        let _guard = self
+            .policy_apply_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self
+            .trust_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|ts| ts.policy_signer.is_some())
+        {
+            return Err(
+                "本机已委派独立 policy_signer，APPLY_APP_POLICY 必须附带独立签名的 dsse_bundle"
+                    .to_string(),
+            );
+        }
+        let current = self.applied_app_policy_version.load(Ordering::Acquire);
+        if policy_version == 0 || policy_version <= current {
+            return Err(format!(
+                "拒绝应用策略回滚或重复版本：收到版本 {policy_version}，当前已生效版本 {current}"
+            ));
+        }
+        let mut policy = AppSecPolicy::from_json_str(policy_json)?;
+        policy.version = policy_version;
+        let compiled = Arc::new(Engine::new(policy)?);
+        self.engine.store(compiled);
+        self.applied_app_policy_version
+            .store(policy_version, Ordering::Release);
+        self.policy_tampered.store(false, Ordering::Release);
+        Ok(policy_version)
+    }
+
+    fn apply_policy_dsse_inner(
+        &self,
+        env: &pb::DsseEnvelope,
+        trust_override: Option<TrustState>,
+        persist: bool,
+    ) -> Result<u64, String> {
+        let _guard = self
+            .policy_apply_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let effective_trust = {
+            let guard = self.trust_state.lock().unwrap_or_else(|e| e.into_inner());
+            match (&*guard, &trust_override) {
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "trust_override_json forbidden once trust_state is initialized".to_string(),
+                    );
+                }
+                (None, Some(ts)) => ts.clone(),
+                (Some(cur), None) => cur.clone(),
+                (None, None) => {
+                    return Err("缺少 TrustState，拒绝加载未验签应用策略".to_string());
+                }
+            }
+        };
+
+        let agent_id = self.agent_id();
+        let bundle = effective_trust.verify_policy_bundle(env, &agent_id, POLICY_KIND_APP)?;
+
+        let current = self.applied_app_policy_version.load(Ordering::Acquire);
+        if bundle.policy_version == 0 || bundle.policy_version <= current {
+            return Err(format!(
+                "拒绝应用策略回滚或重复版本：收到版本 {}，当前已生效版本 {current}",
+                bundle.policy_version
+            ));
+        }
+
+        let mut policy = AppSecPolicy::from_json_str(&bundle.raw_policy)?;
+        policy.version = bundle.policy_version;
+        let compiled = Arc::new(Engine::new(policy)?);
+
+        // Atomically commit initial bootstrap TrustState before publishing engine (re-checking
+        // against concurrent TOFU/trust initialization to eliminate TOCTOU races). Persist to
+        // disk FIRST and commit in-memory state ONLY on Ok(()).
+        if let Some(ts) = trust_override {
+            let mut guard = self.trust_state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Err(
+                    "trust_override_json forbidden once trust_state is initialized".to_string(),
+                );
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if persist {
+                self.persist_trust_state(&ts)?;
+            }
+            *guard = Some(ts);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if persist && !self.cfg.state_dir.trim().is_empty() {
+            let doc = DsseDoc::from_pb(env);
+            let serialized = doc.to_json_string()?;
+            let path = PathBuf::from(self.cfg.state_dir.trim()).join("app-policy.dsse.json");
+            write_file_atomic_0600(&path, serialized.as_bytes())?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = persist;
+
+        self.engine.store(compiled);
+        self.applied_app_policy_version
+            .store(bundle.policy_version, Ordering::Release);
+        self.policy_tampered.store(false, Ordering::Release);
+
+        Ok(bundle.policy_version)
+    }
+
+    /// Applies a DSSE-signed TUF-lite trust rotation or offline root recovery envelope using the
+    /// current system (or Wasm-injected) wall clock.
+    pub fn apply_trust_rotation_envelope(
+        &self,
+        env: &pb::DsseEnvelope,
+    ) -> Result<TrustRotationSummary, String> {
+        self.apply_trust_rotation_envelope_at(env, now_unix_secs())
+    }
+
+    /// Applies a DSSE-signed TUF-lite trust rotation or offline root recovery envelope validated
+    /// against an explicit Unix timestamp in seconds (used by Wasm clock-injection exports and
+    /// deterministic tests).
+    pub fn apply_trust_rotation_envelope_at(
+        &self,
+        env: &pb::DsseEnvelope,
+        now_unix: i64,
+    ) -> Result<TrustRotationSummary, String> {
+        let agent_id = self.agent_id();
+        let mut guard = self.trust_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = guard
+            .as_ref()
+            .ok_or_else(|| "本机未初始化 TrustState，无法执行信任轮换".to_string())?
+            .clone();
+        let summary = candidate.apply_rotation(env, &agent_id, now_unix)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.persist_trust_state(&candidate)?;
+        *guard = Some(candidate);
+        Ok(summary)
+    }
+
+    /// Parses and applies a DSSE JSON trust rotation or offline root recovery envelope validated
+    /// against an explicit Unix timestamp in seconds.
+    pub fn apply_trust_rotation_dsse_at(
+        &self,
+        dsse_json: &str,
+        now_unix: i64,
+    ) -> Result<TrustRotationSummary, String> {
+        let doc = DsseDoc::from_json_str(dsse_json)?;
+        let env = doc.to_pb()?;
+        self.apply_trust_rotation_envelope_at(&env, now_unix)
+    }
+
+    /// Pins a TOFU `command_signer` key if neither `RootTrust` nor `command_signer` is set.
+    #[cfg(feature = "transport")]
+    pub(crate) fn pin_tofu_command_signer_hex(&self, hex_key: &str) -> Result<bool, String> {
+        let pk = xdr_proto::dsse::decode_pubkey32(hex_key)?;
+        self.pin_tofu_command_signer_bytes(&pk)
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn pin_tofu_command_signer_bytes(&self, offered: &[u8]) -> Result<bool, String> {
+        let mut guard = self.trust_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidate = guard.clone().unwrap_or_default();
+        let changed = candidate.pin_tofu_command_signer(offered)?;
+        if changed {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.persist_trust_state(&candidate)?;
+            *guard = Some(candidate);
+        }
+        Ok(changed)
+    }
+
+    /// Clones the currently pinned [`TrustState`], if present.
+    pub fn trust_state_snapshot(&self) -> Option<TrustState> {
+        self.trust_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Evaluates a compact binary TLV frame (`XDRB`) and returns the fixed 64-byte [`VerdictWire`].
+    ///
+    /// When workload circuit isolation is active, malformed frames can NEVER bypass HTTP 503
+    /// isolation; otherwise malformed frames fail open cleanly (`Allow`) while incrementing
+    /// `decode_error_count`.
+    pub fn eval_tlv(&self, frame_bytes: &[u8]) -> [u8; 64] {
+        self.total_evaluations.fetch_add(1, Ordering::Relaxed);
+        let isolated = self.workload_isolated.load(Ordering::Acquire);
+
+        let decoded = match decode_frame(frame_bytes) {
+            Ok(frame) => frame,
+            Err(_) => {
+                self.decode_error_count.fetch_add(1, Ordering::Relaxed);
+                if isolated {
+                    let sink_cat = if is_check_entry_header(frame_bytes) {
+                        "http_entry"
+                    } else {
+                        "tlv_decode_error"
+                    };
+                    let result = EvalResult::circuit_isolated(0);
+                    self.total_blocks.fetch_add(1, Ordering::Relaxed);
+                    let mode = self.engine.load().policy().mode.as_str();
+                    self.maybe_enqueue_event(&result, None, sink_cat, None, mode);
+                    return VerdictWire::from_eval_result(&result).to_bytes();
+                }
+                return VerdictWire::from_eval_result(&EvalResult::allow(
+                    OCSF_CLASS_RASP_DETECTION,
+                    0,
+                ))
+                .to_bytes();
+            }
+        };
+
+        let (req_opt, sink_category, vm_runtime, has_active_request) = match &decoded {
+            DecodedFrame::CheckEntry { request, .. } => (Some(request), "http_entry", None, true),
+            DecodedFrame::EvalLexicalSink { request, sink, .. } => (
+                request.as_ref(),
+                sink_kind_label(sink.kind()),
+                None,
+                request.is_some(),
+            ),
+            DecodedFrame::ReportVmDetection {
+                request, report, ..
+            } => {
+                let cat = if report.category.is_empty() {
+                    "vm_runtime_detection"
+                } else {
+                    report.category.as_str()
+                };
+                let rt = if report.runtime.is_empty() {
+                    None
+                } else {
+                    Some(report.runtime.as_str())
+                };
+                (request.as_ref(), cat, rt, request.is_some())
+            }
+        };
+
+        if isolated && has_active_request {
+            let result = EvalResult::circuit_isolated(0);
+            self.total_blocks.fetch_add(1, Ordering::Relaxed);
+            let mode = self.engine.load().policy().mode.as_str();
+            self.maybe_enqueue_event(&result, req_opt, sink_category, vm_runtime, mode);
+            return VerdictWire::from_eval_result(&result).to_bytes();
+        }
+
+        let engine = self.engine.load();
+        let protection_mode = engine.policy().mode.as_str();
+        let result = match &decoded {
+            DecodedFrame::CheckEntry { request, .. } => engine.check_entry(request),
+            DecodedFrame::EvalLexicalSink { request, sink, .. } => {
+                engine.evaluate_sink(request.as_ref(), sink)
+            }
+            DecodedFrame::ReportVmDetection {
+                request, report, ..
+            } => engine.adjudicate_vm_report(request.as_ref(), report),
+        };
+
+        match result.action {
+            VerdictAction::FailOpenBudget => {
+                self.budget_exceeded_count.fetch_add(1, Ordering::Relaxed);
+            }
+            VerdictAction::BlockRequest => {
+                self.total_blocks.fetch_add(1, Ordering::Relaxed);
+                self.maybe_enqueue_event(
+                    &result,
+                    req_opt,
+                    sink_category,
+                    vm_runtime,
+                    protection_mode,
+                );
+            }
+            VerdictAction::AuditWouldBlock => {
+                self.maybe_enqueue_event(
+                    &result,
+                    req_opt,
+                    sink_category,
+                    vm_runtime,
+                    protection_mode,
+                );
+            }
+            VerdictAction::CircuitIsolated => {
+                self.total_blocks.fetch_add(1, Ordering::Relaxed);
+                self.maybe_enqueue_event(
+                    &result,
+                    req_opt,
+                    sink_category,
+                    vm_runtime,
+                    protection_mode,
+                );
+            }
+            VerdictAction::Allow => {}
+        }
+
+        VerdictWire::from_eval_result(&result).to_bytes()
+    }
+
+    /// Stages a runtime class/script bytecode dump in the bounded SHA-256 deduplicated store.
+    pub fn stage_class_dump(&self, label: &str, data: &[u8]) -> Result<String, String> {
+        self.dump_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stage(label, data)
+    }
+
+    /// Retrieves a cloned staged dump entry by its 64-char SHA-256 hex ID.
+    pub fn get_class_dump(&self, dump_id: &str) -> Option<DumpEntry> {
+        self.dump_store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dump_id)
+            .cloned()
+    }
+
+    /// Uploads a staged `RUNTIME_CLASS_DUMP` artifact to an out-of-band presigned `PUT` URL
+    /// without holding the dump store mutex across async network I/O.
+    #[cfg(feature = "transport")]
+    pub async fn upload_class_dump(
+        &self,
+        req: &pb::ArtifactRequest,
+    ) -> Result<pb::ArtifactReceipt, String> {
+        let id = req.artifact_id.trim();
+        let (entry, tls_ca) = {
+            let store = self.dump_store.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = store
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "未找到指定的运行时类字节码快照".to_string())?;
+            let ca = store.tls_ca_cert_pem().map(str::to_string);
+            (entry, ca)
+        };
+        crate::dump_store::upload_entry(&entry, req, tls_ca.as_deref()).await
+    }
+
+    /// Drains up to `max_events` from the in-process outbox and formats them as newline-separated
+    /// standard OCSF JSONL.
+    pub fn pop_events_jsonl(&self, max_events: usize) -> String {
+        if max_events == 0 {
+            return String::new();
+        }
+        let batch = self.drain_events(max_events);
+        if batch.is_empty() {
+            return String::new();
+        }
+        let meta = self.resource_meta();
+        let mut out = String::new();
+        for (idx, ev) in batch.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(&event_to_ocsf_jsonl(&meta, ev));
+        }
+        out
+    }
+
+    /// Drains up to `max_events` raw [`pb::AgentEvent`] entries from the bounded outbox.
+    pub fn drain_events(&self, max_events: usize) -> Vec<pb::AgentEvent> {
+        let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        let count = max_events.min(outbox.len());
+        outbox.drain(..count).collect()
+    }
+
+    /// Re-inserts failed export events at the front of the bounded outbox without exceeding capacity.
+    #[cfg(feature = "transport")]
+    pub(crate) fn requeue_events_front(&self, events: Vec<pb::AgentEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in events.into_iter().rev() {
+            if outbox.len() >= MAX_OUTBOX_EVENTS {
+                outbox.pop_back();
+                self.dropped_events.fetch_add(1, Ordering::Relaxed);
+            }
+            outbox.push_front(ev);
+        }
+    }
+
+    /// Returns OTLP/OCSF resource metadata describing this embedded RASP probe.
+    pub fn resource_meta(&self) -> ResourceMeta {
+        ResourceMeta {
+            agent_id: self.agent_id(),
+            hostname: self.hostname.clone(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            service_name: self.service_name.clone(),
+            service_version: self.service_version.clone(),
+            upstream_mode: self.upstream_mode.as_str().to_string(),
+            probe_layer: "application".to_string(),
+        }
+    }
+
+    /// Returns a JSON health snapshot suitable for control-plane heartbeats and local diagnostics.
+    pub fn health_json(&self) -> String {
+        let budget_exceeded = self.budget_exceeded_count.load(Ordering::Relaxed);
+        let decode_errors = self.decode_error_count.load(Ordering::Relaxed);
+        let tampered = self.policy_tampered.load(Ordering::Acquire);
+        let health_state = if budget_exceeded > 0 || tampered {
+            "degraded"
+        } else {
+            "active"
+        };
+        let (staged_dumps, staged_dump_bytes) = {
+            let store = self.dump_store.lock().unwrap_or_else(|e| e.into_inner());
+            (store.len(), store.total_bytes())
+        };
+        let (signer_key_epoch, root_trust_version) = self
+            .trust_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|ts| (ts.command_key_epoch(), ts.root_version()))
+            .unwrap_or((0, 0));
+        serde_json::json!({
+            "probeLayer": "application",
+            "serviceName": self.service_name,
+            "runtimeKind": self.cfg.runtime_kind,
+            "reportedUnixMs": now_unix_ms(),
+            "appliedAppPolicyVersion": self.applied_app_policy_version.load(Ordering::Acquire),
+            "appProtectionMode": self.app_protection_mode(),
+            "signerKeyEpoch": signer_key_epoch,
+            "rootTrustVersion": root_trust_version,
+            "workloadIsolated": self.workload_isolated.load(Ordering::Acquire),
+            "healthState": health_state,
+            "budgetExceededCount": budget_exceeded,
+            "decodeErrorCount": decode_errors,
+            "policyIntegrityTampered": tampered,
+            "totalEvaluations": self.total_evaluations.load(Ordering::Relaxed),
+            "totalBlocks": self.total_blocks.load(Ordering::Relaxed),
+            "stagedDumps": staged_dumps,
+            "stagedDumpBytes": staged_dump_bytes,
+        })
+        .to_string()
+    }
+
+    /// Stops the optional background transport worker (if running) and flushes pending events.
+    pub fn shutdown(&self) {
+        #[cfg(feature = "transport")]
+        {
+            let handle = self
+                .transport
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(h) = handle {
+                h.shutdown();
+            }
+        }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn rewind_dedup_window_for_test(&self, delta: Duration) {
+        self.dedup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rewind_all_by(delta);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn persist_trust_state(&self, ts: &TrustState) -> Result<(), String> {
+        let dir = self.cfg.state_dir.trim();
+        if dir.is_empty() {
+            return Ok(());
+        }
+        let json = serde_json::to_string_pretty(ts)
+            .map_err(|e| format!("TrustState JSON 序列化失败：{e}"))?;
+        let path = PathBuf::from(dir).join("trust-state.json");
+        write_file_atomic_0600(&path, json.as_bytes())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_boot_persisted_policy(&self) {
+        let dir = self.cfg.state_dir.trim();
+        if dir.is_empty() {
+            return;
+        }
+        let raw = match read_state_file_safe(Path::new(dir), "app-policy.dsse.json") {
+            Ok(Some(raw)) => raw,
+            Ok(None) => return,
+            Err(err) => {
+                self.policy_tampered.store(true, Ordering::Release);
+                self.push_integrity_tamper_event("boot_persisted_app_policy", &err);
+                return;
+            }
+        };
+        let res = DsseDoc::from_json_str(&raw)
+            .and_then(|doc| doc.to_pb())
+            .and_then(|env| self.apply_policy_dsse_inner(&env, None, false));
+        if let Err(err) = res {
+            self.policy_tampered.store(true, Ordering::Release);
+            self.push_integrity_tamper_event("boot_persisted_app_policy", &err);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_boot_static_policy(&self) -> Option<([u8; 32], u64)> {
+        let path_str = self.cfg.static_policy_dsse_path.trim();
+        if path_str.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(path_str);
+        if !path.exists() {
+            return None;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return None;
+        };
+        let fp = {
+            use sha2::{Digest, Sha256};
+            let sha: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
+            (sha, raw.len() as u64)
+        };
+        if raw.trim().is_empty() {
+            return Some(fp);
+        }
+        if let Err(err) = self.apply_policy_dsse(&raw, None)
+            && !err.contains("回滚或重复版本")
+        {
+            self.policy_tampered.store(true, Ordering::Release);
+            self.push_integrity_tamper_event("static_app_policy", &err);
+        }
+        Some(fp)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn push_integrity_tamper_event(&self, source: &str, reason: &str) {
+        let mut attributes = HashMap::new();
+        attributes.insert(
+            "rule_id".to_string(),
+            "policy.dsse_integrity_failed".to_string(),
+        );
+        attributes.insert("ioa_id".to_string(), "IOA-APP-POLICY-TAMPER".to_string());
+        attributes.insert(
+            "protection_mode".to_string(),
+            self.app_protection_mode().to_string(),
+        );
+        attributes.insert(
+            "enforcement_action".to_string(),
+            "fallback_default_compatible".to_string(),
+        );
+        attributes.insert("sink_category".to_string(), source.to_string());
+        if !self.cfg.runtime_kind.is_empty() {
+            attributes.insert("runtime_kind".to_string(), self.cfg.runtime_kind.clone());
+        }
+        attributes.insert("detail".to_string(), reason.to_string());
+
+        let raw_json = serde_json::json!({
+            "class_uid": OCSF_CLASS_RASP_DETECTION,
+            "activity_id": 2,
+            "severity_id": 5,
+            "message": reason,
+            "xdr_rasp": {
+                "rule_id": "policy.dsse_integrity_failed",
+                "ioa_id": "IOA-APP-POLICY-TAMPER",
+                "source": source,
+                "protection_mode": self.app_protection_mode(),
+                "enforcement_action": "fallback_default_compatible",
+            }
+        })
+        .to_string();
+
+        let ev = pb::AgentEvent {
+            agent_id: self.agent_id(),
+            ts_unix_ns: now_unix_ns(),
+            class_uid: OCSF_CLASS_RASP_DETECTION,
+            activity_id: 2,
+            priority: pb::EventPriority::Critical as i32,
+            raw_json,
+            attributes,
+            ..Default::default()
+        };
+        self.push_event(ev);
+    }
+
+    fn maybe_enqueue_event(
+        &self,
+        result: &EvalResult,
+        req: Option<&RequestContext>,
+        sink_category: &str,
+        vm_runtime: Option<&str>,
+        protection_mode: &str,
+    ) {
+        let route = req.map(RequestContext::effective_route).unwrap_or("");
+        let dedup_decision = self.dedup.lock().unwrap_or_else(|e| e.into_inner()).record(
+            &result.rule_id,
+            route,
+            &result.category,
+        );
+
+        let suppressed_count = match dedup_decision {
+            DedupDecision::Suppress => return,
+            DedupDecision::Emit { suppressed_prior } => suppressed_prior,
+        };
+
+        let runtime_kind = vm_runtime
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.cfg.runtime_kind.as_str());
+
+        let mut attributes = HashMap::with_capacity(16);
+        attributes.insert("rule_id".to_string(), result.rule_id.clone());
+        attributes.insert("ioa_id".to_string(), result.ioa_id.clone());
+        attributes.insert("protection_mode".to_string(), protection_mode.to_string());
+        attributes.insert(
+            "enforcement_action".to_string(),
+            result.enforcement_action.to_string(),
+        );
+        attributes.insert("sink_category".to_string(), sink_category.to_string());
+        attributes.insert("category".to_string(), result.category.clone());
+        attributes.insert("http_status".to_string(), result.http_status.to_string());
+        attributes.insert("suppressed_count".to_string(), suppressed_count.to_string());
+        if !runtime_kind.is_empty() {
+            attributes.insert("runtime_kind".to_string(), runtime_kind.to_string());
+        }
+        if !result.detail.is_empty() {
+            attributes.insert("detail".to_string(), result.detail.clone());
+        }
+        if !result.evidence.is_empty() {
+            attributes.insert("evidence".to_string(), result.evidence.clone());
+        }
+        if let Some(dump_id) = result.dump_id.as_deref().filter(|s| !s.is_empty()) {
+            attributes.insert("runtime_dump_id".to_string(), dump_id.to_string());
+        }
+
+        let mut trace_id = String::new();
+        let mut span_id = String::new();
+        let mut username = String::new();
+        let mut client_ip = String::new();
+        let mut http_method = String::new();
+        let mut http_path = String::new();
+        let mut request_id = String::new();
+
+        if let Some(r) = req {
+            trace_id = r.trace_id.clone();
+            span_id = r.span_id.clone();
+            username = r.user_id.clone();
+            client_ip = r.client_ip.clone();
+            http_method = r.method.clone();
+            http_path = r.path.clone();
+            request_id = r.request_id.clone();
+            if !r.client_ip.is_empty() {
+                attributes.insert("client_ip".to_string(), r.client_ip.clone());
+            }
+            if !r.method.is_empty() {
+                attributes.insert("http_method".to_string(), r.method.clone());
+            }
+            if !route.is_empty() {
+                attributes.insert("http_route".to_string(), route.to_string());
+            }
+            if !r.request_id.is_empty() {
+                attributes.insert("request_id".to_string(), r.request_id.clone());
+            }
+        }
+
+        let severity_id = if result.action.should_block() { 4 } else { 3 };
+        let status = if result.action.should_block() {
+            "blocked"
+        } else {
+            "audited"
+        };
+        let activity_id = if result.class_uid == OCSF_CLASS_RASP_DETECTION {
+            2
+        } else {
+            1
+        };
+
+        let raw_json = serde_json::json!({
+            "class_uid": result.class_uid,
+            "activity_id": activity_id,
+            "severity_id": severity_id,
+            "status": status,
+            "message": result.detail,
+            "finding_info": {
+                "uid": result.rule_id,
+                "title": result.ioa_id,
+                "types": [result.category],
+            },
+            "http_request": {
+                "http_method": http_method,
+                "path": http_path,
+                "route": route,
+                "client_ip": client_ip,
+                "request_id": request_id,
+            },
+            "app": {
+                "service_name": self.service_name,
+                "service_version": self.service_version,
+                "runtime_kind": runtime_kind,
+                "runtime_version": self.cfg.runtime_version,
+            },
+            "xdr_rasp": {
+                "rule_id": result.rule_id,
+                "ioa_id": result.ioa_id,
+                "protection_mode": protection_mode,
+                "enforcement_action": result.enforcement_action,
+                "sink_category": sink_category,
+                "http_status": result.http_status,
+                "evidence": result.evidence,
+                "runtime_dump_id": result.dump_id,
+                "suppressed_count": suppressed_count,
+            }
+        })
+        .to_string();
+
+        let ev = pb::AgentEvent {
+            agent_id: self.agent_id(),
+            ts_unix_ns: now_unix_ns(),
+            class_uid: result.class_uid,
+            activity_id,
+            priority: pb::EventPriority::Critical as i32,
+            username,
+            target_path: route.to_string(),
+            trace_id,
+            span_id,
+            raw_json,
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
+            attributes,
+            ..Default::default()
+        };
+
+        self.push_event(ev);
+    }
+
+    fn push_event(&self, ev: pb::AgentEvent) {
+        self.last_data_event_ms
+            .store(now_unix_ms(), Ordering::Release);
+        let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
+        if outbox.len() >= MAX_OUTBOX_EVENTS {
+            outbox.pop_front();
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+        outbox.push_back(ev);
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn last_data_event_ms(&self) -> u64 {
+        self.last_data_event_ms.load(Ordering::Acquire)
+    }
+
+    /// Enqueues a standard OCSF `5001` idle keepalive event (`xdr.keepalive = "true"`,
+    /// `xdr.event_kind = "keepalive"`).
+    #[cfg(feature = "transport")]
+    pub(crate) fn emit_keepalive_event(&self, keepalive_interval_secs: u64) {
+        let mut attributes = HashMap::with_capacity(6);
+        attributes.insert("xdr.probe_layer".to_string(), "application".to_string());
+        attributes.insert("xdr.keepalive".to_string(), "true".to_string());
+        attributes.insert("xdr.event_kind".to_string(), "keepalive".to_string());
+        if !self.cfg.runtime_kind.is_empty() {
+            attributes.insert("runtime_kind".to_string(), self.cfg.runtime_kind.clone());
+        }
+
+        let raw_json = serde_json::json!({
+            "class_uid": OCSF_CLASS_INVENTORY_INFO,
+            "activity_id": 2,
+            "keepalive": true,
+            "probe_layer": "application",
+            "keepalive_interval_secs": keepalive_interval_secs,
+            "app": {
+                "service_name": self.service_name,
+                "service_version": self.service_version,
+                "runtime_kind": self.cfg.runtime_kind,
+                "runtime_version": self.cfg.runtime_version,
+            },
+            "applied_app_policy_version": self.applied_app_policy_version.load(Ordering::Acquire),
+            "app_protection_mode": self.app_protection_mode(),
+            "workload_isolated": self.workload_isolated.load(Ordering::Acquire),
+        })
+        .to_string();
+
+        let ev = pb::AgentEvent {
+            agent_id: self.agent_id(),
+            ts_unix_ns: now_unix_ns(),
+            class_uid: OCSF_CLASS_INVENTORY_INFO,
+            activity_id: 2,
+            priority: pb::EventPriority::Standard as i32,
+            raw_json,
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
+            attributes,
+            ..Default::default()
+        };
+        self.push_event(ev);
+    }
+}
+
+impl Drop for RaspRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn is_check_entry_header(frame_bytes: &[u8]) -> bool {
+    frame_bytes.len() >= 6
+        && &frame_bytes[0..4] == WIRE_MAGIC
+        && frame_bytes[5] == FrameKind::CheckEntry.as_u8()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn roots_equivalent(a: &RootTrust, b: &RootTrust) -> bool {
+    if a.version != b.version
+        || a.threshold != b.threshold
+        || a.root_pubkeys.len() != b.root_pubkeys.len()
+    {
+        return false;
+    }
+    let set_a: BTreeSet<[u8; 32]> = a.root_pubkeys.iter().copied().collect();
+    let set_b: BTreeSet<[u8; 32]> = b.root_pubkeys.iter().copied().collect();
+    set_a == set_b
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reconcile_role_key(
+    role_label: &str,
+    cfg_role: Option<RoleKey>,
+    persisted_role: Option<RoleKey>,
+) -> Result<Option<RoleKey>, String> {
+    match (cfg_role, persisted_role) {
+        (None, None) => Ok(None),
+        (Some(c), None) => Ok(Some(c)),
+        (None, Some(p)) => Ok(Some(p)),
+        (Some(c), Some(p)) => {
+            if p.key_epoch > c.key_epoch {
+                if p.min_valid_key_epoch < c.min_valid_key_epoch {
+                    return Err(format!(
+                        "{role_label} 持久化状态与配置存在冲突撤销水位（persisted epoch={}/min={}, cfg epoch={}/min={}）",
+                        p.key_epoch, p.min_valid_key_epoch, c.key_epoch, c.min_valid_key_epoch
+                    ));
+                }
+                Ok(Some(p))
+            } else if c.key_epoch > p.key_epoch {
+                if c.min_valid_key_epoch < p.min_valid_key_epoch {
+                    return Err(format!(
+                        "{role_label} 配置与持久化状态存在冲突撤销水位（cfg epoch={}/min={}, persisted epoch={}/min={}）",
+                        c.key_epoch, c.min_valid_key_epoch, p.key_epoch, p.min_valid_key_epoch
+                    ));
+                }
+                Ok(Some(c))
+            } else {
+                if p.pubkey != c.pubkey {
+                    return Err(format!(
+                        "{role_label} 在相同 key_epoch={} 下存在冲突公钥，拒绝加载",
+                        p.key_epoch
+                    ));
+                }
+                Ok(Some(RoleKey {
+                    pubkey: p.pubkey,
+                    key_epoch: p.key_epoch,
+                    min_valid_key_epoch: p.min_valid_key_epoch.max(c.min_valid_key_epoch),
+                }))
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn reconcile_trust_states(
+    cfg_ts: TrustState,
+    persisted: TrustState,
+) -> Result<TrustState, String> {
+    let p_ver = persisted.root_version();
+    let c_ver = cfg_ts.root_version();
+    if p_ver > c_ver {
+        return Ok(persisted);
+    }
+    if c_ver > p_ver {
+        return Ok(cfg_ts);
+    }
+
+    // Equal root_version: reject conflicting RootTrust payloads and reconcile ALL role epochs.
+    let root = match (cfg_ts.root, persisted.root) {
+        (None, None) => None,
+        (Some(c_root), Some(p_root)) => {
+            if !roots_equivalent(&c_root, &p_root) {
+                return Err(format!(
+                    "RootTrust 在相同 root_version={p_ver} 下存在冲突配置（公钥集合或门限不一致），拒绝加载"
+                ));
+            }
+            Some(p_root)
+        }
+        // Unreachable when validated (root_version() >= 1 iff root.is_some()), fail closed.
+        _ => {
+            return Err("RootTrust 存在状态不一致，拒绝加载".to_string());
+        }
+    };
+
+    let merged = TrustState {
+        root,
+        command_signer: reconcile_role_key(
+            "command_signer",
+            cfg_ts.command_signer,
+            persisted.command_signer,
+        )?,
+        policy_signer: reconcile_role_key(
+            "policy_signer",
+            cfg_ts.policy_signer,
+            persisted.policy_signer,
+        )?,
+        release_signer: reconcile_role_key(
+            "release_signer",
+            cfg_ts.release_signer,
+            persisted.release_signer,
+        )?,
+    };
+    merged.validate()?;
+    Ok(merged)
+}
+
+/// Safely reads a persisted state file (`trust-state.json` / `app-policy.dsse.json`) inside
+/// `dir`, refusing symlinks (`O_NOFOLLOW`), non-regular files, and Unix UID mismatches.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_state_file_safe(dir: &Path, file_name: &str) -> Result<Option<String>, String> {
+    let dir_meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("检查状态目录 {} 失败：{e}", dir.display())),
+    };
+    if dir_meta.file_type().is_symlink() {
+        return Err(format!("拒绝使用符号链接状态目录：{}", dir.display()));
+    }
+    if !dir_meta.is_dir() {
+        return Err(format!("状态目录路径不是目录：{}", dir.display()));
+    }
+
+    #[cfg(unix)]
+    let euid = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+            .map_err(|e| {
+                format!(
+                    "安全打开状态目录 {} 失败（拒绝符号链接）：{e}",
+                    dir.display()
+                )
+            })?;
+        let dmeta = dir_fd
+            .metadata()
+            .map_err(|e| format!("读取状态目录 {} 元数据失败：{e}", dir.display()))?;
+        if !dmeta.is_dir() {
+            return Err(format!("状态目录路径 {} 不是目录", dir.display()));
+        }
+        // SAFETY: `geteuid` is thread-safe and has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if dmeta.uid() != euid {
+            return Err(format!(
+                "状态目录 {} 所有者 uid={} 与当前进程 euid={} 不一致",
+                dir.display(),
+                dmeta.uid(),
+                euid
+            ));
+        }
+        euid
+    };
+
+    let path = dir.join(file_name);
+    let file_lmeta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("检查状态文件 {} 失败：{e}", path.display())),
+    };
+    if file_lmeta.file_type().is_symlink() {
+        return Err(format!("拒绝读取符号链接状态文件：{}", path.display()));
+    }
+    if !file_lmeta.is_file() {
+        return Err(format!("状态文件 {} 不是普通文件", path.display()));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "安全打开状态文件 {} 失败（拒绝符号链接）：{e}",
+                path.display()
+            ));
+        }
+    };
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("读取状态文件 {} fstat 元数据失败：{e}", path.display()))?;
+    if !fmeta.is_file() {
+        return Err(format!("状态文件 {} 不是普通文件", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fmeta.uid() != euid {
+            return Err(format!(
+                "状态文件 {} 所有者 uid={} 与当前进程 euid={} 不一致",
+                path.display(),
+                fmeta.uid(),
+                euid
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    let limit = (MAX_STATE_FILE_BYTES as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取状态文件 {} 失败：{e}", path.display()))?;
+    if buf.len() > MAX_STATE_FILE_BYTES {
+        return Err(format!(
+            "状态文件 {} 超过最大允许大小（{} 字节）",
+            path.display(),
+            MAX_STATE_FILE_BYTES
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| format!("状态文件 {} 不是有效的 UTF-8 文本", path.display()))
+}
+
+fn load_initial_trust_state(cfg: &RaspConfig) -> Result<Option<TrustState>, String> {
+    let mut from_cfg: Option<TrustState> = None;
+    if !cfg.trust_state_json.trim().is_empty() {
+        let ts: TrustState = serde_json::from_str(cfg.trust_state_json.trim())
+            .map_err(|e| format!("trust_state_json 解析失败：{e}"))?;
+        ts.validate()?;
+        from_cfg = Some(ts);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if !cfg.state_dir.trim().is_empty()
+        && let Some(raw) =
+            read_state_file_safe(Path::new(cfg.state_dir.trim()), "trust-state.json")?
+    {
+        let persisted: TrustState =
+            serde_json::from_str(&raw).map_err(|e| format!("持久化信任状态 JSON 解析失败：{e}"))?;
+        persisted.validate()?;
+        return match from_cfg {
+            None => Ok(Some(persisted)),
+            Some(cfg_ts) => Ok(Some(reconcile_trust_states(cfg_ts, persisted)?)),
+        };
+    }
+
+    Ok(from_cfg)
+}
+
+fn default_agent_id() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("xdr-rasp-{}", std::process::id())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "xdr-rasp-wasm".to_string()
+    }
+}
+
+fn detect_hostname() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        #[cfg(unix)]
+        {
+            let mut buf = [0u8; 256];
+            // SAFETY: `gethostname` writes at most `buf.len()` bytes into valid stack buffer.
+            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+            if rc == 0 {
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                if let Ok(s) = core::str::from_utf8(&buf[..end])
+                    && !s.trim().is_empty()
+                {
+                    return s.trim().to_string();
+                }
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+pub(crate) fn now_unix_secs() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        INJECTED_NOW_MS.load(Ordering::Acquire) / 1_000
+    }
+}
+
+pub(crate) fn now_unix_ms() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        u64::try_from(INJECTED_NOW_MS.load(Ordering::Acquire)).unwrap_or(0)
+    }
+}
+
+fn now_unix_ns() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        INJECTED_NOW_MS
+            .load(Ordering::Acquire)
+            .saturating_mul(1_000_000)
+    }
+}
+
+fn sink_kind_label(kind: SinkKind) -> &'static str {
+    match kind {
+        SinkKind::Sql => "sql",
+        SinkKind::CommandExec => "command_exec",
+        SinkKind::FileAccess => "file_access",
+        SinkKind::SsrfConnect => "ssrf_connect",
+        SinkKind::JvmClassLoad => "jvm_class_load",
+        SinkKind::PythonPickle => "python_pickle",
+        SinkKind::DeserTarget => "deserialization",
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use xdr_appsec_engine::{SinkPayload, SqlDialect, encode_eval_frame};
+
+    #[test]
+    fn dedup_ring_suppresses_within_60s_and_reports_suppressed_count_after_window() {
+        let rt = RaspRuntime::from_json_str(r#"{"runtime_kind":"python"}"#).unwrap();
+
+        let req_a = RequestContext {
+            request_id: "req-1".into(),
+            trace_id: "0123456789abcdef0123456789abcdef".into(),
+            span_id: "0123456789abcdef".into(),
+            client_ip: "203.0.113.10".into(),
+            method: "GET".into(),
+            path: "/api/orders".into(),
+            route: "/api/orders".into(),
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let sink = SinkPayload::Sql {
+            dialect: SqlDialect::MySql,
+            query: "SELECT * FROM orders WHERE id = '1' OR '1'='1'".into(),
+            parameterized: false,
+        };
+        let frame_a = encode_eval_frame(Some(&req_a), &sink);
+
+        // First hit emits immediately with suppressed_count = 0.
+        let v1 = VerdictWire::from_bytes(&rt.eval_tlv(&frame_a)).unwrap();
+        assert_eq!(v1.action, VerdictAction::BlockRequest);
+
+        // Next 5 hits within 60s are still blocked, but telemetry is deduplicated.
+        for _ in 0..5 {
+            let v = VerdictWire::from_bytes(&rt.eval_tlv(&frame_a)).unwrap();
+            assert_eq!(v.action, VerdictAction::BlockRequest);
+        }
+
+        // Different route emits immediately in parallel.
+        let mut req_b = req_a.clone();
+        req_b.route = "/api/users".into();
+        let frame_b = encode_eval_frame(Some(&req_b), &sink);
+        let vb = VerdictWire::from_bytes(&rt.eval_tlv(&frame_b)).unwrap();
+        assert_eq!(vb.action, VerdictAction::BlockRequest);
+
+        let first_drain = rt.pop_events_jsonl(100);
+        let first_lines: Vec<&str> = first_drain.lines().collect();
+        assert_eq!(
+            first_lines.len(),
+            2,
+            "expected 1 event per distinct route, got: {first_drain}"
+        );
+        let ev0: serde_json::Value = serde_json::from_str(first_lines[0]).unwrap();
+        assert_eq!(ev0["xdr"]["attributes"]["suppressed_count"], "0");
+        assert_eq!(ev0["xdr"]["attributes"]["http_route"], "/api/orders");
+
+        // Rewind dedup clock past 60 seconds; next hit on route A must emit with suppressed_count = 5.
+        rt.rewind_dedup_window_for_test(Duration::from_secs(61));
+        let v_after = VerdictWire::from_bytes(&rt.eval_tlv(&frame_a)).unwrap();
+        assert_eq!(v_after.action, VerdictAction::BlockRequest);
+
+        let second_drain = rt.pop_events_jsonl(100);
+        let second_lines: Vec<&str> = second_drain.lines().collect();
+        assert_eq!(second_lines.len(), 1);
+        let ev_after: serde_json::Value = serde_json::from_str(second_lines[0]).unwrap();
+        assert_eq!(ev_after["xdr"]["attributes"]["suppressed_count"], "5");
+        assert_eq!(ev_after["xdr"]["attributes"]["http_route"], "/api/orders");
+    }
+
+    #[test]
+    fn dedup_ring_caps_distinct_keys_at_max_dedup_keys() {
+        let mut ring = DedupRing::default();
+        for i in 0..(MAX_DEDUP_KEYS + 256) {
+            let decision = ring.record("rule.sqli", &format!("/route/{i}"), "sqli");
+            assert_eq!(
+                decision,
+                DedupDecision::Emit {
+                    suppressed_prior: 0
+                }
+            );
+        }
+        assert_eq!(ring.entries.len(), MAX_DEDUP_KEYS);
+        assert_eq!(ring.order.len(), MAX_DEDUP_KEYS);
+    }
+
+    #[test]
+    fn rev_h13_wasm_dedup_ring_uses_injected_ms_60s_window_and_falls_back_when_zero() {
+        let mut ring = WallClockDedupRing::default();
+
+        // 1. With injected wall-clock timestamps (> 0), dedup enforces a real 60_000 ms window.
+        let t0: u64 = 1_700_000_000_000;
+        assert_eq!(
+            ring.record_at_ms("sql.token_escape", "/api/orders", "sql_injection", t0),
+            DedupDecision::Emit {
+                suppressed_prior: 0
+            }
+        );
+        assert_eq!(
+            ring.record_at_ms(
+                "sql.token_escape",
+                "/api/orders",
+                "sql_injection",
+                t0 + 10_000
+            ),
+            DedupDecision::Suppress
+        );
+        assert_eq!(
+            ring.record_at_ms(
+                "sql.token_escape",
+                "/api/orders",
+                "sql_injection",
+                t0 + 59_999
+            ),
+            DedupDecision::Suppress
+        );
+        // At exactly +60_000 ms, window expires and emits prior suppressed count (= 2).
+        assert_eq!(
+            ring.record_at_ms(
+                "sql.token_escape",
+                "/api/orders",
+                "sql_injection",
+                t0 + 60_000
+            ),
+            DedupDecision::Emit {
+                suppressed_prior: 2
+            }
+        );
+        // Subsequent hit within new window suppresses again.
+        assert_eq!(
+            ring.record_at_ms(
+                "sql.token_escape",
+                "/api/orders",
+                "sql_injection",
+                t0 + 61_000
+            ),
+            DedupDecision::Suppress
+        );
+
+        // 2. When now_ms == 0, falls back to monotonic tick counter, and seamlessly transitions
+        //    once host injects a non-zero wall-clock timestamp via `set_injected_now_ms`.
+        let mut fallback_ring = WallClockDedupRing::default();
+        assert_eq!(
+            fallback_ring.record_at_ms("rule.a", "/r", "cat", 0),
+            DedupDecision::Emit {
+                suppressed_prior: 0
+            }
+        );
+        assert_eq!(
+            fallback_ring.record_at_ms("rule.a", "/r", "cat", 0),
+            DedupDecision::Suppress
+        );
+        set_injected_now_ms(1_750_000_000_000);
+        let injected = u64::try_from(injected_now_ms()).unwrap_or(0);
+        assert_eq!(injected, 1_750_000_000_000);
+        assert_eq!(
+            fallback_ring.record_at_ms("rule.a", "/r", "cat", injected),
+            DedupDecision::Emit {
+                suppressed_prior: 1
+            }
+        );
+        assert_eq!(
+            fallback_ring.record_at_ms("rule.a", "/r", "cat", injected + 30_000),
+            DedupDecision::Suppress
+        );
+        assert_eq!(
+            fallback_ring.record_at_ms("rule.a", "/r", "cat", injected + 60_000),
+            DedupDecision::Emit {
+                suppressed_prior: 1
+            }
+        );
+        set_injected_now_ms(0);
+    }
+
+    #[test]
+    fn rev_h03_m02_resource_meta_probe_layer_and_health_json_trust_clock_fields() {
+        use ed25519_dalek::SigningKey;
+
+        let root_pk = SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let cmd_pk = SigningKey::from_bytes(&[9u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let trust = TrustState {
+            root: Some(RootTrust {
+                version: 3,
+                threshold: 1,
+                root_pubkeys: vec![root_pk],
+            }),
+            command_signer: Some(RoleKey {
+                pubkey: cmd_pk,
+                key_epoch: 5,
+                min_valid_key_epoch: 2,
+            }),
+            policy_signer: None,
+            release_signer: None,
+        };
+        let rt = RaspRuntime::new(RaspConfig {
+            agent_id: "rasp-meta-1".into(),
+            service_name: "checkout-api".into(),
+            runtime_kind: "jvm".into(),
+            trust_state_json: serde_json::to_string(&trust).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let meta = rt.resource_meta();
+        assert_eq!(meta.probe_layer, "application");
+
+        let health: serde_json::Value = serde_json::from_str(&rt.health_json()).unwrap();
+        assert_eq!(health["probeLayer"], "application");
+        assert!(health["reportedUnixMs"].as_u64().unwrap_or(0) > 1_600_000_000_000);
+        assert_eq!(health["signerKeyEpoch"], 5);
+        assert_eq!(health["rootTrustVersion"], 3);
+    }
+
+    #[test]
+    fn rev_m08_trust_state_persist_failure_rolls_back_in_memory_and_boot_refuses_symlinks() {
+        use ed25519_dalek::SigningKey;
+        use xdr_proto::{
+            DsseDoc, PolicyBundlePayload, TrustRole, TrustRotationMode, TrustRotationPayload,
+            trust::{seal_policy_bundle, seal_trust_rotation},
+        };
+
+        let seq = std::process::id();
+        let base = std::env::temp_dir().join(format!("xdr-runtime-rev-m08-{seq}"));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let root_sk = SigningKey::from_bytes(&[21u8; 32]);
+        let cmd1_sk = SigningKey::from_bytes(&[22u8; 32]);
+        let cmd2_sk = SigningKey::from_bytes(&[23u8; 32]);
+        let trust = TrustState {
+            root: Some(RootTrust {
+                version: 1,
+                threshold: 1,
+                root_pubkeys: vec![root_sk.verifying_key().to_bytes()],
+            }),
+            command_signer: Some(RoleKey {
+                pubkey: cmd1_sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            policy_signer: None,
+            release_signer: None,
+        };
+
+        // 1. Persisting rotation fails when state_dir is replaced by a regular file ->
+        //    in-memory trust_state MUST remain unchanged (epoch 1, cmd1_sk)!
+        let rot_dir = base.join("rot-state");
+        fs::create_dir_all(&rot_dir).unwrap();
+        let rt = RaspRuntime::new(RaspConfig {
+            agent_id: "rasp-m08-rot".into(),
+            state_dir: rot_dir.to_string_lossy().to_string(),
+            trust_state_json: serde_json::to_string(&trust).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Replace state_dir with a regular file so `persist_trust_state` fails deterministically
+        // regardless of process UID (works even under root in containers).
+        fs::remove_dir_all(&rot_dir).unwrap();
+        fs::write(&rot_dir, b"not-a-directory").unwrap();
+
+        let now = now_unix_secs();
+        let rot_payload = TrustRotationPayload {
+            mode: TrustRotationMode::OnlineRotate,
+            scope: "fleet".into(),
+            issued_unix: now - 5,
+            expires_unix: now + 300,
+            role: Some(TrustRole::Command),
+            prev_pubkey: Some(cmd1_sk.verifying_key().to_bytes()),
+            next_pubkey: Some(cmd2_sk.verifying_key().to_bytes()),
+            next_key_epoch: Some(2),
+            next_min_valid_key_epoch: Some(2),
+            next_root_version: None,
+            next_root: None,
+            command_signer: None,
+            policy_signer: None,
+            release_signer: None,
+            clear_policy_signer: false,
+            clear_release_signer: false,
+        };
+        let rot_env = seal_trust_rotation(&rot_payload, &[&cmd1_sk, &cmd2_sk]).unwrap();
+        assert!(rt.apply_trust_rotation_envelope_at(&rot_env, now).is_err());
+        let after = rt.trust_state_snapshot().unwrap();
+        assert_eq!(after.command_key_epoch(), 1);
+        assert_eq!(
+            after.command_signer.unwrap().pubkey,
+            cmd1_sk.verifying_key().to_bytes()
+        );
+
+        // 2. Bootstrap `trust_override_json` in `apply_policy_dsse` also rolls back on persist failure.
+        let boot_dir = base.join("boot-override");
+        fs::create_dir_all(&boot_dir).unwrap();
+        let rt_boot = RaspRuntime::new(RaspConfig {
+            agent_id: "rasp-m08-boot".into(),
+            state_dir: boot_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        fs::remove_dir_all(&boot_dir).unwrap();
+        fs::write(&boot_dir, b"not-a-directory").unwrap();
+
+        let pol = AppSecPolicy::default_compatible();
+        let bundle = PolicyBundlePayload {
+            scope: "fleet".into(),
+            policy_kind: POLICY_KIND_APP.into(),
+            policy_version: 2,
+            key_epoch: 1,
+            raw_policy: serde_json::to_string(&pol).unwrap(),
+        };
+        let pol_doc = DsseDoc::from_pb(&seal_policy_bundle(&bundle, &cmd1_sk).unwrap())
+            .to_json_string()
+            .unwrap();
+        assert!(
+            rt_boot
+                .apply_policy_dsse(&pol_doc, Some(&serde_json::to_string(&trust).unwrap()))
+                .is_err()
+        );
+        assert!(rt_boot.trust_state_snapshot().is_none());
+        assert_eq!(rt_boot.applied_app_policy_version(), 0);
+
+        // 3. On Unix, boot-time reads refuse symlinks for both trust-state.json and app-policy.dsse.json.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_trust = base.join("real-trust.json");
+            fs::write(&real_trust, serde_json::to_string(&trust).unwrap()).unwrap();
+            let sym_trust_dir = base.join("sym-trust");
+            fs::create_dir_all(&sym_trust_dir).unwrap();
+            symlink(&real_trust, sym_trust_dir.join("trust-state.json")).unwrap();
+            let err = RaspRuntime::new(RaspConfig {
+                agent_id: "rasp-sym-trust".into(),
+                state_dir: sym_trust_dir.to_string_lossy().to_string(),
+                ..Default::default()
+            })
+            .err()
+            .expect("symlink trust-state.json must be rejected at boot");
+            assert!(err.contains("符号链接"), "{err}");
+
+            let real_pol = base.join("real-policy.dsse.json");
+            fs::write(&real_pol, &pol_doc).unwrap();
+            let sym_pol_dir = base.join("sym-pol");
+            fs::create_dir_all(&sym_pol_dir).unwrap();
+            symlink(&real_pol, sym_pol_dir.join("app-policy.dsse.json")).unwrap();
+            let rt_sym_pol = RaspRuntime::new(RaspConfig {
+                agent_id: "rasp-sym-pol".into(),
+                state_dir: sym_pol_dir.to_string_lossy().to_string(),
+                trust_state_json: serde_json::to_string(&trust).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(rt_sym_pol.is_policy_tampered());
+            assert_eq!(rt_sym_pol.applied_app_policy_version(), 0);
+            let evs = rt_sym_pol.pop_events_jsonl(10);
+            assert!(evs.contains("policy.dsse_integrity_failed"), "{evs}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

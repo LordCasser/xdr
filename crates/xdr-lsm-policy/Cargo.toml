@@ -1,0 +1,21 @@
+[package]
+name = "xdr-lsm-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XDR declarative BPF-LSM policy model, anti-lockout static compiler, C/Rust kernel ABI, and stateful simulator"
+
+[features]
+default = []
+aya-pod = ["dep:aya"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+xdr-proto = { path = "../xdr-proto", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { version = "0.13", optional = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

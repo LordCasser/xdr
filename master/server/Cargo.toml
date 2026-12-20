@@ -1,0 +1,42 @@
+[package]
+name = "xdr-master"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "100% deterministic multi-tier XDR Master control plane, cascading watchdog, regional cross-host/cross-plane correlator, and FP reduction node"
+
+[[bin]]
+name = "xdr-master"
+path = "src/main.rs"
+
+[dependencies]
+arc-swap = { workspace = true }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
+gethostname = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+if-addrs = { workspace = true }
+prost = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+uuid = { workspace = true }
+xdr-appsec-engine = { workspace = true }
+xdr-lsm-policy = { workspace = true }
+xdr-netsec-engine = { workspace = true }
+xdr-proto = { path = "../../crates/xdr-proto", features = ["client", "server", "tls"] }
+xdr-safepath = { workspace = true }
+xdr-spool = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

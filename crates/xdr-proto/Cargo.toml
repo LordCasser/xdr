@@ -1,0 +1,62 @@
+[package]
+name = "xdr-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XDR open wire protocol (OTLP/OCSF + OpenC2), pure-Rust DSSE/TUF-lite trust engine, topology modes, and strict mTLS gRPC/HTTP connectors"
+
+[features]
+default = ["client", "server", "tls"]
+client = [
+    "dep:tonic",
+    "dep:tonic-prost",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:rustls",
+    "dep:tokio",
+    "dep:tokio-rustls",
+]
+server = ["dep:tonic", "dep:tonic-prost"]
+tls = ["client"]
+
+[dependencies]
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+uuid = { workspace = true }
+
+[build-dependencies]
+tonic-prost-build = { workspace = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.build-dependencies]
+protoc_bin = { package = "protoc-bin-vendored-macos-aarch_64", version = "3.2.0" }
+
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.build-dependencies]
+protoc_bin = { package = "protoc-bin-vendored-macos-x86_64", version = "3.2.0" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.build-dependencies]
+protoc_bin = { package = "protoc-bin-vendored-linux-x86_64", version = "3.2.0" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.build-dependencies]
+protoc_bin = { package = "protoc-bin-vendored-linux-aarch_64", version = "3.2.0" }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+protoc_bin = { package = "protoc-bin-vendored-win32", version = "3.2.0" }

@@ -1,0 +1,79 @@
+[package]
+name = "xdr-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XDR headless host-layer endpoint telemetry, CO-RE BPF-LSM enforcement, signed containment, and out-of-band forensics daemon"
+
+[[bin]]
+name = "xdr-agent"
+path = "src/main.rs"
+
+[features]
+# 默认精简安全配置：关闭裸远程命令执行（arbitrary-exec），Linux 侧默认走 netlink/轮询
+default = []
+# CO-RE C eBPF 遥测组（H1 Group T，Linux 4.18/5.4+ BTF 基线，无需 nightly 工具链）
+ebpf = ["dep:aya", "dep:bytes"]
+# 统一 CO-RE BPF-LSM 声明式策略、进程自保护与 IMA 内容阻断内核引擎
+lsm = ["dep:aya", "xdr-lsm-policy/aya-pod"]
+execblock = ["lsm"]
+# 显式开启任意远程 Shell/PowerShell 命令执行通道（运行期仍须通过 allowRemoteExec 配置二次放行）
+arbitrary-exec = []
+
+[dependencies]
+xdr-host-status-ipc = { workspace = true }
+xdr-lsm-policy = { workspace = true }
+xdr-proto = { workspace = true }
+xdr-safepath = { workspace = true }
+xdr-spool = { workspace = true }
+# 纯 Rust 压缩与密码学运行时栈（免外部 OpenSSL / zlib C 依赖）
+flate2 = { workspace = true }
+gethostname = { workspace = true }
+http = { workspace = true }
+if-addrs = { workspace = true }
+libc = { workspace = true }
+prost = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sysinfo = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-stream = { workspace = true }
+tonic = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = "1.4.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = { version = "0.13", features = ["async_tokio"], optional = true }
+bytes = { version = "1", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ferrisetw = "1"
+windows-sys = { version = "0.60", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_System_JobObjects",
+    "Win32_System_Rpc",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }

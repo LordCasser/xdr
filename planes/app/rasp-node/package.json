@@ -1,0 +1,32 @@
+{
+  "name": "@xdr/rasp-node",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-dependency Node.js 18-22+ ESM/CJS in-process RASP probe backed by the xdr-appsec Node-API v8 native addon",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "engines": {
+    "node": ">=18.19.0"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./register": "./src/register.mjs",
+    "./loader-hooks": "./src/loader-hooks.mjs",
+    "./bridge/tlv": "./src/bridge/tlv.mjs",
+    "./bridge/native": "./src/bridge/native.mjs",
+    "./context/async-scope": "./src/context/async_scope.mjs",
+    "./context/http-middleware": "./src/context/http_middleware.mjs",
+    "./sinks/sql": "./src/sinks_common/sql.mjs",
+    "./sinks/command": "./src/sinks_common/command.mjs",
+    "./sinks/filesystem": "./src/sinks_common/filesystem.mjs",
+    "./sinks/ssrf": "./src/sinks_common/ssrf.mjs",
+    "./detectors/prototype-pollution": "./src/detectors_vm/prototype_pollution.mjs",
+    "./detectors/vm-code": "./src/detectors_vm/vm_code.mjs",
+    "./detectors/memshell-middleware": "./src/detectors_vm/memshell_middleware.mjs"
+  },
+  "scripts": {
+    "build-addon": "node ./scripts/build-addon.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  }
+}

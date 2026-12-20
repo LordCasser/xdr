@@ -1,0 +1,26 @@
+[package]
+name = "xdr-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline zero-trust signing, TUF-lite key ceremony, and multi-plane policy pre-flight verification CLI for XDR"
+
+[[bin]]
+name = "xdr-ctl"
+path = "src/main.rs"
+
+[dependencies]
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+xdr-appsec-engine = { workspace = true }
+xdr-lsm-policy = { workspace = true }
+xdr-netsec-engine = { workspace = true }
+xdr-proto = { path = "../../crates/xdr-proto", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

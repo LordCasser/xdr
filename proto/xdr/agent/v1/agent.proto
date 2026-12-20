@@ -1,0 +1,311 @@
+// XDR agent <-> 开放控制面通信契约。
+// 数据面已全面切换至标准 CNCF OTLP v1（opentelemetry.proto.collector.logs.v1.LogsService）与 OCSF JSONL；
+// 本文件仅承载开放控制面 gRPC 服务、标准 DSSE v1 签名信封、内部响应指令模型与规范化 Spool 事件结构。
+syntax = "proto3";
+
+package xdr.agent.v1;
+
+option go_package = "xdr/pkg/proto/agent/v1;agentv1";
+
+service AgentService {
+  // agent 启动时注册，控制面颁发/找回 agent_id 与经 DSSE 签名的初始配置/策略/升级清单
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+  // 独立状态通道，不混入事件积压队列
+  rpc ReportHealth(HealthRequest) returns (HealthAck);
+  // 双向流：agent 主动连出保持长连接等待 DSSE 签名控制信封，执行完实时回传回执
+  rpc Commands(stream CommandResult) returns (stream DsseEnvelope);
+  // 独立回执确认：确认只代表终态结果已持久化，不授权重新执行动作
+  rpc ReportCommandResult(CommandResult) returns (CommandResultAck);
+  // 下载控制面分发的 agent 安装包（经已认证通道分块流式返回）
+  rpc DownloadAgent(DownloadRequest) returns (stream AgentChunk);
+}
+
+// CNCF DSSE v1 单条签名
+message DsseSignature {
+  string keyid = 1;
+  bytes sig = 2;
+}
+
+// CNCF DSSE v1 标准签名信封（PAE 预认证编码 + Ed25519）
+message DsseEnvelope {
+  string payload_type = 1;
+  bytes payload = 2;
+  repeated DsseSignature signatures = 3;
+}
+
+message DownloadRequest {
+  string platform = 1;    // 如 linux-amd64，取自 release-manifest DSSE 清单
+  string sha256 = 2;      // 期望的二进制 SHA-256；服务端版本不一致时拒绝拼装
+}
+
+message AgentChunk {
+  bytes data = 1;
+}
+
+// 三级事件投递与反压优先级
+enum EventPriority {
+  EVENT_PRIORITY_UNSPECIFIED = 0;
+  // 低优：周期折叠汇总（periodic）、高频采样网络/DNS 会话；内存与磁盘高水线下优先丢弃
+  EVENT_PRIORITY_LOW = 1;
+  // 常规：敏感文件与持久化变更、非平凡进程退出、资产与软件包盘点（含 SSH 公钥快照 class_uid=5001）
+  EVENT_PRIORITY_STANDARD = 2;
+  // 高危核心证据：登录认证与日志清空、反弹 Shell stdio_socket、内核模块加载、平台指令进程与进程启动；享有独立队列与 15% 磁盘缓存预留
+  EVENT_PRIORITY_CRITICAL = 3;
+}
+
+// 探针部署防护层级（主机 / 应用 / 网络 / 云原生 / 级联 Master）
+enum ProbeLayer {
+  PROBE_LAYER_UNSPECIFIED = 0;
+  PROBE_LAYER_HOST = 1;
+  PROBE_LAYER_APPLICATION = 2;
+  PROBE_LAYER_NETWORK = 3;
+  PROBE_LAYER_CLOUD = 4;
+  PROBE_LAYER_MASTER = 5;
+}
+
+// 按需取件数据源类别
+enum ArtifactSourceKind {
+  ARTIFACT_SOURCE_KIND_UNSPECIFIED = 0;
+  // 磁盘普通文件（强制经 safepath 防符号链接穿越与伪文件系统魔数校验）
+  ARTIFACT_SOURCE_KIND_FILE_PATH = 1;
+  // 存活进程当前可执行映像（先经 pid + process_guid + OS 创建时间核验，支持提取 /proc/<pid>/exe 指向的 memfd 或已删除二进制）
+  ARTIFACT_SOURCE_KIND_PROCESS_EXECUTABLE = 2;
+  // 容器文件系统内普通文件（经容器挂载命名空间 + safepath 校验提取）
+  ARTIFACT_SOURCE_KIND_CONTAINER_FILE = 3;
+  // 应用运行时捕获的动态类字节码 / 脚本快照（由应用层 RASP 运行时按 artifact_id 承接）
+  ARTIFACT_SOURCE_KIND_RUNTIME_CLASS_DUMP = 4;
+  // 网络层抓包缓冲 PCAP 证据切片（由网络防护面 planes/network 按 artifact_id 承接）
+  ARTIFACT_SOURCE_KIND_NETWORK_PCAP = 5;
+  // 网络层协议重组还原的文件样本（由网络防护面 planes/network 按 artifact_id 承接）
+  ARTIFACT_SOURCE_KIND_NETWORK_EXTRACTED_FILE = 6;
+}
+
+// 带外按需取件指令参数
+message ArtifactRequest {
+  ArtifactSourceKind source_kind = 1;
+  // FILE_PATH / CONTAINER_FILE 模式下的规范绝对路径
+  string path = 2;
+  // PROCESS_EXECUTABLE 模式下的目标 PID 与采集期分配的 process_guid
+  uint32 pid = 3;
+  string process_guid = 4;
+  // 对象存储（S3 / MinIO / OBS）预签名 HTTP/HTTPS PUT 上传地址；为空时仅执行端侧存在性与 SHA-256 核验
+  string upload_url = 5;
+  // 预签名要求附加的静态请求头（如 x-amz-server-side-encryption 等；严禁包含 CRLF 或覆盖 Host/Content-Length）
+  map<string, string> upload_headers = 6;
+  // 允许提取的原始文件最大字节数（0 表示使用默认上限 100 MiB，硬上限 4 GiB）
+  uint64 max_bytes = 7;
+  // 是否在流式上传前进行有界 gzip 压缩（回执中的 sha256 恒为原始未压缩内容的 SHA-256）
+  bool compress_gzip = 8;
+  // 可选已知样本原始 SHA-256（小写十六进制）：若端侧实测哈希与之完全一致，直接短路跳过网络上传
+  string expected_sha256 = 9;
+  // CONTAINER_FILE 模式下的目标容器标识
+  string container_id = 10;
+  // RUNTIME_CLASS_DUMP 模式下的应用运行时暂存样本标识
+  string artifact_id = 11;
+}
+
+// 带外按需取件执行回执元数据
+message ArtifactReceipt {
+  // 原始未压缩文件内容的 SHA-256（64 位小写十六进制）
+  string sha256 = 1;
+  // 原始未压缩字节数
+  uint64 raw_bytes = 2;
+  // 实际通过 HTTP PUT 发送的字节数（去重短路或纯校验时为 0）
+  uint64 uploaded_bytes = 3;
+  // 实际上传编码："identity" 或 "gzip"
+  string codec = 4;
+  // 对象存储返回的 HTTP 状态码（去重短路或未上传时为 0）
+  uint32 http_status = 5;
+  // 端侧核实的源标识（如解析后的 /memfd:payload (deleted) 或磁盘绝对路径）
+  string resolved_origin = 6;
+  // 是否因命中 expected_sha256 或空 upload_url 短路免传
+  bool deduplicated = 7;
+}
+
+// 解封自 DSSE OpenC2 信封后的规范内部执行指令模型（绝不直接作为未签名线级输入信任）
+message Command {
+  reserved 10, 11;
+
+  string id = 1;          // UUID，结果按此关联并幂等防重放
+  CommandKind kind = 2;
+  bool dry_run = 3;       // 保留字段号；端侧只执行真实已签名指令
+  // KILL_PROCESS 用：强制同时匹配 process_guid、pid 与进程创建时间
+  string process_guid = 4;
+  uint32 pid = 5;
+  // ISOLATE_HOST 用：隔离期间必须放行的控制端地址，为空一律拒绝执行防自锁
+  repeated string allow_endpoints = 6;
+  // EXEC 用：默认未开启 arbitrary-exec 编译特性与 allowRemoteExec 配置时直接拒绝
+  string cmd = 7;
+  uint32 timeout_ms = 8;
+  // BLOCK_NETWORK / QUARANTINE_FILE / DISABLE_ACCOUNT / ISOLATE_CONTAINER / BLOCK_EXECUTION 等单目标参数
+  string target = 9;
+  // FETCH_ARTIFACT 专用结构化取件参数
+  ArtifactRequest artifact = 12;
+  // APPLY_CONFIG 专用免断线热配置 JSON 与单调期望配置版本号
+  string config_json = 13;
+  uint64 config_version = 14;
+  // APPLY_POLICY 专用声明式内核 LSM 策略 JSON 与单调期望策略版本号
+  string policy_json = 15;
+  uint64 policy_version = 16;
+  // APPLY_CONFIG / APPLY_POLICY / APPLY_APP_POLICY / APPLY_NETWORK_POLICY / ROTATE_TRUST 原始 DSSE 信封（用于原样持久化或双层信任轮换校验）
+  DsseEnvelope dsse_bundle = 17;
+  // APPLY_APP_POLICY 专用声明式应用层 RASP 策略 JSON 与独立单调期望策略版本号
+  string app_policy_json = 18;
+  uint64 app_policy_version = 19;
+  // SET_WORKLOAD_ISOLATION 专用应用工作负载入口流量熔断开关（true=开启 HTTP 503 熔断，false=恢复放行）
+  bool workload_isolated = 20;
+  // APPLY_NETWORK_POLICY 专用声明式网络层策略 JSON 与独立单调期望策略版本号
+  string network_policy_json = 21;
+  uint64 network_policy_version = 22;
+}
+
+enum CommandKind {
+  COMMAND_KIND_UNSPECIFIED = 0;
+  KILL_PROCESS = 1;
+  ISOLATE_HOST = 2;
+  UNISOLATE_HOST = 3;
+  EXEC = 4;
+  BLOCK_NETWORK = 5;
+  UNBLOCK_NETWORK = 6;
+  QUARANTINE_FILE = 7;
+  RESTORE_FILE = 8;
+  DISABLE_ACCOUNT = 9;
+  ENABLE_ACCOUNT = 10;
+  ISOLATE_CONTAINER = 11;
+  UNISOLATE_CONTAINER = 12;
+  BLOCK_EXECUTION = 13;
+  UNBLOCK_EXECUTION = 14;
+  UNINSTALL_AGENT = 15;
+  // 带外预签名流式取件与存活进程映像提取
+  FETCH_ARTIFACT = 16;
+  // 免重连 Desired-State 热配置更新
+  APPLY_CONFIG = 17;
+  // 免重连零空窗内核 BPF-LSM 声明式安全策略热下发
+  APPLY_POLICY = 18;
+  // 双层 TUF-lite 在线双签轮换或离线冷根失陷恢复
+  ROTATE_TRUST = 19;
+  // 应用层防护策略独立单调版本轴热更新
+  APPLY_APP_POLICY = 20;
+  // 应用工作负载入口 HTTP 503 流量熔断隔离与解除
+  SET_WORKLOAD_ISOLATION = 21;
+  // 网络层防护策略独立单调版本轴热更新
+  APPLY_NETWORK_POLICY = 22;
+}
+
+message CommandResult {
+  string agent_id = 1;    // 首条消息用于认领指令流连接（command_id 为空）
+  string command_id = 2;
+  Status status = 3;
+  string detail = 4;
+  int32 exit_code = 5;
+  string stdout = 6;
+  string stderr = 7;
+  bool truncated = 8;
+  // FETCH_ARTIFACT 成功或部分校验时的结构化取证回执
+  ArtifactReceipt artifact = 9;
+  // APPLY_CONFIG 生效后的当前配置版本号
+  uint64 applied_config_version = 10;
+  // APPLY_POLICY 生效后的当前内核策略版本号与防护运行档位
+  uint64 applied_policy_version = 11;
+  string protection_mode = 12;
+  // APPLY_APP_POLICY 生效后的当前应用层策略版本号与防护档位
+  uint64 applied_app_policy_version = 13;
+  string app_protection_mode = 14;
+  // SET_WORKLOAD_ISOLATION 生效后的当前应用工作负载熔断状态
+  bool workload_isolated = 15;
+  // APPLY_NETWORK_POLICY 生效后的当前网络层策略版本号与抓包后端标识
+  uint64 applied_network_policy_version = 16;
+  string network_capture_backend = 17;
+
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    SUCCEEDED = 1;
+    FAILED = 2;
+    UNSUPPORTED = 3;
+  }
+}
+
+message CommandResultAck {
+  string command_id = 1;
+}
+
+message RegisterRequest {
+  string hostname = 1;
+  string os = 2;
+  repeated string ip_addrs = 3;
+  string agent_version = 4;
+  string arch = 5;
+  string binary_sha256 = 6;
+  // 分层探针部署层级（未设置时默认为 UNSPECIFIED，保持存量主机探针向后兼容）
+  ProbeLayer probe_layer = 7;
+  // 运行时类别，如 "linux"、"windows"、"python"、"golang"、"jvm"、"nodejs"
+  string runtime_kind = 8;
+  // 运行时版本（如 "3.12.4"、"21.0.3"、"20.17.0"、"go1.23.1"）
+  string runtime_version = 9;
+  // 应用服务名称（应用层探针必填，主机探针可留空）
+  string app_name = 10;
+  // 环境与服务键值标签（如 env、cluster、namespace）
+  map<string, string> labels = 11;
+}
+
+message RegisterResponse {
+  reserved 3, 4, 6;
+
+  string agent_id = 1;
+  // 本地 Spool 会话快照序列化字段（线级鉴权请走 config_bundle_dsse）
+  string config_json = 2;
+  // Ed25519 指令签名公钥（32 字节），仅用于未预置 RootTrust 时的首次纯 TOFU 钉扎
+  bytes command_signer = 5;
+  // 本地 Spool 会话快照配置单调版本号
+  uint64 config_version = 7;
+  // 本地会话快照或调试摘要策略字段（线级鉴权请走 policy_bundle_dsse）
+  string policy_json = 8;
+  uint64 policy_version = 9;
+  // 经 DSSE 签名的双层信任轮换/根恢复包（application/vnd.xdr.trust-rotation.v1+json）
+  DsseEnvelope trust_rotation_dsse = 10;
+  // 经 DSSE 签名的配置包（application/vnd.xdr.policy-bundle.v1+json, policy_kind = "agent_config"）
+  DsseEnvelope config_bundle_dsse = 11;
+  // 经 DSSE 签名的内核 LSM 策略包（application/vnd.xdr.policy-bundle.v1+json, policy_kind = "lsm_policy"）
+  DsseEnvelope policy_bundle_dsse = 12;
+  // 经 DSSE 签名的离线发布升级清单（application/vnd.xdr.release-manifest.v1+json）
+  DsseEnvelope release_manifest_dsse = 13;
+  // 经 DSSE 签名的应用层安全策略包（application/vnd.xdr.policy-bundle.v1+json, policy_kind = "app_policy"）
+  DsseEnvelope app_policy_bundle_dsse = 14;
+  // 应用工作负载当前入口熔断状态的只读提示字段（仅作信息展示/态势参考，非控制面变更依据；
+  // 任何控制面隔离状态变更均必须通过 DSSE 签名的 SET_WORKLOAD_ISOLATION 指令信封下发）
+  bool workload_isolated = 15;
+  // 经 DSSE 签名的网络层安全策略包（application/vnd.xdr.policy-bundle.v1+json, policy_kind = "network_policy"）
+  DsseEnvelope network_policy_bundle_dsse = 16;
+}
+
+// 内部采集与本地磁盘 Spool 规范事件结构（对外经 OTLP Logs 或 OCSF JSONL 导出）
+message AgentEvent {
+  string agent_id = 1;
+  int64 ts_unix_ns = 2;
+  uint32 class_uid = 3;            // OCSF class（1001=文件, 1005=内核模块, 1007=进程, 3002=认证, 4001=网络, 4003=DNS, 5001=资产, 5020=软件）
+  string process_guid = 4;
+  string username = 5;
+  string conn_tuple = 6;
+  string raw_json = 7;             // 完整归一化 OCSF 事件 JSON
+  string parent_process_guid = 8;
+  uint64 dropped_events = 9;
+  // 强类型信封路由元数据：本地分级队列与导出器无需解析 raw_json 即可完成分流与属性映射
+  uint32 activity_id = 10;
+  EventPriority priority = 11;
+  string target_path = 12;
+  map<string, string> attributes = 13;
+  // 跨主机与跨防护面因果缝合坐标
+  string nat_conn_tuple = 14;
+  string trace_id = 15;
+  string span_id = 16;
+  string session_uid = 17;
+  uint64 cgroup_id = 18;
+  // Corelight Community ID v1 跨主机/跨网络防护面流关联坐标（如 "1:LQU9qZlK+B5F3KDmev6m5PMibrg="）
+  string community_id = 19;
+}
+
+message HealthRequest {
+  string agent_id = 1;
+  string health_json = 2;
+}
+message HealthAck {}

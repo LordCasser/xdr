@@ -1,0 +1,31 @@
+[package]
+name = "xdr-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unprivileged desktop status tray for XDR host defense plane"
+
+[[bin]]
+name = "xdr-tray"
+path = "src/main.rs"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+xdr-host-status-ipc = { workspace = true }
+
+[dev-dependencies]
+xdr-host-status-ipc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+libc = { workspace = true }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

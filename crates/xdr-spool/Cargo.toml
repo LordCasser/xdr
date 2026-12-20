@@ -1,0 +1,22 @@
+[package]
+name = "xdr-spool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "XDR cross-plane priority event channels, 85%/15% reserved compressed disk spool, and clock-rollback-resistant receipt store"
+
+[dependencies]
+flate2 = { workspace = true }
+prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+xdr-proto = { path = "../xdr-proto", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem"] }

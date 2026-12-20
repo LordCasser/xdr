@@ -1,0 +1,44 @@
+schema: spec-driven
+
+context: |
+  XDR 四层分层 Monorepo（根虚拟 Cargo Workspace 共 13 个纯 Rust 成员 crate + 跨语言线级协议契约 + 双组纯 CO-RE C 内核引擎 + 四语言进程内 RASP，全仓采用与品牌无关的中性命名 `xdr` / `XDR_*`）：
+  - Tier 0 跨语言线级契约（proto/）：
+    * proto/opentelemetry/proto/{common,resource,logs,collector/logs}/v1/*.proto（标准 CNCF OTLP Logs v1）
+    * proto/xdr/agent/v1/agent.proto（package xdr.agent.v1，覆盖 HOST / APPLICATION / NETWORK / CLOUD / MASTER 五层级、APPLY_{APP,NETWORK}_POLICY、SET_WORKLOAD_ISOLATION、RUNTIME_CLASS_DUMP / NETWORK_PCAP / NETWORK_EXTRACTED_FILE 与 AgentEvent.community_id，供 Rust / Go / Java / Python / Node.js / C++ / Wasm 共同复用）
+  - Tier 1 跨面共享核心库（crates/，7 个纯 Rust 库，零守护进程或桌面 GUI 依赖）：
+    * crates/xdr-proto（内置 vendored protoc，client / server / tls 特性门控及零 ring/tokio/tonic 的 --no-default-features 纯 Rust 核心支持 wasm32-unknown-unknown；OTLP+OCSF 映射含规范 normalize_otlp_http_url / verify_otlp_http_export_response 与 ResourceMeta.probe_layer；OASIS OpenC2 与 REST DTO；自包含 Corelight Community ID v1；CNCF DSSE v1 ed25519-dalek verify_strict 与双层 TUF-lite MAX_ROOT_PUBKEYS=16；正交三模拓扑解析与共享严格 mTLS gRPC/HTTP 客户端含纯内存 with_pem_bytes）
+    * crates/xdr-spool（三级优先级双通道 priority、85%/15% 高危预留本地压缩磁盘缓存 Spool/XDRSPLV1、防时钟回拨幂等回执簿 Receipts 与原子持久化双层零信任状态 trust-state.json）
+    * crates/xdr-safepath（跨平台防 TOCTOU / 符号链接 / 重解析点 / 19 类 Linux 伪文件系统 & FUSE / Windows UNC 与设备命名空间、打开后句柄级身份复核 /proc/self/fd/<fd> + Unix (dev, ino) + Windows FileIndex 及容器 openat2(RESOLVE_IN_ROOT) 安全底座）
+    * crates/xdr-lsm-policy（声明式 LSM 策略模型含 matchArgs / memory_exec / cred_escalate / 双槽 LPM_TRIE & HASH 命名集合、防自锁静态编译器含 compile_with_protected_exes 与 merged-/usr/multiarch/正向作用域收敛、C/Rust 对齐 ABI 与 1:1 仿真器，可选 Linux aya-pod）
+    * crates/xdr-appsec-engine（#![forbid(unsafe_code)] 纯 Rust 应用检测内核：SQL/Shell/Path/Zip-Slip/Post-DNS SSRF、JVM 0xCAFEBABE .class、Python Pickle 与线性有界 DFA，native + wasm32-unknown-unknown 双目标）
+    * crates/xdr-appsec-ffi（统一跨语言 RASP 运行时底座：零 JSON 双向紧凑 TLV "XDRB"/"XDRV"、catch_unwind + 16 MiB 帧上限、C-ABI / 纯 Rust 零头文件 JNI / 类型标签 Node-API v8 / wasm32、64 MiB RUNTIME_CLASS_DUMP 取证暂存池与独立开放协议 OTLP/DSSE 传输）
+    * crates/xdr-netsec-engine（#![forbid(unsafe_code)] 纯 Rust 零拷贝网络入侵检测内核：严格校验和、max-3 层隧道剥离与 tunnel_domain 隔离 IpDefragPool、抗逃逸 TCP 重组与早截断门禁、单趟 SIMD + 256 KiB DFA + Fuel 字节码、Port-as-Hint L7 解析、全局 CarveBudget 文件提取、BSD-3-Clause JA4 + RFC 9001/9369 QUIC Initial + O(1) LRU Whisper/HyperVision，native + wasm32-unknown-unknown + linux-musl）
+  - Tier 2 端侧防护数据面（planes/，横向正交、彼此零运行期耦合）：
+    * planes/host/（已落地，3 个 Rust crate + 双组纯 CO-RE C + 部署脚本）：bpf/（正交双组纯 CO-RE C Dual BSD/GPL：H1 Linux 4.18+ 遥测 telemetry/xdr_telemetry.bpf.c + H2 Linux 5.17+ 可睡眠 TASK_STORAGE BPF-LSM lsm/xdr_lsm.bpf.c）、status-ipc/（xdr-host-status-ipc）、tray/（独立非特权桌面托盘 xdr-tray，独占 GUI/DBus）、agent/（纯后台特权守护进程 xdr-agent）与 deploy/
+    * planes/app/（已落地，四语言深度进程内 RASP，四段同构 context/ + sinks_common/ + detectors_vm/ + bridge/）：rasp-python、rasp-go（CGO_ENABLED=0 + wazero 解释器 + -toolexec 织入器）、rasp-java（OW2 ASM 9.7.1 + 纯 Rust JNI + Loom 并发安全）、rasp-node（ESM 虚拟模块包装 & CJS + Node-API v8）
+    * planes/network/（已落地，1 个 Rust crate）：ndr-sensor/（纯只读旁路守护进程 xdr-ndr-sensor，零主动发包/零内联抗 DoS 丢包，Linux AF_PACKET TPACKET_V3 单 RX 环内层对称分流 + 全平台 .pcap/.pcapng 离线 replay、85%/15% 高危钉扎 PcapRing + CarvedVault）
+    * 后续按需立项扩展（遵循零空壳原则）：planes/cloud/（容器与 Kubernetes 云原生运行时防护），以及独立边界 WAF、多轮有状态 AI/MCP 护栏与无侵入 TLS uprobe
+  - Tier 3 控制与汇聚面（master/，与 planes/ 对称，已落地，2 个 Rust crate，100% 确定性零 AI/LLM、#![forbid(unsafe_code)]）：
+    * master/ctl/（xdr-ctl）：离线零信任密钥仪式、三平面策略防自锁预检与原样字节联署工具
+    * master/server/（xdr-master）：四通道物理隔离与持久化 mTLS 身份绑定、零私钥加密预检与前向单调分环熔断、全表配额隔离跨机/跨面因果缝合与有界时序、确定性误报消减与 >=90% RegionalHoldBuffer 噪声折损、北向分层 xdr-spool 导出及多级隔离网域 A -> B -> C -> D 级联看门狗与反 SSRF 同域 ActiveBackChecker
+  - 正交三模拓扑与端到端零信任：XDR_UPSTREAM_MODE（direct | master）、XDR_CONTROL_MODE（grpc | https-json | static）、XDR_DATA_SINK（otlp-grpc | otlp-http | jsonl）完全正交解耦；无论直连或经多级 Master 中继，端侧均保持严格 mTLS 三件套门控与 CNCF DSSE v1 + 双层 TUF-lite（MAX_ROOT_PUBKEYS=16）零信任验签不降级。
+  - 双门禁独立只读对抗审查（Gate R1 + Gate R2）：所有 OpenSpec 立项变更须在提案后编码前（Gate R1）与实现后归档前（Gate R2）分别派遣独立只读审查子代理（禁用写工具，绝不自审跳过），修复确认有效的 CRITICAL/HIGH/MEDIUM 发现并补齐对抗回归测试后方可推进。
+  中文团队，规格一律使用中文书写（保留 RFC 2119 SHALL/MUST/SHALL NOT/MUST NOT 及 Scenario 的 WHEN/THEN/AND 关键词）。
+  openspec/ 是行为规格与架构设计的唯一权威：
+  - openspec/specs/<capability>/spec.md 定义外部可观察行为契约（WHAT/WHY）
+  - openspec/specs/<capability>/design.md 定义架构结构、安全不变量、关键决策、被拒方案与延期演进表（HOW）
+  仓库当前包含七个正交权威能力面：endpoint-telemetry、control-and-delivery、response-and-forensics、kernel-lsm-policy、app-runtime-protection、network-intrusion-detection、master-control-and-correlation。
+  线协议字段表与环境变量清单以 proto/** 和 docs/protocol.md 为唯一实现文档权威，design.md 只引用不重复抄写字段表。
+  历史归档目录仅供追溯，现存有效规格（openspec/specs/）与实现文档（docs/、AGENTS.md）禁止反向引用历史归档路径。
+
+rules:
+  proposal:
+    - 必须清晰说明 Why、What Changes、Capabilities（New/Modified）与 Impact，并附带 Coupled Surfaces Audit 逐项核对协议兼容性、安全签名边界、跨平台（Linux/Windows/Wasm）对称性、内核 BPF 验证器复杂度边界、许可证纯洁性与离线降级行为。
+    - 提案完稿后、编码前必须通过 Gate R1 独立只读对抗审查并合入全部有效修订。
+  specs:
+    - Requirement 必须使用 SHALL/MUST/SHALL NOT/MUST NOT 表述，禁止使用模糊的“应该/可以”。
+    - 每条 Requirement 至少包含一个 Scenario，使用 `#### Scenario: <标题>` 与 `- **WHEN**` / `- **THEN**`（可选 `- **AND**`）列表。
+    - spec.md 只写可验证行为契约，内部 Rust 结构体名或第三方 crate 选型放入 design.md。
+  design:
+    - design.md 开头必须声明为该 capability 的架构唯一权威，不得引用归档目录。
+    - 完整交代组件边界、核心安全不变量、关键架构决策、被拒方案表与延期演进表（ceiling / trigger / upgrade）。
