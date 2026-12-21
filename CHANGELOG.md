@@ -2,6 +2,22 @@
 
 本项目版本遵循 [Semantic Versioning 2.0.0](https://semver.org/) 及仓库发布规范 [docs/release.md](docs/release.md)（`0.y.z` 演进期内：100% 向后兼容的增量特性、Schema 扩充与安全加固递增 `PATCH`，不兼容变更或新增独立防护面递增 `MINOR`）。
 
+## [0.1.4] - 2026-12-21
+
+### Fixed
+- **根治 BPF-LSM `PROTECTED_INODES` 陈旧 Inode 复用导致同分区进程偶发 `-EPERM`**（`planes/host/bpf/`、`crates/xdr-lsm-policy`、`planes/host/agent`）：
+  - 在内核 `xdr_bpf_common.h` 新增扁平 CO-RE 字段 `u32 __i_nlink;` 与 `XDR_S_IFMT`/`XDR_S_IFDIR`（经双架构 `aya-obj` 匿名联合体 `4 -> 112` CO-RE 偏移重定位单测实证），将 `PROTECTED_INODES` 容量由 `512` 扩至 `1024`，并将 `lsm_inode_rename` 提升为必选挂点、在 `load_and_attach()` 装载阶段即初始化 `ACTIVE_CFG[0].agent_tgid`。
+  - 在 `lsm_inode_unlink` 与 `lsm_inode_rename` 中于 `previous != 0L` 之后、`MODE_DISABLED` 之前识别 `caller_tgid == cfg_snap.agent_tgid`：对全部 `bpf_probe_read_kernel` 严格判错 fail-closed；原子覆盖已受保护文件时 1 对 1 零空窗接力写入新 `old_ino`（遇 `-E2BIG` 且旧目标可删时先删旧槽位再重试，绝不将普通 `Spool` `.batch` 塞入 Map），并在目标非目录且 `__i_nlink <= 1` 时于 VFS 持锁期早于文件系统释放前摘除旧 `(s_dev, ino)`（保留自升级 `hard_link` `.prev` 的 `__i_nlink == 2`）；Tier 1 `PolicySimulator` 同步 1:1 镜像并在非 Agent `rename` 同步校验 `source_inode` 与 `target_inode`。
+  - 在用户态 `planes/host/agent` 引入进程级 `SELF_DEFENSE_FS_LOCK`（严格全局锁序 `SELF_DEFENSE_FS_LOCK -> engine_lock()`）串行化受保护状态文件变更与 `refresh_protected_inodes` 彻底消除并发 zombie inode 重入；将动态回执枚举（上限提升至 `256`）移入写锁内实时展开；改用 `O_PATH | O_NOFOLLOW` + `fstat` 且仅登记内核 `kernel_s_dev`（移除污染匿名超块命名空间的 glibc `raw_dev` 双写，遇 `-E2BIG` 先删旧键再重试）；将 `isolation.nft` 与 `netblock.nft` 纳入自保护清单并加固为 `O_NOFOLLOW` + 唯一 `create_new` 原子写入；将刷新前置至 `BANK_SWAP_QUIESCE` 50ms 休眠前，并通过 `spawn_blocking` 异步刷新接口覆盖全部 `save_session`、`save_trust_state`、`run_static_mode`、`record_safety_rejection`、`receipts.{reserve,finish,pending,acknowledge,reject}`、`IsolateHost`/`UnisolateHost`、`BlockNetwork`/`UnblockNetwork` 与 `upgrade::replace` 路径。
+
+### Added
+- **主机非阻塞 `Health.hostIsolated` 与 `xdr-master` 管理通路探针确认隔离态透出**（`planes/host/agent`、`master/server`）：
+  - 主机探针新增 `respond::host_isolation_state() -> Option<bool>`（Linux `TableState::Unknown` 与 Windows WFP 打开失败返回 `None` 保留上次已知态绝不误清），在 `Health` 快照以单调 `generation` 防 ABA、单飞节流非阻塞方式增量上报 `"hostIsolated": bool`（启动恢复隔离后与 `IsolateHost`/`UnisolateHost` 后于终态回执落盘/回传前立即刷新，`None`/超时后不错误节流重试，并由本机 `status.rs` 只读 IPC 统一复用）。
+  - `xdr-master` 在 `ProbeRecord`（`GET /v1/admin/fleet`）与多级级联 `SubtreeNodeSummary` / `SubtreeRouteEntry`（`GET /v1/admin/routes`）新增向后兼容 `#[serde(default)]` 字段 `isolated`、`workload_isolated`、`host_isolated` 与 `isolation_reported`：经统一 `normalize_layer_isolation` 严格按已认证 `probe_layer` 门控（仅 `APPLICATION`/`HOST` 允许置位，`MASTER`/`NETWORK`/`CLOUD`/`UNSPECIFIED` 恒 fail-closed 为 `false`，跨层重注清零）；`RolloutManager::record_receipt` 增加 `terminal_receipt.is_some()` 幂等防覆写、持久化严格单调派发序 `last_dispatch_order` 与有界每探针隔离水位 `last_isolation_cmd_order`（`<= 8,192`），抵御同毫秒突发、NTP 时钟回拨、控制面重启与 `Health`/`SubtreeNodeSummary` 跃迁后的迟到旧回执回滚，并在释放 `rollout` 锁后按 `fleet -> cascade` 锁序同步直连与 3+ 级下游路由。
+
+### Security
+- **Round 14 双门禁独立只读对抗审查全量闭环**：完成 Gate R1（10/10）与 Gate R2（10/10，含 Linux 静态编译检查）共 **20 项**发现修复并补齐 `aya-obj` 匿名联合体 CO-RE、并发压测与 3 级级联对抗回归测试。
+
 ## [0.1.3] - 2026-12-21
 
 ### Added

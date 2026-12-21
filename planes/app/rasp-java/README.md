@@ -25,6 +25,6 @@ mvn test
 ```bash
 java \
   -Dxdr.rasp.lib=/path/to/libxdr_appsec_ffi.so \
-  -javaagent:rasp-agent/target/rasp-agent-0.1.3.jar=spyJar=rasp-bootstrap-spy/target/rasp-bootstrap-spy-0.1.3.jar \
+  -javaagent:rasp-agent/target/rasp-agent-0.1.4.jar=spyJar=rasp-bootstrap-spy/target/rasp-bootstrap-spy-0.1.4.jar \
   -jar app.jar
 ```

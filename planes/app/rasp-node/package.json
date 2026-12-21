@@ -1,6 +1,6 @@
 {
   "name": "@xdr/rasp-node",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Zero-dependency Node.js 18-22+ ESM/CJS in-process RASP probe backed by the xdr-appsec Node-API v8 native addon",
   "license": "Apache-2.0",
