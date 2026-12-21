@@ -72,7 +72,7 @@ from xdr_rasp.sinks_common import (
     wrap_connection,
 )
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 __all__ = [
     "ASGIRaspMiddleware",

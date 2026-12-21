@@ -2,6 +2,20 @@
 
 本项目版本遵循 [Semantic Versioning 2.0.0](https://semver.org/) 及仓库发布规范 [docs/release.md](docs/release.md)（`0.y.z` 演进期内：100% 向后兼容的增量特性、Schema 扩充与安全加固递增 `PATCH`，不兼容变更或新增独立防护面递增 `MINOR`）。
 
+## [0.1.2] - 2026-12-21
+
+### Fixed
+- **统一跨层 OpenC2 `command_id` 规范小写非零 UUID 契约**（`crates/xdr-proto`、`crates/xdr-spool`、`crates/xdr-appsec-ffi`、`planes/host/agent`、`planes/network/ndr-sensor`、`master/ctl`、`master/server`）：
+  - 在 Tier 1 `crates/xdr-proto` 新增零外部依赖纯 Rust 原语 `is_canonical_non_nil_uuid` 与 `validate_command_id`（完全兼容 `--no-default-features` 与 `wasm32-unknown-unknown`），在 `TrustState::open_openc2_command_detailed` 信封头阶段将非 UUID / 大写 UUID / 全零 Nil UUID / 带空白 `command_id` 直接归类为 `AuthenticationFailed`（仅记录本机审计日志，绝不进入 `SafetyRejected` 持久化回执路径），并在 `OpenC2CommandEnvelope::validate_safety()` 同步拦截。
+  - 修复 `xdr-ctl command-sign` 缺省生成 `"cmd-<uuid>"` 前缀导致全端侧 `Receipts::reserve` 失败的缺陷，改为默认签发标准小写 UUID v4 并在签名前拒收显式非法 `command_id`。
+  - `xdr-master` `verify_openc2_command_preflight` 与 `POST /v1/admin/commands` 在写入 `rollouts.json` 前以 HTTP `400 Bad Request` 拦截非规范 UUID `command_id`；`record_forwarded_command` 增设内层 DSSE `command_id`/`target_agent_id` 一致性纵深校验并在失败时阻断推送；对升级前历史 `rollouts.json` 中滞留的非 UUID 工作负载隔离信封显式告警清理并拒绝误报 `workload_isolated = true`。
+- **修复端侧回执预留/落盘静默吞错与持久化 `agent_id` 准入口径漂移**：
+  - `xdr-spool`（`Receipts::valid_id`、`Spool::session`、`Spool::save_session`）与 `xdr-appsec-ffi` 统一委派 `xdr_proto::is_canonical_non_nil_uuid`，启动时自动隔离旧版非规范 `session` / `session.json`；`xdr-appsec-ffi` 新增先写盘后改内存的 `try_set_agent_id`、`transport` 特性下活跃 `ControlMode::Static` 持久化 UUID v4（不影响 `--no-default-features` / `wasm32`），并在 gRPC `Register` 非法身份时启用 5 秒退避冷却。
+  - `xdr-ndr-sensor` 新增 `DispatchOutcome::ReservationFailed` 严格分离幂等跳过与预留/落盘失败，修复 `/v1/xdr/enroll` 返回空 `agent_id` 导致 HTTPS-JSON 控制循环永久退出的缺陷；`xdr-agent` 收紧 `404`/`405` 缓存回退与 gRPC 准入 UUID 校验（支持停机信号中断 5 秒退避）并在 `https_json_poll_once` 满盘时及时短路本轮批处理；全端侧在 `Receipts::reserve` 或 `Receipts::finish` 失败时输出含 `command_id`/`agent_id` 的明确诊断并严禁发送未持久化回执。
+
+### Security
+- **Round 12 双门禁对抗审查全量闭环**：完成 Gate R1（6/6）与 Gate R2（9/9）独立只读审计，修复跨探针 `agent_id` 首尾空白 `.trim()` 校验分裂、非法准入先写 TOFU/策略副作用、`--no-default-features` 特性测试隔离与 `finish` 失败误发矛盾终态回执等隐患。
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

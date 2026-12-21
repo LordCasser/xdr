@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aya",
  "bytes",
@@ -2678,7 +2678,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-appsec-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aho-corasick",
  "regex-automata",
@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-appsec-ffi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-ctl"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2734,7 +2734,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-gateway-guard"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2754,7 +2754,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-host-status-ipc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-lsm-policy"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aya",
  "serde",
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-master"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-ndr-sensor"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-netsec-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-safepath"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "uuid",
@@ -2891,7 +2891,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-spool"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "libc",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "xdr-tray"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ksni",
  "libc",
