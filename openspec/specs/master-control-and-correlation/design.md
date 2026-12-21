@@ -68,7 +68,8 @@ flowchart LR
    - 四条监听通路分置独立端口、独立并发连接信号量、10s TLS 握手超时与 10s HTTP 头读超时；`admin_ca` 与 `probe_ca`、`master_peer_ca` 三者严格互异；非回环控制/数据监听强制要求 TLS + 客户端 CA；mTLS 证书指纹与 `agent_id` 绑定原子持久化于 `fleet-bindings.json` 防重启抢注。
 2. **数据面两阶段原子校验、防炸弹与 20% 纯 Critical 预留**：
    - OTLP gRPC 与 HTTP `/v1/logs` 强制 `4 MiB` 线级及流式 `flate2` 解压硬上限、`15s` 读超时、`AnyValue` 与 JSON 嵌套 `<= 16`（fail-closed `400`）；
-   - 全部鉴权、深度、限流（含 Critical/保活专用桶）与容量准入先只读完成，全批通过后再提交状态变更；仅**全批均为 Critical/看门狗**的批次可进入最后 `20%` 队列预留；叶探针不可伪造 `xdr.cascade.calibrated_unix_ns` 或覆盖认证注册的 `probe_layer`。
+   - 全部鉴权、深度、限流（含 Critical/保活专用桶）与容量准入先只读完成，全批通过后再提交状态变更；仅**全批均为 Critical/看门狗**的批次可进入最后 `20%` 队列预留；叶探针不可伪造 `xdr.cascade.calibrated_unix_ns` 或覆盖认证注册的 `probe_layer`；
+   - **南向工作负载资源属性受控北向保真（与 Tier 1 `xdr-proto::otlp` 同源）**：`data_otlp.rs` 强制单 `ResourceLogs` 原始属性 `<= 256` 项、单请求记录 `<= 10,000` 条、单记录提升 `<= 16` 项 / `<= 2,048`B（单键 `<= 64`B、单值 `<= 256`B）、含 `128`B 双 Map 堆开销的 `2 MiB` 全批提升预算及 `3 MiB` 单事件编码防 `xdr-spool` 毒丸上限（任一超限在 Pass 1 原子返回 `413`/`ResourceExhausted` 并递增 `otlp_batches_rejected_oversized`）；直接复用 `xdr-proto::otlp` 60 键黑名单、Unicode 控制/空白/零宽/BiDi 字符拒绝、4 项 K8s 短别名规范化、新鲜胜过注册回退与三档优先级排序（Tier 0 `k8s.*`/`workload_name` 优先）；权威写入 `xdr.origin_service_name`（拒绝非 Master `"xdr-master"`）；子 Master 中继分支清洗 `xdr.origin_hostname`/`xdr.origin_service_name` 与中继工作负载标签、剔除非小写 `xdr.*`/`ocsf.*` 伪冒并计入批预算；静态/预注册 `pending_auto_binds` 仅写入过滤后的合法工作负载标签。
 3. **零私钥完整加密预检、前向单调恢复包与基线差值熔断**：
    - 零私钥模式加载只含公钥的 `TrustState` 并主动扫描拒绝含 `privkey_hex`/`secret_hex`/`seed_hex` 等私钥字段配置；入队及子 Master 中继前均执行完整 `verify_strict`、作用域匹配（`"fleet"` 或精确 `agent_id`）、内外层 `policy_version` 一致性、`validate_safety()` 及 Tier 1 编译器预检（含内联 OpenC2 策略）；
    - 回滚恢复强制 `rollback_version > target_version`；健康熔断仅统计目标环对应层级的新增降级探针，满足双门限后原子持久化 `Halted` 并经 gRPC/轮询实时下发前向恢复包；下游处于 `BehindBrokenMaster` 时穿透查阅 `SubtreeRouteTable` 并切入 `PausedAwaitingQuorum`。

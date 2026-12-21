@@ -234,6 +234,7 @@ async fn handle_fastcgi_conn(
                             let (_, tid, sid) = generate_traceparent();
                             record_fcgi_gateway_event(
                                 &runtime,
+                                "protocol_guard",
                                 "gateway.fastcgi.params_too_large",
                                 "block_request",
                                 3,
@@ -286,8 +287,10 @@ async fn handle_fastcgi_conn(
                                 let (raw_path, canonical_route, _) = extract_fcgi_uri(&kv);
                                 let method = kv
                                     .get("REQUEST_METHOD")
-                                    .cloned()
-                                    .unwrap_or_else(|| "POST".to_string());
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| "FASTCGI".to_string());
                                 let (_, tid, sid) = kv
                                     .get("HTTP_TRACEPARENT")
                                     .and_then(|v| parse_traceparent(v))
@@ -295,6 +298,7 @@ async fn handle_fastcgi_conn(
                                     .unwrap_or_else(generate_traceparent);
                                 record_fcgi_gateway_event(
                                     &runtime,
+                                    "protocol_guard",
                                     "gateway.fastcgi.body_too_large",
                                     "block_request",
                                     3,
@@ -383,6 +387,7 @@ async fn handle_fastcgi_conn(
                 let (_, tid, sid) = generate_traceparent();
                 record_fcgi_gateway_event(
                     &runtime,
+                    "protocol_guard",
                     "gateway.fastcgi.malformed_params",
                     "block_request",
                     3,
@@ -435,6 +440,7 @@ async fn handle_fastcgi_conn(
         if runtime.is_workload_isolated() {
             record_fcgi_gateway_event(
                 &runtime,
+                "workload_isolation",
                 "workload.circuit_isolated",
                 "circuit_isolated",
                 4,
@@ -469,6 +475,7 @@ async fn handle_fastcgi_conn(
         if oversize_observe {
             record_fcgi_gateway_event(
                 &runtime,
+                "protocol_guard",
                 "gateway.fastcgi.body_too_large",
                 "would_block",
                 2,
@@ -492,6 +499,7 @@ async fn handle_fastcgi_conn(
             if mode != AppProtectionMode::ObserveOnly {
                 record_fcgi_gateway_event(
                     &runtime,
+                    "uri_path",
                     finding.rule_id,
                     "block_request",
                     4,
@@ -524,6 +532,7 @@ async fn handle_fastcgi_conn(
             }
             record_fcgi_gateway_event(
                 &runtime,
+                "uri_path",
                 finding.rule_id,
                 "would_block",
                 3,
@@ -581,6 +590,7 @@ async fn handle_fastcgi_conn(
             if mode != AppProtectionMode::ObserveOnly {
                 record_fcgi_gateway_event(
                     &runtime,
+                    "protocol_guard",
                     rule_id,
                     "block_request",
                     3,
@@ -610,6 +620,7 @@ async fn handle_fastcgi_conn(
             }
             record_fcgi_gateway_event(
                 &runtime,
+                "protocol_guard",
                 rule_id,
                 "would_block",
                 2,
@@ -647,6 +658,7 @@ async fn handle_fastcgi_conn(
                 if engine.policy().mode != AppProtectionMode::ObserveOnly {
                     record_fcgi_gateway_event(
                         &runtime,
+                        "protocol_guard",
                         "gateway.fastcgi.budget_exceeded",
                         "block_request",
                         4,
@@ -676,6 +688,7 @@ async fn handle_fastcgi_conn(
                 }
                 record_fcgi_gateway_event(
                     &runtime,
+                    "protocol_guard",
                     "gateway.fastcgi.budget_exceeded",
                     "would_block",
                     3,
@@ -696,8 +709,14 @@ async fn handle_fastcgi_conn(
                 } else {
                     verdict.http_status
                 };
+                let sink_category = if verdict.action == VerdictAction::CircuitIsolated {
+                    "workload_isolation"
+                } else {
+                    "virtual_patch"
+                };
                 record_fcgi_gateway_event(
                     &runtime,
+                    sink_category,
                     &verdict.rule_id,
                     verdict.enforcement_action,
                     4,
@@ -731,6 +750,7 @@ async fn handle_fastcgi_conn(
             VerdictAction::AuditWouldBlock => {
                 record_fcgi_gateway_event(
                     &runtime,
+                    "virtual_patch",
                     &verdict.rule_id,
                     verdict.enforcement_action,
                     3,
@@ -1021,6 +1041,7 @@ fn extract_fcgi_uri(kv: &BTreeMap<String, String>) -> (String, String, String) {
 #[allow(clippy::too_many_arguments)]
 fn record_fcgi_gateway_event(
     runtime: &RaspRuntime,
+    sink_category: &str,
     rule_id: &str,
     action: &str,
     severity_id: u8,
@@ -1034,11 +1055,20 @@ fn record_fcgi_gateway_event(
     request_id: &str,
     ioa_and_evidence: Option<(&str, &str)>,
 ) {
+    let client_addr = ip_res.client_ip.to_string();
+    let stripped_path = raw_path.split(['?', '#']).next().unwrap_or("").trim();
+    let url_path = if !stripped_path.is_empty() {
+        stripped_path
+    } else {
+        route.split(['?', '#']).next().unwrap_or("").trim()
+    };
     let mut extra_attrs = vec![
+        ("sink_category".to_string(), sink_category.to_string()),
         ("http.method".to_string(), method.to_string()),
         ("http.path".to_string(), raw_path.to_string()),
         ("http.route".to_string(), route.to_string()),
-        ("client_ip".to_string(), ip_res.client_ip.to_string()),
+        ("client_ip".to_string(), client_addr.clone()),
+        ("client.address".to_string(), client_addr),
         ("trace_id".to_string(), trace_id.to_string()),
         ("span_id".to_string(), span_id.to_string()),
         ("request_id".to_string(), request_id.to_string()),
@@ -1047,6 +1077,19 @@ fn record_fcgi_gateway_event(
             ip_res.trust.as_str().to_string(),
         ),
     ];
+    let trimmed_method = method.trim();
+    if !trimmed_method.is_empty()
+        && !trimmed_method.eq_ignore_ascii_case("FASTCGI")
+        && !trimmed_method.eq_ignore_ascii_case("MYSQL")
+    {
+        extra_attrs.push((
+            "http.request.method".to_string(),
+            trimmed_method.to_string(),
+        ));
+    }
+    if !url_path.is_empty() {
+        extra_attrs.push(("url.path".to_string(), url_path.to_string()));
+    }
     if let Some(claim) = ip_res.untrusted_xff_claim.as_deref()
         && !claim.is_empty()
     {

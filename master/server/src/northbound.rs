@@ -1086,9 +1086,11 @@ mod tests {
                 assert!(n > 0);
                 buf.extend_from_slice(&tmp[..n]);
             }
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
-                .await
-                .unwrap();
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
             buf[header_end..header_end + content_len].to_vec()
         });
 
@@ -1108,37 +1110,53 @@ mod tests {
         live.send_keepalive_direct(ka_ev).await.unwrap();
 
         let body = captured.await.unwrap();
-        let otel_req =
-            xdr_proto::pb::otel::collector::logs::v1::ExportLogsServiceRequest::decode(
-                body.as_slice(),
-            )
-            .expect("valid OTLP protobuf");
+        let otel_req = xdr_proto::pb::otel::collector::logs::v1::ExportLogsServiceRequest::decode(
+            body.as_slice(),
+        )
+        .expect("valid OTLP protobuf");
         let rl = &otel_req.resource_logs[0];
         let res_attrs = &rl.resource.as_ref().unwrap().attributes;
-        let find_attr = |attrs: &[xdr_proto::pb::otel::common::v1::KeyValue],
-                         key: &str|
-         -> Option<String> {
-            attrs.iter().find(|kv| kv.key == key).and_then(|kv| {
-                match kv.value.as_ref()?.value.as_ref()? {
-                    xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => {
-                        Some(s.clone())
+        let find_attr =
+            |attrs: &[xdr_proto::pb::otel::common::v1::KeyValue], key: &str| -> Option<String> {
+                attrs.iter().find(|kv| kv.key == key).and_then(|kv| {
+                    match kv.value.as_ref()?.value.as_ref()? {
+                        xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => {
+                            Some(s.clone())
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                }
-            })
-        };
-        assert_eq!(find_attr(res_attrs, "service.name").as_deref(), Some("xdr-master"));
-        assert_eq!(find_attr(res_attrs, "xdr.agent.id").as_deref(), Some("zone-a-01"));
-        assert_eq!(find_attr(res_attrs, "xdr.probe_layer").as_deref(), Some("master"));
+                })
+            };
+        assert_eq!(
+            find_attr(res_attrs, "service.name").as_deref(),
+            Some("xdr-master")
+        );
+        assert_eq!(
+            find_attr(res_attrs, "xdr.agent.id").as_deref(),
+            Some("zone-a-01")
+        );
+        assert_eq!(
+            find_attr(res_attrs, "xdr.probe_layer").as_deref(),
+            Some("master")
+        );
 
         let lr = &rl.scope_logs[0].log_records[0];
-        assert_eq!(find_attr(&lr.attributes, "xdr.keepalive").as_deref(), Some("true"));
-        assert_eq!(find_attr(&lr.attributes, "xdr.event_kind").as_deref(), Some("keepalive"));
+        assert_eq!(
+            find_attr(&lr.attributes, "xdr.keepalive").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            find_attr(&lr.attributes, "xdr.event_kind").as_deref(),
+            Some("keepalive")
+        );
         assert_eq!(
             find_attr(&lr.attributes, "xdr.keepalive_interval_secs").as_deref(),
             Some("60")
         );
-        assert_eq!(find_attr(&lr.attributes, "xdr.subtree_count").as_deref(), Some("13"));
+        assert_eq!(
+            find_attr(&lr.attributes, "xdr.subtree_count").as_deref(),
+            Some("13")
+        );
         let body_str = match lr.body.as_ref().unwrap().value.as_ref().unwrap() {
             xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => s.as_str(),
             _ => panic!("expected string body"),

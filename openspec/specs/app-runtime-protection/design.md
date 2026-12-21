@@ -32,7 +32,7 @@ Tier 1: crates/（100% 纯 Rust 零 C/零语言头文件依赖，Workspace 默�
   └── crates/xdr-appsec-ffi/           # rlib + cdylib：同时产出 native 动态库与 wasm32 (.wasm)
         └── src/
               ├── lib.rs               # crate 入口
-              ├── runtime.rs           # ArcSwap 无锁热更、DSSE 策略验签、熔断开关、60s 突发折叠、OCSF 6002/6003 构建
+              ├── runtime.rs           # ArcSwap 无锁热更、DSSE 策略验签、熔断开关、60s 突发折叠、OCSF 6002/6003 构建（含顶层 raw_json.blocked、sink_category、经控制字符清洗与长度收界的 OTel SemConv http.request.method/url.path/client.address 及大小写不敏感保留键防护）
               ├── dump_store.rs        # RUNTIME_CLASS_DUMP 64 MiB SHA-256 去重 LRU 暂存与预签名定长 PUT 直传
               ├── transport.rs         # 独立开放协议后台通道（native 启用）：OTLP-HTTP/gRPC/JSONL + static/https-json/grpc
               └── abi.rs               # catch_unwind 保护的扁平 C-ABI + 纯 Rust 零头文件 JNI + 特性门控 Node-API v8 + Wasm 导出

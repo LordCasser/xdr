@@ -265,6 +265,7 @@ async fn handle_mysql_conn(
     if cli_seq != 1 || cli_handshake.len() < 4 {
         record_mysql_gateway_event(
             &runtime,
+            "protocol_guard",
             "gateway.mysql.invalid_handshake",
             "block_request",
             4,
@@ -298,6 +299,7 @@ async fn handle_mysql_conn(
         };
         record_mysql_gateway_event(
             &runtime,
+            "protocol_guard",
             rule_id,
             "block_request",
             4,
@@ -511,6 +513,7 @@ async fn run_c2s_command_phase(
             if runtime.is_workload_isolated() {
                 record_mysql_gateway_event(
                     runtime,
+                    "workload_isolation",
                     "workload.circuit_isolated",
                     "circuit_isolated",
                     4,
@@ -553,6 +556,7 @@ async fn run_c2s_command_phase(
                 if runtime.is_workload_isolated() {
                     record_mysql_gateway_event(
                         runtime,
+                        "workload_isolation",
                         "workload.circuit_isolated",
                         "circuit_isolated",
                         4,
@@ -576,6 +580,7 @@ async fn run_c2s_command_phase(
                 if mode != AppProtectionMode::ObserveOnly {
                     record_mysql_gateway_event(
                         runtime,
+                        "protocol_guard",
                         "gateway.mysql.packet_too_large",
                         "block_request",
                         3,
@@ -604,6 +609,7 @@ async fn run_c2s_command_phase(
                 // `observe_only` mode: record audit event and stream remainder in constant memory.
                 record_mysql_gateway_event(
                     runtime,
+                    "protocol_guard",
                     "gateway.mysql.packet_too_large",
                     "would_block",
                     2,
@@ -678,6 +684,7 @@ async fn run_c2s_command_phase(
         if runtime.is_workload_isolated() {
             record_mysql_gateway_event(
                 runtime,
+                "workload_isolation",
                 "workload.circuit_isolated",
                 "circuit_isolated",
                 4,
@@ -712,6 +719,7 @@ async fn run_c2s_command_phase(
             if mode != AppProtectionMode::ObserveOnly {
                 record_mysql_gateway_event(
                     runtime,
+                    "protocol_guard",
                     "gateway.mysql.forbidden_com_multi",
                     "block_request",
                     4,
@@ -734,6 +742,7 @@ async fn run_c2s_command_phase(
             }
             record_mysql_gateway_event(
                 runtime,
+                "protocol_guard",
                 "gateway.mysql.forbidden_com_multi",
                 "would_block",
                 3,
@@ -782,6 +791,7 @@ async fn run_c2s_command_phase(
                         if engine.policy().mode != AppProtectionMode::ObserveOnly {
                             record_mysql_gateway_event(
                                 runtime,
+                                "protocol_guard",
                                 "gateway.mysql.budget_exceeded",
                                 "block_request",
                                 4,
@@ -804,6 +814,7 @@ async fn run_c2s_command_phase(
                         }
                         record_mysql_gateway_event(
                             runtime,
+                            "protocol_guard",
                             "gateway.mysql.budget_exceeded",
                             "would_block",
                             3,
@@ -822,8 +833,14 @@ async fn run_c2s_command_phase(
                         } else {
                             "SQLI"
                         };
+                        let sink_category = if verdict.action == VerdictAction::CircuitIsolated {
+                            "workload_isolation"
+                        } else {
+                            "sql"
+                        };
                         record_mysql_gateway_event(
                             runtime,
+                            sink_category,
                             &verdict.rule_id,
                             verdict.enforcement_action,
                             4,
@@ -847,6 +864,7 @@ async fn run_c2s_command_phase(
                     VerdictAction::AuditWouldBlock => {
                         record_mysql_gateway_event(
                             runtime,
+                            "sql",
                             &verdict.rule_id,
                             verdict.enforcement_action,
                             3,
@@ -963,6 +981,7 @@ async fn run_c2s_command_phase(
 #[allow(clippy::too_many_arguments)]
 fn record_mysql_gateway_event(
     runtime: &RaspRuntime,
+    sink_category: &str,
     rule_id: &str,
     action: &str,
     severity_id: u8,
@@ -973,8 +992,11 @@ fn record_mysql_gateway_event(
     ioa_and_evidence: Option<(&str, &str)>,
 ) {
     let mut extra_attrs = vec![
+        ("sink_category".to_string(), sink_category.to_string()),
         ("client_ip".to_string(), client_ip.to_string()),
+        ("client.address".to_string(), client_ip.to_string()),
         ("http.route".to_string(), cmd_path.to_string()),
+        ("url.path".to_string(), cmd_path.to_string()),
         ("db.system".to_string(), "mysql".to_string()),
         ("xdr.ext.ip_trust".to_string(), "direct_socket".to_string()),
     ];

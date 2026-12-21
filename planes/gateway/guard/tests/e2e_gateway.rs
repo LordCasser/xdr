@@ -406,12 +406,64 @@ async fn http_benign_quotes_double_slash_colon_vpatch_canonical_uri_smuggling_an
         "413 must close connection: {r_413}"
     );
 
-    // Verify OCSF 6003 events were recorded into shared RaspRuntime outbox.
+    // Verify OCSF 6003 events were recorded into shared RaspRuntime outbox with aligned Schema
+    // (`blocked`, `sink_category`, and OTel SemConv `http.request.method` / `url.path` / `client.address`).
     let events_jsonl = rt.pop_events_jsonl(64);
     assert!(
         events_jsonl.contains("\"class_uid\":6003"),
         "expected OCSF 6003 events: {events_jsonl}"
     );
+    let parsed_events: Vec<serde_json::Value> = events_jsonl
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let uri_ev = parsed_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "uri_path")
+        .expect("missing HTTP uri_path event");
+    assert_eq!(uri_ev["blocked"], true);
+    assert_eq!(uri_ev["xdr_gateway"]["sink_category"], "uri_path");
+    assert_eq!(uri_ev["xdr"]["attributes"]["http.request.method"], "GET");
+    assert!(
+        uri_ev["xdr"]["attributes"]["url.path"]
+            .as_str()
+            .is_some_and(|p| !p.is_empty() && !p.contains('?') && !p.contains('#')),
+        "uri_ev={uri_ev}"
+    );
+    assert_eq!(uri_ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
+
+    let vpatch_ev = parsed_events
+        .iter()
+        .find(|ev| {
+            ev["xdr"]["attributes"]["sink_category"] == "virtual_patch"
+                && ev["xdr"]["attributes"]["url.path"] == "/api/run"
+        })
+        .expect("missing HTTP virtual_patch event for /api/run");
+    assert_eq!(vpatch_ev["blocked"], true);
+    assert_eq!(vpatch_ev["xdr_gateway"]["sink_category"], "virtual_patch");
+    assert_eq!(
+        vpatch_ev["xdr"]["attributes"]["http.request.method"],
+        "POST"
+    );
+    assert_eq!(vpatch_ev["xdr"]["attributes"]["url.path"], "/api/run");
+    assert_eq!(
+        vpatch_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+
+    let proto_ev = parsed_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "gateway.http.body_too_large")
+        .expect("missing HTTP oversize protocol_guard event");
+    assert_eq!(proto_ev["blocked"], true);
+    assert_eq!(
+        proto_ev["xdr"]["attributes"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(proto_ev["xdr_gateway"]["sink_category"], "protocol_guard");
+    assert_eq!(proto_ev["xdr"]["attributes"]["http.request.method"], "POST");
+    assert_eq!(proto_ev["xdr"]["attributes"]["url.path"], "/upload");
+    assert_eq!(proto_ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
 
     let _ = shut_tx.send(true);
     let _ = srv.await;
@@ -481,6 +533,24 @@ async fn http_observe_only_streams_oversize_chunked_and_fixed_bodies_in_constant
         events.contains("gateway.http.body_too_large") && events.contains("would_block"),
         "expected oversize observe audit event: {events}"
     );
+    let obs_events: Vec<serde_json::Value> = events
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let obs_ev = obs_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "gateway.http.body_too_large")
+        .expect("missing HTTP observe_only body_too_large event");
+    assert_eq!(obs_ev["blocked"], false);
+    assert_eq!(obs_ev["status"], "audited");
+    assert_eq!(
+        obs_ev["xdr"]["attributes"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(obs_ev["xdr_gateway"]["sink_category"], "protocol_guard");
+    assert_eq!(obs_ev["xdr"]["attributes"]["http.request.method"], "POST");
+    assert_eq!(obs_ev["xdr"]["attributes"]["url.path"], "/stream");
+    assert_eq!(obs_ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
 
     let _ = shut_tx.send(true);
     let _ = srv.await;
@@ -781,6 +851,21 @@ async fn dsse_only_workload_isolation_ignores_plaintext_enroll_and_persists_rece
         r2.starts_with("HTTP/1.1 503 Service Unavailable"),
         "expected 503 after DSSE contain: {r2}"
     );
+    let iso_jsonl = rt.pop_events_jsonl(8);
+    let iso_ev: serde_json::Value = iso_jsonl
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "workload.circuit_isolated")
+        .expect("missing HTTP DSSE isolation event");
+    assert_eq!(iso_ev["blocked"], true);
+    assert_eq!(
+        iso_ev["xdr"]["attributes"]["sink_category"],
+        "workload_isolation"
+    );
+    assert_eq!(iso_ev["xdr_gateway"]["sink_category"], "workload_isolation");
+    assert_eq!(iso_ev["xdr"]["attributes"]["http.request.method"], "GET");
+    assert_eq!(iso_ev["xdr"]["attributes"]["url.path"], "/health");
+    assert_eq!(iso_ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
 
     // 3. Signed DSSE `allow` restores HTTP 200 OK + acks persistent receipt.
     pending_cmds.lock().await.push(allow_doc);
@@ -1531,12 +1616,69 @@ async fn mysql_scrubs_handshake_rejects_forbidden_caps_handles_multiround_auth_b
         assert!(qs.iter().all(|q| q == "SELECT 1"));
     }
 
-    // Verify OCSF 6002 events with trace_id were recorded.
+    // Verify OCSF 6002 events with trace_id, aligned `blocked`/`sink_category`, OTel SemConv keys,
+    // and ZERO `http.request.method` emitted on MySQL wire events.
     let ev = rt.pop_events_jsonl(32);
     assert!(ev.contains("\"class_uid\":6002"), "ev={ev}");
     assert!(
         ev.contains("4bf92f3577b34da6a3ce929d0e0e4736"),
         "missing SQLCommenter trace_id: {ev}"
+    );
+    let mysql_events: Vec<serde_json::Value> = ev
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for mev in &mysql_events {
+        assert!(
+            mev["xdr"]["attributes"]
+                .get("http.request.method")
+                .is_none(),
+            "MySQL event must NEVER emit http.request.method: {mev}"
+        );
+        assert!(
+            mev["xdr_gateway"]["attributes"]
+                .get("http.request.method")
+                .is_none(),
+            "MySQL raw_json must NEVER emit http.request.method: {mev}"
+        );
+    }
+    let sqli_ev = mysql_events
+        .iter()
+        .find(|mev| {
+            mev["xdr"]["attributes"]["sink_category"] == "sql"
+                && mev["xdr"]["attributes"]["url.path"] == "/mysql/query"
+        })
+        .expect("missing MySQL SQLi event on /mysql/query");
+    assert_eq!(sqli_ev["blocked"], true);
+    assert_eq!(sqli_ev["xdr_gateway"]["sink_category"], "sql");
+    assert_eq!(sqli_ev["xdr"]["attributes"]["url.path"], "/mysql/query");
+    assert_eq!(sqli_ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
+
+    let caps_ev = mysql_events
+        .iter()
+        .find(|mev| mev["xdr"]["attributes"]["rule_id"] == "gateway.mysql.forbidden_capability")
+        .expect("missing MySQL forbidden_capability event");
+    assert_eq!(caps_ev["blocked"], true);
+    assert_eq!(
+        caps_ev["xdr"]["attributes"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(caps_ev["xdr_gateway"]["sink_category"], "protocol_guard");
+    assert_eq!(caps_ev["xdr"]["attributes"]["url.path"], "/mysql/handshake");
+    assert_eq!(caps_ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
+
+    let mysql_iso_ev = mysql_events
+        .iter()
+        .find(|mev| mev["xdr"]["attributes"]["rule_id"] == "workload.circuit_isolated")
+        .expect("missing MySQL workload_isolation event");
+    assert_eq!(mysql_iso_ev["blocked"], true);
+    assert_eq!(
+        mysql_iso_ev["xdr"]["attributes"]["sink_category"],
+        "workload_isolation"
+    );
+    assert_eq!(
+        mysql_iso_ev["xdr_gateway"]["sink_category"],
+        "workload_isolation"
     );
 
     let _ = shut_tx.send(true);
@@ -1741,6 +1883,58 @@ async fn fastcgi_observe_only_streams_oversize_stdin_and_dsse_isolation_returns_
         "expected 503: {out_iso}"
     );
 
+    let fcgi_obs_jsonl = rt.pop_events_jsonl(16);
+    let fcgi_obs_events: Vec<serde_json::Value> = fcgi_obs_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let fcgi_obs_ev = fcgi_obs_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "gateway.fastcgi.body_too_large")
+        .expect("missing FastCGI observe_only body_too_large event");
+    assert_eq!(fcgi_obs_ev["blocked"], false);
+    assert_eq!(fcgi_obs_ev["status"], "audited");
+    assert_eq!(
+        fcgi_obs_ev["xdr"]["attributes"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(
+        fcgi_obs_ev["xdr_gateway"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(
+        fcgi_obs_ev["xdr"]["attributes"]["http.request.method"],
+        "POST"
+    );
+    assert_eq!(fcgi_obs_ev["xdr"]["attributes"]["url.path"], "/upload.php");
+    assert_eq!(
+        fcgi_obs_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+
+    let fcgi_iso_ev = fcgi_obs_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "workload.circuit_isolated")
+        .expect("missing FastCGI workload_isolation event");
+    assert_eq!(fcgi_iso_ev["blocked"], true);
+    assert_eq!(
+        fcgi_iso_ev["xdr"]["attributes"]["sink_category"],
+        "workload_isolation"
+    );
+    assert_eq!(
+        fcgi_iso_ev["xdr_gateway"]["sink_category"],
+        "workload_isolation"
+    );
+    assert_eq!(
+        fcgi_iso_ev["xdr"]["attributes"]["http.request.method"],
+        "POST"
+    );
+    assert_eq!(fcgi_iso_ev["xdr"]["attributes"]["url.path"], "/upload.php");
+    assert_eq!(
+        fcgi_iso_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+
     let _ = shut_tx.send(true);
     let _ = srv.await;
 }
@@ -1804,6 +1998,40 @@ async fn mysql_observe_only_streams_oversize_query_in_constant_memory_without_de
     assert!(
         ev.contains("gateway.mysql.packet_too_large") && ev.contains("would_block"),
         "ev={ev}"
+    );
+    let mysql_obs_ev: serde_json::Value = ev
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|item| item["xdr"]["attributes"]["rule_id"] == "gateway.mysql.packet_too_large")
+        .expect("missing MySQL observe_only packet_too_large event");
+    assert_eq!(mysql_obs_ev["blocked"], false);
+    assert_eq!(mysql_obs_ev["status"], "audited");
+    assert_eq!(
+        mysql_obs_ev["xdr"]["attributes"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(
+        mysql_obs_ev["xdr_gateway"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(
+        mysql_obs_ev["xdr"]["attributes"]["url.path"],
+        "/mysql/query"
+    );
+    assert_eq!(
+        mysql_obs_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+    assert_eq!(mysql_obs_ev["xdr"]["attributes"]["db.system"], "mysql");
+    assert!(
+        mysql_obs_ev["xdr"]["attributes"]
+            .get("http.request.method")
+            .is_none()
+    );
+    assert!(
+        mysql_obs_ev["xdr_gateway"]["attributes"]
+            .get("http.request.method")
+            .is_none()
     );
 
     let _ = shut_tx.send(true);
@@ -2554,6 +2782,29 @@ async fn r2_gw_med_01_mariadb_com_multi_scrubbed_and_blocked() {
         ev.contains("gateway.mysql.forbidden_com_multi") && ev.contains("\"class_uid\":6002"),
         "ev={ev}"
     );
+    let com_multi_ev: serde_json::Value = serde_json::from_str(ev.lines().next().unwrap()).unwrap();
+    assert_eq!(com_multi_ev["blocked"], true);
+    assert_eq!(
+        com_multi_ev["xdr"]["attributes"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(
+        com_multi_ev["xdr_gateway"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(
+        com_multi_ev["xdr"]["attributes"]["url.path"],
+        "/mysql/com_multi"
+    );
+    assert_eq!(
+        com_multi_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+    assert!(
+        com_multi_ev["xdr"]["attributes"]
+            .get("http.request.method")
+            .is_none()
+    );
 
     let _ = shut_tx.send(true);
     let _ = srv.await;
@@ -2694,6 +2945,75 @@ async fn r2_gw_med_02_fastcgi_malformed_vlq_path_info_traversal_and_content_type
     }
 
     assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+
+    // Verify FastCGI malformed params (`protocol_guard`, NO `http.request.method` sentinel),
+    // PATH_INFO traversal (`uri_path`), and CONTENT_TYPE virtual patch (`virtual_patch`).
+    let fcgi_jsonl = rt.pop_events_jsonl(16);
+    let fcgi_events: Vec<serde_json::Value> = fcgi_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let malformed_ev = fcgi_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "gateway.fastcgi.malformed_params")
+        .expect("missing FastCGI malformed_params event");
+    assert_eq!(malformed_ev["blocked"], true);
+    assert_eq!(
+        malformed_ev["xdr"]["attributes"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(
+        malformed_ev["xdr_gateway"]["sink_category"],
+        "protocol_guard"
+    );
+    assert_eq!(malformed_ev["xdr"]["attributes"]["url.path"], "/");
+    assert_eq!(
+        malformed_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+    assert!(
+        malformed_ev["xdr"]["attributes"]
+            .get("http.request.method")
+            .is_none(),
+        "FastCGI malformed_params MUST NOT emit FASTCGI sentinel in http.request.method: {malformed_ev}"
+    );
+    assert!(
+        malformed_ev["xdr_gateway"]["attributes"]
+            .get("http.request.method")
+            .is_none(),
+        "FastCGI malformed_params raw_json MUST NOT emit http.request.method: {malformed_ev}"
+    );
+
+    let fcgi_uri_ev = fcgi_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "uri_path")
+        .expect("missing FastCGI uri_path event");
+    assert_eq!(fcgi_uri_ev["blocked"], true);
+    assert_eq!(
+        fcgi_uri_ev["xdr"]["attributes"]["http.request.method"],
+        "GET"
+    );
+    assert_eq!(fcgi_uri_ev["xdr"]["attributes"]["url.path"], "/index.php");
+    assert_eq!(
+        fcgi_uri_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+
+    let fcgi_vp_ev = fcgi_events
+        .iter()
+        .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "virtual_patch")
+        .expect("missing FastCGI virtual_patch event");
+    assert_eq!(fcgi_vp_ev["blocked"], true);
+    assert_eq!(
+        fcgi_vp_ev["xdr"]["attributes"]["http.request.method"],
+        "POST"
+    );
+    assert_eq!(fcgi_vp_ev["xdr"]["attributes"]["url.path"], "/api/upload");
+    assert_eq!(
+        fcgi_vp_ev["xdr"]["attributes"]["client.address"],
+        "127.0.0.1"
+    );
+
     let _ = shut_tx.send(true);
     let _ = srv.await;
 }
@@ -2954,4 +3274,160 @@ async fn r2_gw_low_01_and_02_http10_chunked_rejected_and_ipv6_upstream_normalize
 
     let _ = shut_tx.send(true);
     let _ = srv.await;
+}
+
+#[tokio::test]
+async fn r2_med_02_fastcgi_oversize_stdin_with_missing_or_malformed_params_omits_http_request_method()
+ {
+    let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_ln.local_addr().unwrap().to_string();
+
+    // Case 1: Missing FCGI_PARAMS (oversize FCGI_STDIN arrives directly after FCGI_BEGIN_REQUEST).
+    let (rt_missing, _sk1) = build_test_runtime("gateway-fastcgi", AppProtectionMode::Compatible);
+    let mut cfg1 = GuardConfig::standalone(GuardMode::FastCgi, "127.0.0.1:0", &up_addr);
+    cfg1.max_inspect_body_bytes = 128;
+    let ln1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw1 = ln1.local_addr().unwrap().to_string();
+    let (shut1_tx, shut1_rx) = watch::channel(false);
+    let srv1 = tokio::spawn(serve_fastcgi_listener(
+        ln1,
+        Arc::new(cfg1),
+        Arc::clone(&rt_missing),
+        shut1_rx,
+    ));
+
+    let mut conn1 = TcpStream::connect(&gw1).await.unwrap();
+    write_fcgi_record(
+        &mut conn1,
+        FCGI_BEGIN_REQUEST,
+        1,
+        &[0, 1, FCGI_KEEP_CONN, 0, 0, 0, 0, 0],
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    write_fcgi_record(
+        &mut conn1,
+        FCGI_STDIN,
+        1,
+        &vec![b'X'; 256],
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let (out1, st1) = read_fcgi_response_stdout(&mut conn1, 1).await;
+    assert_eq!(st1, FCGI_REQUEST_COMPLETE);
+    assert!(
+        out1.contains("Status: 413 Payload Too Large"),
+        "missing params oversize stdin expected 413: {out1}"
+    );
+    let eof1 = read_fcgi_record_opt(&mut conn1, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(eof1.is_none(), "socket must close after 413");
+
+    let jsonl1 = rt_missing.pop_events_jsonl(8);
+    let ev1: serde_json::Value = jsonl1
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "gateway.fastcgi.body_too_large")
+        .expect("missing gateway.fastcgi.body_too_large event for missing params");
+    assert_eq!(ev1["blocked"], true);
+    assert_eq!(ev1["status"], "blocked");
+    assert_eq!(ev1["xdr"]["attributes"]["sink_category"], "protocol_guard");
+    assert_eq!(ev1["xdr_gateway"]["sink_category"], "protocol_guard");
+    assert!(
+        ev1["xdr"]["attributes"]
+            .get("http.request.method")
+            .is_none(),
+        "unparsed/missing FCGI_PARAMS must omit http.request.method: {ev1}"
+    );
+    assert!(
+        ev1["xdr_gateway"]["attributes"]
+            .get("http.request.method")
+            .is_none(),
+        "xdr_gateway.attributes must omit http.request.method: {ev1}"
+    );
+
+    let _ = shut1_tx.send(true);
+    let _ = srv1.await;
+
+    // Case 2: Malformed FCGI_PARAMS (truncated 4-byte VLQ) followed by oversize FCGI_STDIN.
+    let (rt_malformed, _sk2) = build_test_runtime("gateway-fastcgi", AppProtectionMode::Compatible);
+    let mut cfg2 = GuardConfig::standalone(GuardMode::FastCgi, "127.0.0.1:0", &up_addr);
+    cfg2.max_inspect_body_bytes = 128;
+    let ln2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw2 = ln2.local_addr().unwrap().to_string();
+    let (shut2_tx, shut2_rx) = watch::channel(false);
+    let srv2 = tokio::spawn(serve_fastcgi_listener(
+        ln2,
+        Arc::new(cfg2),
+        Arc::clone(&rt_malformed),
+        shut2_rx,
+    ));
+
+    let mut conn2 = TcpStream::connect(&gw2).await.unwrap();
+    write_fcgi_record(
+        &mut conn2,
+        FCGI_BEGIN_REQUEST,
+        2,
+        &[0, 1, FCGI_KEEP_CONN, 0, 0, 0, 0, 0],
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    write_fcgi_record(
+        &mut conn2,
+        FCGI_PARAMS,
+        2,
+        &[0x80, 0x00],
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    write_fcgi_record(
+        &mut conn2,
+        FCGI_STDIN,
+        2,
+        &vec![b'Y'; 256],
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let (out2, st2) = read_fcgi_response_stdout(&mut conn2, 2).await;
+    assert_eq!(st2, FCGI_REQUEST_COMPLETE);
+    assert!(
+        out2.contains("Status: 413 Payload Too Large"),
+        "malformed params oversize stdin expected 413: {out2}"
+    );
+    let eof2 = read_fcgi_record_opt(&mut conn2, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(eof2.is_none(), "socket must close after 413");
+
+    let jsonl2 = rt_malformed.pop_events_jsonl(8);
+    let ev2: serde_json::Value = jsonl2
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|ev| ev["xdr"]["attributes"]["rule_id"] == "gateway.fastcgi.body_too_large")
+        .expect("missing gateway.fastcgi.body_too_large event for malformed params");
+    assert_eq!(ev2["blocked"], true);
+    assert_eq!(ev2["status"], "blocked");
+    assert_eq!(ev2["xdr"]["attributes"]["sink_category"], "protocol_guard");
+    assert_eq!(ev2["xdr_gateway"]["sink_category"], "protocol_guard");
+    assert!(
+        ev2["xdr"]["attributes"]
+            .get("http.request.method")
+            .is_none(),
+        "malformed FCGI_PARAMS must omit http.request.method: {ev2}"
+    );
+    assert!(
+        ev2["xdr_gateway"]["attributes"]
+            .get("http.request.method")
+            .is_none(),
+        "xdr_gateway.attributes must omit http.request.method: {ev2}"
+    );
+
+    let _ = shut2_tx.send(true);
+    let _ = srv2.await;
 }

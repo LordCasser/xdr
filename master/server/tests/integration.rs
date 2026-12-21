@@ -2580,3 +2580,497 @@ async fn three_hop_staged_rollout_completion_and_fast_subtree_propagation_under_
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[tokio::test]
+async fn northbound_workload_attrs_preserved_across_jsonl_and_multihop_otlp_with_http_grpc_413_guards()
+ {
+    use xdr_proto::pb::otel::common::v1::{AnyValue, KeyValue, any_value};
+    use xdr_proto::pb::otel::logs::v1::{LogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
+    use xdr_proto::pb::otel::resource::v1::Resource;
+
+    let kv_str = |k: &str, v: &str| KeyValue {
+        key: k.to_string(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(v.to_string())),
+        }),
+    };
+
+    // 1. Direct leaf -> Master with JSONL northbound: verify OCSF JSONL xdr.attributes preserves
+    //    k8s.*/workload_name/env/xdr.origin_service_name, never overwrites existing record keys,
+    //    and blocks lsm_blocked in Resource.attributes from bypassing RegionalHoldBuffer!
+    let dir_jsonl = test_dir("wl-jsonl");
+    let jsonl_path = dir_jsonl.join("northbound.ocsf.jsonl");
+    let mut cfg_jsonl = MasterConfig::ephemeral_loopback("M-JSONL", dir_jsonl.clone());
+    cfg_jsonl.filter = FilterConfig {
+        hold_ttl_secs: 60, // hold Low events for 60s so bypass is immediately observable
+        prevalence_min_hosts: 999,
+        ..Default::default()
+    };
+    cfg_jsonl.northbound = NorthboundConfig {
+        sink: "jsonl".into(),
+        jsonl_path: Some(jsonl_path.clone()),
+        flush_interval_ms: 50,
+        ..Default::default()
+    };
+    let node_jsonl = MasterNode::start(cfg_jsonl).await.unwrap();
+
+    let mut ctl_j =
+        AgentServiceClient::connect(format!("http://{}", node_jsonl.addrs.control_grpc))
+            .await
+            .unwrap();
+    let mut otlp_j =
+        LogsServiceClient::connect(format!("http://{}", node_jsonl.addrs.data_otlp_grpc))
+            .await
+            .unwrap();
+    let id_gw = ctl_j
+        .register(pb::RegisterRequest {
+            hostname: "gw-pod-1".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "orders-gw".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+
+    let gw_meta = ResourceMeta {
+        agent_id: id_gw.clone(),
+        hostname: "gw-pod-1".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        service_name: "orders-gw".into(),
+        service_version: "0.1.0".into(),
+        upstream_mode: "master".into(),
+        probe_layer: "application".into(),
+        extra_attributes: vec![
+            ("k8s.namespace.name".into(), "prod".into()),
+            ("k8s.pod.name".into(), "gw-pod-1".into()),
+            ("k8s.pod.uid".into(), "uid-gw-1".into()),
+            ("workload_name".into(), "orders".into()),
+            ("env".into(), "production".into()),
+            ("custom_keep".into(), "from-resource".into()),
+            // Security denylist injection attempt that MUST be stripped!
+            ("lsm_blocked".into(), "true".into()),
+        ],
+    };
+    let mut crit_attrs = HashMap::new();
+    crit_attrs.insert("custom_keep".into(), "from-record".into());
+    crit_attrs.insert("enforcement_action".into(), "block_request".into());
+    let crit_ev = pb::AgentEvent {
+        agent_id: id_gw.clone(),
+        ts_unix_ns: unix_now_ns(),
+        class_uid: 6003,
+        activity_id: 1,
+        priority: pb::EventPriority::Critical as i32,
+        raw_json: r#"{"class_uid":6003,"marker":"direct-jsonl"}"#.into(),
+        attributes: crit_attrs,
+        ..Default::default()
+    };
+    // Low event carrying poisoned Resource.attributes["lsm_blocked"]="true" -> MUST stay held!
+    let low_ev = pb::AgentEvent {
+        agent_id: id_gw.clone(),
+        ts_unix_ns: unix_now_ns() + 1,
+        class_uid: 4001,
+        activity_id: 1,
+        priority: pb::EventPriority::Low as i32,
+        raw_json: r#"{"class_uid":4001,"marker":"low-must-stay-held"}"#.into(),
+        ..Default::default()
+    };
+    otlp_j
+        .export(events_to_otlp_request(&gw_meta, &[crit_ev, low_ev]))
+        .await
+        .unwrap();
+
+    let mut jsonl_line: Option<serde_json::Value> = None;
+    for _ in 0..60 {
+        if let Ok(content) = std::fs::read_to_string(&jsonl_path) {
+            for line in content.lines() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    assert_ne!(
+                        v.get("marker").and_then(|m| m.as_str()),
+                        Some("low-must-stay-held"),
+                        "Resource.attributes[lsm_blocked] MUST NOT bypass RegionalHoldBuffer!"
+                    );
+                    if v.get("marker").and_then(|m| m.as_str()) == Some("direct-jsonl") {
+                        jsonl_line = Some(v);
+                    }
+                }
+            }
+            if jsonl_line.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let jl = jsonl_line.expect("direct JSONL northbound event must be exported");
+    let j_attrs = jl["xdr"]["attributes"]
+        .as_object()
+        .expect("OCSF JSONL xdr.attributes must exist");
+    assert_eq!(
+        j_attrs.get("k8s.namespace.name").and_then(|v| v.as_str()),
+        Some("prod")
+    );
+    assert_eq!(
+        j_attrs.get("k8s.pod.name").and_then(|v| v.as_str()),
+        Some("gw-pod-1")
+    );
+    assert_eq!(
+        j_attrs.get("k8s.pod.uid").and_then(|v| v.as_str()),
+        Some("uid-gw-1")
+    );
+    assert_eq!(
+        j_attrs.get("workload_name").and_then(|v| v.as_str()),
+        Some("orders")
+    );
+    assert_eq!(
+        j_attrs.get("env").and_then(|v| v.as_str()),
+        Some("production")
+    );
+    assert_eq!(
+        j_attrs
+            .get("xdr.origin_service_name")
+            .and_then(|v| v.as_str()),
+        Some("orders-gw")
+    );
+    assert_eq!(
+        j_attrs.get("custom_keep").and_then(|v| v.as_str()),
+        Some("from-record"),
+        "existing LogRecord attribute must not be overwritten"
+    );
+    assert!(
+        !j_attrs.contains_key("lsm_blocked"),
+        "denylisted lsm_blocked must not appear in northbound JSONL"
+    );
+    assert_eq!(
+        node_jsonl.state.filter.lock().unwrap().held_len(),
+        1,
+        "low event must remain held in RegionalHoldBuffer"
+    );
+
+    // 2. Multi-hop Leaf A -> Sub-Master B -> Parent Master C -> Mock Northbound OTLP/HTTP Collector
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let captured_otlp: Arc<Mutex<Vec<ExportLogsServiceRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = captured_otlp.clone();
+    let mock_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = mock_listener.accept().await else {
+                break;
+            };
+            let cap = cap_clone.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(tcp);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let cap = cap.clone();
+                    async move {
+                        let body = req.into_body().collect().await.unwrap().to_bytes();
+                        if let Ok(decoded) = ExportLogsServiceRequest::decode(body.as_ref()) {
+                            cap.lock().await.push(decoded);
+                        }
+                        let resp = ExportLogsServiceResponse {
+                            partial_success: None,
+                        };
+                        Ok::<_, hyper::Error>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::from(resp.encode_to_vec())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let dir_c = test_dir("wl-hop-c");
+    let mut cfg_c = MasterConfig::ephemeral_loopback("WL-C", dir_c.clone());
+    cfg_c.keepalive_interval_secs = 1800;
+    cfg_c.backcheck.watchdog_tick_ms = 60_000;
+    cfg_c.allowed_sub_masters.push(SubMasterAllowEntry {
+        cert_sha256: String::new(),
+        master_node_id: "WL-B".into(),
+        allowed_zone_scope: String::new(),
+        max_descendants: 500,
+    });
+    cfg_c.northbound = NorthboundConfig {
+        sink: "otlp-http".into(),
+        endpoint: Some(format!("http://{mock_addr}/v1/logs")),
+        flush_interval_ms: 50,
+        ..Default::default()
+    };
+    let node_c = MasterNode::start(cfg_c).await.unwrap();
+
+    let dir_b = test_dir("wl-hop-b");
+    let mut cfg_b = MasterConfig::ephemeral_loopback("WL-B", dir_b.clone());
+    cfg_b.keepalive_interval_secs = 1800;
+    cfg_b.backcheck.watchdog_tick_ms = 60_000;
+    cfg_b.northbound.flush_interval_ms = 50;
+    cfg_b.upstream_parent = Some(UpstreamParentConfig {
+        control_grpc_endpoint: format!("http://{}", node_c.addrs.control_grpc),
+        control_http_endpoint: None,
+        data_otlp_endpoint: format!("http://{}", node_c.addrs.data_otlp_grpc),
+        data_sink: "otlp-grpc".into(),
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        zone_scope: "zone-wl".into(),
+    });
+    let node_b = MasterNode::start(cfg_b).await.unwrap();
+
+    // Wait for Sub-Master B to register on Parent C
+    for _ in 0..40 {
+        if node_c.state.fleet.lock().unwrap().get("WL-B").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Register Leaf A on Sub-Master B and wait for subtree route propagation to Parent C
+    let mut ctl_b = AgentServiceClient::connect(format!("http://{}", node_b.addrs.control_grpc))
+        .await
+        .unwrap();
+    let id_a = ctl_b
+        .register(pb::RegisterRequest {
+            hostname: "orders-pod-1".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "orders-gw".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+
+    let mut route_ready = false;
+    for _ in 0..40 {
+        if node_c
+            .state
+            .cascade
+            .lock()
+            .unwrap()
+            .routes_snapshot()
+            .iter()
+            .any(|r| r.agent_id == id_a && r.via_child_master_id == "WL-B")
+        {
+            route_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(route_ready, "Leaf A route must propagate B -> C");
+
+    // Leaf A sends OTLP with Tier-0 K8s attrs + 16 Tier-1 cloud/container attrs + colliding record key!
+    let mut leaf_extra = vec![
+        ("k8s.namespace.name".into(), "prod".into()),
+        ("k8s.pod.name".into(), "orders-pod-1".into()),
+        ("k8s.pod.uid".into(), "uid-1".into()),
+        ("workload_name".into(), "orders".into()),
+        ("custom_keep".into(), "from-resource".into()),
+    ];
+    for i in 0..8 {
+        leaf_extra.push((format!("cloud.tag_{i:02}"), "cv".into()));
+        leaf_extra.push((format!("container.tag_{i:02}"), "ctv".into()));
+    }
+    let meta_a = ResourceMeta {
+        agent_id: id_a.clone(),
+        hostname: "orders-pod-1".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        service_name: "orders-gw".into(),
+        service_version: "0.1.0".into(),
+        upstream_mode: "master".into(),
+        probe_layer: "application".into(),
+        extra_attributes: leaf_extra,
+    };
+    let mut a_rec_attrs = HashMap::new();
+    a_rec_attrs.insert("custom_keep".into(), "from-record".into());
+    let a_ev = pb::AgentEvent {
+        agent_id: id_a.clone(),
+        ts_unix_ns: unix_now_ns(),
+        class_uid: 6003,
+        activity_id: 1,
+        priority: pb::EventPriority::Critical as i32,
+        raw_json: r#"{"class_uid":6003,"marker":"multihop-leaf-a"}"#.into(),
+        attributes: a_rec_attrs,
+        ..Default::default()
+    };
+    let mut otlp_b = LogsServiceClient::connect(format!("http://{}", node_b.addrs.data_otlp_grpc))
+        .await
+        .unwrap();
+    otlp_b
+        .export(events_to_otlp_request(&meta_a, &[a_ev]))
+        .await
+        .unwrap();
+
+    // Wait for event to traverse Leaf A -> WL-B -> WL-C -> Mock Northbound OTLP Collector!
+    let mut found_record: Option<(BTreeMap<String, String>, BTreeMap<String, String>)> = None;
+    for _ in 0..80 {
+        let batches = captured_otlp.lock().await;
+        for req in batches.iter() {
+            for rl in &req.resource_logs {
+                let mut res_map = BTreeMap::new();
+                if let Some(res) = &rl.resource {
+                    for kv in &res.attributes {
+                        if let Some(any_value::Value::StringValue(s)) =
+                            kv.value.as_ref().and_then(|v| v.value.as_ref())
+                        {
+                            res_map.insert(kv.key.clone(), s.clone());
+                        }
+                    }
+                }
+                for sl in &rl.scope_logs {
+                    for rec in &sl.log_records {
+                        let is_marker = matches!(
+                            rec.body.as_ref().and_then(|b| b.value.as_ref()),
+                            Some(any_value::Value::StringValue(s)) if s.contains("multihop-leaf-a")
+                        );
+                        if is_marker {
+                            let mut rec_map = BTreeMap::new();
+                            for kv in &rec.attributes {
+                                if let Some(any_value::Value::StringValue(s)) =
+                                    kv.value.as_ref().and_then(|v| v.value.as_ref())
+                                {
+                                    rec_map.insert(kv.key.clone(), s.clone());
+                                }
+                            }
+                            found_record = Some((res_map.clone(), rec_map));
+                        }
+                    }
+                }
+            }
+        }
+        if found_record.is_some() {
+            break;
+        }
+        drop(batches);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (res_map, rec_map) =
+        found_record.expect("Leaf A event must arrive at SOC northbound OTLP via WL-B -> WL-C");
+    assert_eq!(
+        res_map.get("service.name").map(String::as_str),
+        Some("xdr-master")
+    );
+    assert_eq!(
+        rec_map.get("xdr.origin_agent_id").map(String::as_str),
+        Some(id_a.as_str())
+    );
+    assert_eq!(
+        rec_map.get("xdr.origin_hostname").map(String::as_str),
+        Some("orders-pod-1")
+    );
+    assert_eq!(
+        rec_map.get("xdr.origin_service_name").map(String::as_str),
+        Some("orders-gw"),
+        "Sub-Master B's service.name='xdr-master' MUST NOT overwrite Leaf A's origin service name"
+    );
+    assert_eq!(
+        rec_map.get("k8s.namespace.name").map(String::as_str),
+        Some("prod")
+    );
+    assert_eq!(
+        rec_map.get("k8s.pod.name").map(String::as_str),
+        Some("orders-pod-1")
+    );
+    assert_eq!(
+        rec_map.get("k8s.pod.uid").map(String::as_str),
+        Some("uid-1")
+    );
+    assert_eq!(
+        rec_map.get("workload_name").map(String::as_str),
+        Some("orders")
+    );
+    assert_eq!(
+        rec_map.get("custom_keep").map(String::as_str),
+        Some("from-record")
+    );
+
+    // 3. Verify BOTH real HTTP 413 AND real gRPC ResourceExhausted increment otlp_batches_rejected_oversized!
+    let oversized_before = node_b
+        .state
+        .metrics
+        .otlp_batches_rejected_oversized
+        .load(Ordering::Relaxed);
+    let mut tiny_kv_res = vec![
+        kv_str("xdr.agent.id", &id_a),
+        kv_str("host.name", "orders-pod-1"),
+    ];
+    for i in 0..16u8 {
+        tiny_kv_res.push(kv_str(&((b'a' + i) as char).to_string(), "1"));
+    }
+    let amp_req = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: tiny_kv_res,
+                dropped_attributes_count: 0,
+            }),
+            scope_logs: vec![ScopeLogs {
+                scope: None,
+                log_records: (0..1_050)
+                    .map(|_| LogRecord {
+                        time_unix_nano: unix_now_ns() as u64,
+                        severity_number: SeverityNumber::Debug as i32,
+                        ..Default::default()
+                    })
+                    .collect(),
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+    let amp_wire = amp_req.encode_to_vec();
+    // 3a. HTTP POST /v1/logs -> 413 PAYLOAD_TOO_LARGE
+    let (http_st, _) = send_raw_http1(
+        node_b.addrs.data_otlp_http,
+        None,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/logs")
+            .header(
+                HOST,
+                format!("127.0.0.1:{}", node_b.addrs.data_otlp_http.port()),
+            )
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .header(CONTENT_LENGTH, amp_wire.len())
+            .body(Full::new(Bytes::from(amp_wire)))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(http_st, 413, "HTTP 1B amplification batch must return 413");
+    assert_eq!(
+        node_b
+            .state
+            .metrics
+            .otlp_batches_rejected_oversized
+            .load(Ordering::Relaxed),
+        oversized_before + 1
+    );
+
+    // 3b. gRPC LogsService/Export -> ResourceExhausted
+    let grpc_err = otlp_b.export(amp_req).await.unwrap_err();
+    assert_eq!(
+        grpc_err.code(),
+        tonic::Code::ResourceExhausted,
+        "gRPC 1B amplification batch must return ResourceExhausted"
+    );
+    assert_eq!(
+        node_b
+            .state
+            .metrics
+            .otlp_batches_rejected_oversized
+            .load(Ordering::Relaxed),
+        oversized_before + 2
+    );
+
+    mock_task.abort();
+    node_jsonl.shutdown().await;
+    node_b.shutdown().await;
+    node_c.shutdown().await;
+    for d in [dir_jsonl, dir_b, dir_c] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

@@ -22,8 +22,9 @@ use xdr_appsec_engine::{
 };
 use xdr_proto::{
     ControlMode, DsseDoc, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,
-    MAX_EXTRA_RESOURCE_ATTRS, POLICY_KIND_APP, ResourceMeta, TrustRotationSummary, TrustState,
-    UpstreamMode, event_to_ocsf_jsonl, pb, resolve_effective_hostname, sanitize_extra_attributes,
+    MAX_EXTRA_RESOURCE_ATTRS, POLICY_KIND_APP, RESERVED_RESOURCE_ATTRS, ResourceMeta,
+    TrustRotationSummary, TrustState, UpstreamMode, event_to_ocsf_jsonl, pb,
+    resolve_effective_hostname, sanitize_extra_attributes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use xdr_proto::{RoleKey, RootTrust};
@@ -177,6 +178,21 @@ fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
     trimmed[..end].trim().to_string()
 }
 
+fn strip_url_query_and_fragment(raw: &str) -> &str {
+    raw.split(['?', '#']).next().unwrap_or("").trim()
+}
+
+fn is_valid_http_request_method(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty() && !t.eq_ignore_ascii_case("MYSQL") && !t.eq_ignore_ascii_case("FASTCGI")
+}
+
+fn is_reserved_resource_attr(key: &str) -> bool {
+    RESERVED_RESOURCE_ATTRS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(key))
+}
+
 fn sanitize_labels(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
@@ -184,10 +200,13 @@ fn sanitize_labels(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
             break;
         }
         let clean_k = sanitize_bounded_text(k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
-        if clean_k.is_empty() || out.contains_key(&clean_k) {
+        if clean_k.is_empty() || is_reserved_resource_attr(&clean_k) || out.contains_key(&clean_k) {
             continue;
         }
         let clean_v = sanitize_bounded_text(v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+        if clean_v.is_empty() {
+            continue;
+        }
         out.insert(clean_k, clean_v);
     }
     out
@@ -201,20 +220,46 @@ fn labels_to_resource_extra_attrs(labels: &BTreeMap<String, String>) -> Vec<(Str
         ("workload_name", "workload"),
     ];
 
+    let find_ci_non_empty = |target: &str| -> Option<String> {
+        labels
+            .get(target)
+            .map(|v| sanitize_bounded_text(v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES))
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                labels.iter().find_map(|(k, v)| {
+                    let clean_k = sanitize_bounded_text(k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
+                    if clean_k.eq_ignore_ascii_case(target) {
+                        let clean_v = sanitize_bounded_text(v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+                        (!clean_v.is_empty()).then_some(clean_v)
+                    } else {
+                        None
+                    }
+                })
+            })
+    };
+
     let mut attrs = Vec::with_capacity(labels.len());
     for &(canonical, alias) in CANONICAL_ALIASES {
-        if let Some(val) = labels.get(canonical).or_else(|| labels.get(alias)) {
-            attrs.push((canonical.to_string(), val.clone()));
+        if let Some(val) = find_ci_non_empty(canonical).or_else(|| find_ci_non_empty(alias)) {
+            attrs.push((canonical.to_string(), val));
         }
     }
     for (k, v) in labels {
-        let is_alias = CANONICAL_ALIASES
-            .iter()
-            .any(|&(canonical, alias)| k == canonical || k == alias);
+        let clean_k = sanitize_bounded_text(k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
+        if clean_k.is_empty() || is_reserved_resource_attr(&clean_k) {
+            continue;
+        }
+        let is_alias = CANONICAL_ALIASES.iter().any(|&(canonical, alias)| {
+            clean_k.eq_ignore_ascii_case(canonical) || clean_k.eq_ignore_ascii_case(alias)
+        });
         if is_alias {
             continue;
         }
-        attrs.push((k.clone(), v.clone()));
+        let clean_v = sanitize_bounded_text(v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+        if clean_v.is_empty() {
+            continue;
+        }
+        attrs.push((clean_k, clean_v));
     }
     sanitize_extra_attributes(&attrs)
 }
@@ -765,7 +810,7 @@ impl RaspRuntime {
         let action_lower = event.action.trim().to_ascii_lowercase();
         let is_block = matches!(
             action_lower.as_str(),
-            "block" | "blocked" | "block_request" | "circuit_isolated"
+            "block" | "blocked" | "block_request" | "circuit_isolated" | "deny"
         );
         if is_block {
             self.total_blocks.fetch_add(1, Ordering::Relaxed);
@@ -831,6 +876,9 @@ impl RaspRuntime {
                 continue;
             }
             let v = sanitize_bounded_text(&raw_v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+            if v.is_empty() {
+                continue;
+            }
             if k == "http.route" && target_path.is_empty() {
                 target_path = v.clone();
             } else if (k == "trace_id" || k == "xdr.trace_id") && trace_id.is_empty() {
@@ -844,6 +892,93 @@ impl RaspRuntime {
             attributes.insert(k, v);
         }
 
+        // Post-loop `sink_category` resolution with deterministic fallback.
+        let sink_category = attributes
+            .get("sink_category")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if action_lower == "circuit_isolated" {
+                    "workload_isolation".to_string()
+                } else {
+                    match class_uid {
+                        OCSF_CLASS_RASP_DETECTION => "sql".to_string(),
+                        OCSF_CLASS_ENTRY_PATCH => "virtual_patch".to_string(),
+                        _ => "protocol_guard".to_string(),
+                    }
+                }
+            });
+        extra_json.insert("sink_category".to_string(), sink_category.clone());
+        attributes.insert("sink_category".to_string(), sink_category.clone());
+
+        // Post-loop OTel Semantic Conventions auto-backfill (mirrored to both `attributes` and `extra_json`).
+        let resolved_http_method = attributes
+            .get("http.request.method")
+            .map(String::as_str)
+            .filter(|v| is_valid_http_request_method(v))
+            .or_else(|| {
+                ["http.method", "http_method"].iter().find_map(|key| {
+                    attributes
+                        .get(*key)
+                        .map(String::as_str)
+                        .filter(|v| is_valid_http_request_method(v))
+                })
+            })
+            .map(|v| v.trim().to_string());
+        if let Some(method) = resolved_http_method {
+            extra_json.insert("http.request.method".to_string(), method.clone());
+            attributes.insert("http.request.method".to_string(), method);
+        } else {
+            extra_json.remove("http.request.method");
+            attributes.remove("http.request.method");
+        }
+
+        let resolved_url_path = attributes
+            .get("url.path")
+            .map(|v| strip_url_query_and_fragment(v))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ["http.path", "http.route", "http_route"]
+                    .iter()
+                    .find_map(|key| {
+                        attributes
+                            .get(*key)
+                            .map(|v| strip_url_query_and_fragment(v))
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+            .map(str::to_string);
+        if let Some(url_path) = resolved_url_path {
+            extra_json.insert("url.path".to_string(), url_path.clone());
+            attributes.insert("url.path".to_string(), url_path);
+        } else {
+            extra_json.remove("url.path");
+            attributes.remove("url.path");
+        }
+
+        let resolved_client_addr = attributes
+            .get("client.address")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                ["client.ip", "client_ip"].iter().find_map(|key| {
+                    attributes
+                        .get(*key)
+                        .map(|v| v.trim())
+                        .filter(|v| !v.is_empty())
+                })
+            })
+            .map(str::to_string);
+        if let Some(client_addr) = resolved_client_addr {
+            extra_json.insert("client.address".to_string(), client_addr.clone());
+            attributes.insert("client.address".to_string(), client_addr);
+        } else {
+            extra_json.remove("client.address");
+            attributes.remove("client.address");
+        }
+
         let status = if is_block { "blocked" } else { "audited" };
         let raw_json = serde_json::json!({
             "class_uid": class_uid,
@@ -851,6 +986,7 @@ impl RaspRuntime {
             "activity_name": activity_name,
             "severity_id": event.severity_id,
             "status": status,
+            "blocked": is_block,
             "message": event.message,
             "finding_info": {
                 "uid": rule_id,
@@ -866,6 +1002,7 @@ impl RaspRuntime {
                 "rule_id": rule_id,
                 "action": event.action,
                 "protection_mode": protection_mode,
+                "sink_category": sink_category,
                 "suppressed_count": suppressed_count,
                 "attributes": extra_json,
             }
@@ -1649,6 +1786,8 @@ impl RaspRuntime {
             "class_uid": OCSF_CLASS_RASP_DETECTION,
             "activity_id": 2,
             "severity_id": 5,
+            "status": "audited",
+            "blocked": false,
             "message": reason,
             "xdr_rasp": {
                 "rule_id": "policy.dsse_integrity_failed",
@@ -1750,14 +1889,36 @@ impl RaspRuntime {
             if !r.request_id.is_empty() {
                 attributes.insert("request_id".to_string(), r.request_id.clone());
             }
+            let clean_client_addr =
+                sanitize_bounded_text(&r.client_ip, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+            if !clean_client_addr.is_empty() {
+                attributes.insert("client.address".to_string(), clean_client_addr);
+            }
+            let clean_http_method =
+                sanitize_bounded_text(&r.method, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+            if is_valid_http_request_method(&clean_http_method) {
+                attributes.insert("http.request.method".to_string(), clean_http_method);
+            }
+            let clean_path = sanitize_bounded_text(
+                strip_url_query_and_fragment(&r.path),
+                MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,
+            );
+            let clean_url_path = if !clean_path.is_empty() {
+                clean_path
+            } else {
+                sanitize_bounded_text(
+                    strip_url_query_and_fragment(route),
+                    MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,
+                )
+            };
+            if !clean_url_path.is_empty() {
+                attributes.insert("url.path".to_string(), clean_url_path);
+            }
         }
 
-        let severity_id = if result.action.should_block() { 4 } else { 3 };
-        let status = if result.action.should_block() {
-            "blocked"
-        } else {
-            "audited"
-        };
+        let blocked = result.action.should_block();
+        let severity_id = if blocked { 4 } else { 3 };
+        let status = if blocked { "blocked" } else { "audited" };
         let activity_id = if result.class_uid == OCSF_CLASS_RASP_DETECTION {
             2
         } else {
@@ -1769,6 +1930,7 @@ impl RaspRuntime {
             "activity_id": activity_id,
             "severity_id": severity_id,
             "status": status,
+            "blocked": blocked,
             "message": result.detail,
             "finding_info": {
                 "uid": result.rule_id,
@@ -2821,5 +2983,642 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rasp_maybe_enqueue_event_emits_top_level_blocked_sink_category_and_otel_semconv_attrs() {
+        // 1. Blocked SQLi in Compatible mode strips query/fragment from `url.path` and emits OTel keys alongside legacy keys.
+        let rt_block = RaspRuntime::from_json_str(r#"{"runtime_kind":"python"}"#).unwrap();
+        let req = RequestContext {
+            request_id: "req-otel-1".into(),
+            trace_id: "0123456789abcdef0123456789abcdef".into(),
+            span_id: "0123456789abcdef".into(),
+            client_ip: " 203.0.113.42 ".into(),
+            method: "POST".into(),
+            path: "/api/orders?token=secret#frag".into(),
+            route: "/api/orders".into(),
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let sink = SinkPayload::Sql {
+            dialect: SqlDialect::MySql,
+            query: "SELECT * FROM orders WHERE id = '1' OR '1'='1'".into(),
+            parameterized: false,
+        };
+        let verdict =
+            VerdictWire::from_bytes(&rt_block.eval_tlv(&encode_eval_frame(Some(&req), &sink)))
+                .unwrap();
+        assert_eq!(verdict.action, VerdictAction::BlockRequest);
+
+        let batch = rt_block.drain_events(8);
+        assert_eq!(batch.len(), 1);
+        let ev = &batch[0];
+        let raw: serde_json::Value = serde_json::from_str(&ev.raw_json).unwrap();
+        assert_eq!(raw["blocked"], true);
+        assert_eq!(raw["status"], "blocked");
+        assert_eq!(raw["xdr_rasp"]["sink_category"], "sql");
+        assert_eq!(
+            ev.attributes.get("sink_category").map(String::as_str),
+            Some("sql")
+        );
+        assert_eq!(
+            ev.attributes.get("http.request.method").map(String::as_str),
+            Some("POST")
+        );
+        assert_eq!(
+            ev.attributes.get("url.path").map(String::as_str),
+            Some("/api/orders")
+        );
+        assert_eq!(
+            ev.attributes.get("client.address").map(String::as_str),
+            Some("203.0.113.42")
+        );
+        // Legacy keys retained for backward compatibility.
+        assert_eq!(
+            ev.attributes.get("http_method").map(String::as_str),
+            Some("POST")
+        );
+        assert_eq!(
+            ev.attributes.get("http_route").map(String::as_str),
+            Some("/api/orders")
+        );
+        assert_eq!(
+            ev.attributes.get("client_ip").map(String::as_str),
+            Some(" 203.0.113.42 ")
+        );
+
+        // 2. Audited SQLi in ObserveOnly mode emits `blocked: false`, falls back to `route` when `path` is query-only,
+        //    and suppresses sentinel methods (`MYSQL` / `FASTCGI`) from `http.request.method`.
+        let mut observe_pol = AppSecPolicy::default_compatible();
+        observe_pol.mode = AppProtectionMode::ObserveOnly;
+        let rt_obs = RaspRuntime::new(RaspConfig {
+            runtime_kind: "go".into(),
+            allow_unsigned_local_policy: true,
+            initial_policy_json: serde_json::to_string(&observe_pol).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        let req_obs = RequestContext {
+            request_id: "req-otel-2".into(),
+            client_ip: "198.51.100.7".into(),
+            method: "MYSQL".into(),
+            path: "?token=secret#frag".into(),
+            route: "/db/query?ignored=1#top".into(),
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let verdict_obs =
+            VerdictWire::from_bytes(&rt_obs.eval_tlv(&encode_eval_frame(Some(&req_obs), &sink)))
+                .unwrap();
+        assert_eq!(verdict_obs.action, VerdictAction::AuditWouldBlock);
+
+        let obs_batch = rt_obs.drain_events(8);
+        assert_eq!(obs_batch.len(), 1);
+        let obs_ev = &obs_batch[0];
+        let obs_raw: serde_json::Value = serde_json::from_str(&obs_ev.raw_json).unwrap();
+        assert_eq!(obs_raw["blocked"], false);
+        assert_eq!(obs_raw["status"], "audited");
+        assert_eq!(
+            obs_ev.attributes.get("sink_category").map(String::as_str),
+            Some("sql")
+        );
+        assert_eq!(
+            obs_ev.attributes.get("url.path").map(String::as_str),
+            Some("/db/query")
+        );
+        assert_eq!(
+            obs_ev.attributes.get("client.address").map(String::as_str),
+            Some("198.51.100.7")
+        );
+        assert!(!obs_ev.attributes.contains_key("http.request.method"));
+
+        // 3. Policy integrity tamper event emits top-level `blocked: false` and `status: "audited"`.
+        rt_block.push_integrity_tamper_event("static_app_policy", "signature mismatch");
+        let tamper_batch = rt_block.drain_events(8);
+        assert_eq!(tamper_batch.len(), 1);
+        let tamper_raw: serde_json::Value =
+            serde_json::from_str(&tamper_batch[0].raw_json).unwrap();
+        assert_eq!(tamper_raw["blocked"], false);
+        assert_eq!(tamper_raw["status"], "audited");
+    }
+
+    #[test]
+    fn record_gateway_event_aligns_blocked_sink_category_fallbacks_and_otel_backfill() {
+        let rt = RaspRuntime::new(RaspConfig {
+            agent_id: "gw-schema-test".into(),
+            service_name: "xdr-gateway-guard".into(),
+            runtime_kind: "gateway-http".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. `"deny"` maps to `blocked: true`; explicit `sink_category` is preserved;
+        //    reversed `[("http.route", "/a"), ("http.path", "/a/1?secret=1#x")]` resolves `url.path = "/a/1"`;
+        //    explicit empty `("url.path", " ")` falls back cleanly; `extra_json` mirrors `attributes`.
+        rt.record_gateway_event(GatewaySecurityEvent {
+            class_uid: OCSF_CLASS_ENTRY_PATCH,
+            severity_id: 4,
+            activity_name: "gateway_http".into(),
+            rule_id: "gateway.uri.traversal".into(),
+            action: "deny".into(),
+            message: "blocked traversal".into(),
+            dedup_key: "case-1".into(),
+            extra_attrs: vec![
+                ("sink_category".into(), "uri_path".into()),
+                ("url.path".into(), "   ".into()),
+                ("http.route".into(), "/a".into()),
+                ("http.path".into(), "/a/1?secret=1#x".into()),
+                ("http.method".into(), "GET".into()),
+                ("client.address".into(), " ".into()),
+                ("client_ip".into(), "198.51.100.20".into()),
+            ],
+        });
+
+        // 2. Empty `("sink_category", "")` fallbacks:
+        //    - 6002 -> "sql"
+        //    - 6003 -> "virtual_patch"
+        //    - 6001 -> "protocol_guard"
+        //    - action == "circuit_isolated" -> "workload_isolation" (takes precedence over class_uid)
+        rt.record_gateway_event(GatewaySecurityEvent {
+            class_uid: OCSF_CLASS_RASP_DETECTION,
+            severity_id: 4,
+            activity_name: "gateway_mysql".into(),
+            rule_id: "sqli.union".into(),
+            action: "block_request".into(),
+            message: "sqli".into(),
+            dedup_key: "case-2-sql".into(),
+            extra_attrs: vec![
+                ("sink_category".into(), "".into()),
+                ("http.method".into(), "MYSQL".into()),
+                ("http.route".into(), "/mysql/query".into()),
+                ("client_ip".into(), "10.0.0.12".into()),
+            ],
+        });
+        rt.record_gateway_event(GatewaySecurityEvent {
+            class_uid: OCSF_CLASS_ENTRY_PATCH,
+            severity_id: 3,
+            activity_name: "gateway_http".into(),
+            rule_id: "vp.audit".into(),
+            action: "would_block".into(),
+            message: "audit vpatch".into(),
+            dedup_key: "case-3-vpatch".into(),
+            extra_attrs: vec![
+                ("sink_category".into(), " \x07 ".into()),
+                ("url.path".into(), "/v1/items?secret=tok#frag".into()),
+                ("http_method".into(), "POST".into()),
+                ("client.ip".into(), "10.0.0.13".into()),
+            ],
+        });
+        rt.record_gateway_event(GatewaySecurityEvent {
+            class_uid: 6001,
+            severity_id: 3,
+            activity_name: "gateway_fastcgi".into(),
+            rule_id: "gateway.fastcgi.malformed_params".into(),
+            action: "block_request".into(),
+            message: "malformed".into(),
+            dedup_key: "case-4-proto".into(),
+            extra_attrs: vec![
+                ("http.method".into(), "FASTCGI".into()),
+                ("http.request.method".into(), "FASTCGI".into()),
+                ("url.path".into(), "?secret=1#x".into()),
+                ("http_route".into(), "/".into()),
+                ("client_ip".into(), "10.0.0.14".into()),
+            ],
+        });
+        rt.record_gateway_event(GatewaySecurityEvent {
+            class_uid: OCSF_CLASS_RASP_DETECTION,
+            severity_id: 4,
+            activity_name: "gateway_mysql".into(),
+            rule_id: "workload.circuit_isolated".into(),
+            action: "circuit_isolated".into(),
+            message: "isolated".into(),
+            dedup_key: "case-5-iso".into(),
+            extra_attrs: vec![
+                ("sink_category".into(), "".into()),
+                ("http.route".into(), "/mysql/query".into()),
+                ("client_ip".into(), "10.0.0.15".into()),
+            ],
+        });
+        rt.record_gateway_event(GatewaySecurityEvent {
+            class_uid: OCSF_CLASS_RASP_DETECTION,
+            severity_id: 3,
+            activity_name: "gateway_mysql".into(),
+            rule_id: "sqli.observe_minimal".into(),
+            action: "would_block".into(),
+            message: "audited mysql event without path/method".into(),
+            dedup_key: "case-6-minimal-mysql".into(),
+            extra_attrs: vec![
+                ("client.ip".into(), "10.0.0.16".into()),
+                ("db.system".into(), "mysql".into()),
+            ],
+        });
+
+        let events = rt.drain_events(16);
+        assert_eq!(events.len(), 6);
+
+        // Check Case 1: deny + explicit uri_path + reversed http.route/http.path + empty url.path fallback
+        let ev1 = &events[0];
+        let raw1: serde_json::Value = serde_json::from_str(&ev1.raw_json).unwrap();
+        assert_eq!(raw1["blocked"], true);
+        assert_eq!(raw1["status"], "blocked");
+        assert_eq!(raw1["xdr_gateway"]["sink_category"], "uri_path");
+        assert_eq!(
+            ev1.attributes.get("sink_category").map(String::as_str),
+            Some("uri_path")
+        );
+        assert_eq!(
+            ev1.attributes.get("url.path").map(String::as_str),
+            Some("/a/1")
+        );
+        assert_eq!(
+            ev1.attributes
+                .get("http.request.method")
+                .map(String::as_str),
+            Some("GET")
+        );
+        assert_eq!(
+            ev1.attributes.get("client.address").map(String::as_str),
+            Some("198.51.100.20")
+        );
+        assert_eq!(
+            raw1["xdr_gateway"]["attributes"]["sink_category"],
+            "uri_path"
+        );
+        assert_eq!(raw1["xdr_gateway"]["attributes"]["url.path"], "/a/1");
+        assert_eq!(
+            raw1["xdr_gateway"]["attributes"]["http.request.method"],
+            "GET"
+        );
+        assert_eq!(
+            raw1["xdr_gateway"]["attributes"]["client.address"],
+            "198.51.100.20"
+        );
+
+        // Check Case 2: 6002 fallback -> "sql", MYSQL sentinel excluded from http.request.method
+        let ev2 = &events[1];
+        let raw2: serde_json::Value = serde_json::from_str(&ev2.raw_json).unwrap();
+        assert_eq!(raw2["blocked"], true);
+        assert_eq!(raw2["xdr_gateway"]["sink_category"], "sql");
+        assert_eq!(
+            ev2.attributes.get("sink_category").map(String::as_str),
+            Some("sql")
+        );
+        assert_eq!(
+            ev2.attributes.get("url.path").map(String::as_str),
+            Some("/mysql/query")
+        );
+        assert_eq!(
+            ev2.attributes.get("client.address").map(String::as_str),
+            Some("10.0.0.12")
+        );
+        assert!(!ev2.attributes.contains_key("http.request.method"));
+        assert!(
+            raw2["xdr_gateway"]["attributes"]
+                .get("http.request.method")
+                .is_none()
+        );
+        assert_eq!(raw2["xdr_gateway"]["attributes"]["sink_category"], "sql");
+
+        // Check Case 3: 6003 fallback -> "virtual_patch", audited -> blocked=false, explicit url.path stripped
+        let ev3 = &events[2];
+        let raw3: serde_json::Value = serde_json::from_str(&ev3.raw_json).unwrap();
+        assert_eq!(raw3["blocked"], false);
+        assert_eq!(raw3["status"], "audited");
+        assert_eq!(raw3["xdr_gateway"]["sink_category"], "virtual_patch");
+        assert_eq!(
+            ev3.attributes.get("sink_category").map(String::as_str),
+            Some("virtual_patch")
+        );
+        assert_eq!(
+            ev3.attributes.get("url.path").map(String::as_str),
+            Some("/v1/items")
+        );
+        assert_eq!(
+            ev3.attributes
+                .get("http.request.method")
+                .map(String::as_str),
+            Some("POST")
+        );
+        assert_eq!(
+            ev3.attributes.get("client.address").map(String::as_str),
+            Some("10.0.0.13")
+        );
+        assert_eq!(raw3["xdr_gateway"]["attributes"]["url.path"], "/v1/items");
+        assert_eq!(
+            raw3["xdr_gateway"]["attributes"]["http.request.method"],
+            "POST"
+        );
+        assert_eq!(
+            raw3["xdr_gateway"]["attributes"]["client.address"],
+            "10.0.0.13"
+        );
+
+        // Check Case 4: 6001 fallback -> "protocol_guard", FASTCGI sentinel excluded, query-only url.path falls back to http_route
+        let ev4 = &events[3];
+        let raw4: serde_json::Value = serde_json::from_str(&ev4.raw_json).unwrap();
+        assert_eq!(raw4["blocked"], true);
+        assert_eq!(raw4["xdr_gateway"]["sink_category"], "protocol_guard");
+        assert_eq!(
+            ev4.attributes.get("sink_category").map(String::as_str),
+            Some("protocol_guard")
+        );
+        assert_eq!(
+            ev4.attributes.get("url.path").map(String::as_str),
+            Some("/")
+        );
+        assert_eq!(
+            ev4.attributes.get("client.address").map(String::as_str),
+            Some("10.0.0.14")
+        );
+        assert!(!ev4.attributes.contains_key("http.request.method"));
+        assert!(
+            raw4["xdr_gateway"]["attributes"]
+                .get("http.request.method")
+                .is_none()
+        );
+        assert_eq!(raw4["xdr_gateway"]["attributes"]["url.path"], "/");
+
+        // Check Case 5: circuit_isolated fallback -> "workload_isolation" (overrides class_uid 6002)
+        let ev5 = &events[4];
+        let raw5: serde_json::Value = serde_json::from_str(&ev5.raw_json).unwrap();
+        assert_eq!(raw5["blocked"], true);
+        assert_eq!(raw5["xdr_gateway"]["sink_category"], "workload_isolation");
+        assert_eq!(
+            ev5.attributes.get("sink_category").map(String::as_str),
+            Some("workload_isolation")
+        );
+        assert_eq!(
+            raw5["xdr_gateway"]["attributes"]["sink_category"],
+            "workload_isolation"
+        );
+
+        // Check Case 6: only client.ip + db.system supplied -> populates client.address,
+        // does NOT fabricate url.path or http.request.method.
+        let ev6 = &events[5];
+        let raw6: serde_json::Value = serde_json::from_str(&ev6.raw_json).unwrap();
+        assert_eq!(raw6["blocked"], false);
+        assert_eq!(raw6["status"], "audited");
+        assert_eq!(raw6["xdr_gateway"]["sink_category"], "sql");
+        assert_eq!(
+            ev6.attributes.get("sink_category").map(String::as_str),
+            Some("sql")
+        );
+        assert_eq!(
+            ev6.attributes.get("client.address").map(String::as_str),
+            Some("10.0.0.16")
+        );
+        assert_eq!(
+            ev6.attributes.get("db.system").map(String::as_str),
+            Some("mysql")
+        );
+        assert_eq!(
+            raw6["xdr_gateway"]["attributes"]["client.address"],
+            "10.0.0.16"
+        );
+        assert!(!ev6.attributes.contains_key("url.path"));
+        assert!(!ev6.attributes.contains_key("http.request.method"));
+        assert!(raw6["xdr_gateway"]["attributes"].get("url.path").is_none());
+        assert!(
+            raw6["xdr_gateway"]["attributes"]
+                .get("http.request.method")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn r2_wl_low_02_blank_canonical_label_does_not_shadow_short_alias_and_ci_alias_resolves() {
+        // 1. Blank canonical key must NEVER shadow non-empty short alias, and blank custom keys are dropped.
+        let mut raw_blank_canonical = BTreeMap::new();
+        raw_blank_canonical.insert("k8s.namespace.name".into(), "   ".into());
+        raw_blank_canonical.insert("namespace".into(), "prod".into());
+        raw_blank_canonical.insert("empty_custom".into(), "\x07  \n".into());
+        raw_blank_canonical.insert("team".into(), "secops".into());
+
+        // Direct call on unsanitized map
+        let direct = labels_to_resource_extra_attrs(&raw_blank_canonical);
+        assert!(direct.contains(&("k8s.namespace.name".into(), "prod".into())));
+        assert!(direct.contains(&("team".into(), "secops".into())));
+        assert!(
+            !direct
+                .iter()
+                .any(|(k, _)| k == "namespace" || k == "empty_custom")
+        );
+
+        // Via RaspRuntime::new (which runs sanitize_labels first)
+        let rt_blank = RaspRuntime::new(RaspConfig {
+            labels: raw_blank_canonical,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!rt_blank.config().labels.contains_key("k8s.namespace.name"));
+        assert!(!rt_blank.config().labels.contains_key("empty_custom"));
+        assert_eq!(
+            rt_blank
+                .config()
+                .labels
+                .get("namespace")
+                .map(String::as_str),
+            Some("prod")
+        );
+        let extra = &rt_blank.resource_meta().extra_attributes;
+        assert!(extra.contains(&("k8s.namespace.name".into(), "prod".into())));
+        assert!(
+            !extra
+                .iter()
+                .any(|(k, _)| k == "namespace" || k == "empty_custom")
+        );
+
+        // 2. Case-insensitive uppercase short alias (`NAMESPACE`) resolves cleanly without duplicate key.
+        let mut upper_alias = BTreeMap::new();
+        upper_alias.insert("NAMESPACE".into(), "staging".into());
+        let rt_upper = RaspRuntime::new(RaspConfig {
+            labels: upper_alias,
+            ..Default::default()
+        })
+        .unwrap();
+        let extra_upper = &rt_upper.resource_meta().extra_attributes;
+        assert_eq!(
+            extra_upper,
+            &vec![("k8s.namespace.name".to_string(), "staging".to_string())]
+        );
+
+        // 3. Blank canonical key + uppercase alias (`NAMESPACE`) resolves to alias value cleanly.
+        let mut mixed = BTreeMap::new();
+        mixed.insert("k8s.namespace.name".into(), "   ".into());
+        mixed.insert("NAMESPACE".into(), "prod".into());
+        let extra_mixed = labels_to_resource_extra_attrs(&mixed);
+        assert_eq!(
+            extra_mixed,
+            vec![("k8s.namespace.name".to_string(), "prod".to_string())]
+        );
+    }
+
+    #[test]
+    fn r2_low_02_maybe_enqueue_event_sanitizes_and_bounds_otel_attrs_and_rejects_padded_sentinels()
+    {
+        let rt = RaspRuntime::from_json_str(r#"{"runtime_kind":"python"}"#).unwrap();
+        let sink = SinkPayload::Sql {
+            dialect: SqlDialect::MySql,
+            query: "SELECT * FROM users WHERE id = '1' OR '1'='1'".into(),
+            parameterized: false,
+        };
+
+        // 1. Control-char-padded "MY\x00SQL" rejected from http.request.method;
+        //    control chars stripped & >512B url.path bounded; client.address sanitized.
+        let long_path = format!("/api/\x00\x07{}?token=secret#frag", "a".repeat(600));
+        let req = RequestContext {
+            request_id: "req-r2-low-02-a".into(),
+            client_ip: " 203.0.\x00113.55\n ".into(),
+            method: "MY\x00SQL".into(),
+            path: long_path,
+            route: "/api/fallback".into(),
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let verdict =
+            VerdictWire::from_bytes(&rt.eval_tlv(&encode_eval_frame(Some(&req), &sink))).unwrap();
+        assert_eq!(verdict.action, VerdictAction::BlockRequest);
+
+        // 2. Control-char-only path before `?` falls back to sanitized route,
+        //    and control-char-padded "FA\x07STCGI" is rejected from http.request.method.
+        let req2 = RequestContext {
+            request_id: "req-r2-low-02-b".into(),
+            client_ip: "198.51.100.8".into(),
+            method: "FA\x07STCGI".into(),
+            path: "\x00\x07?token=secret#frag".into(),
+            route: "/clean/\x07route?q=1#top".into(),
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let verdict2 =
+            VerdictWire::from_bytes(&rt.eval_tlv(&encode_eval_frame(Some(&req2), &sink))).unwrap();
+        assert_eq!(verdict2.action, VerdictAction::BlockRequest);
+
+        let batch = rt.drain_events(8);
+        assert_eq!(batch.len(), 2);
+
+        let ev1 = &batch[0];
+        assert_eq!(
+            ev1.attributes.get("client.address").map(String::as_str),
+            Some("203.0.113.55")
+        );
+        assert!(
+            !ev1.attributes.contains_key("http.request.method"),
+            "control-char-padded MY\\x00SQL must be rejected: {:?}",
+            ev1.attributes.get("http.request.method")
+        );
+        let url_path = ev1
+            .attributes
+            .get("url.path")
+            .expect("url.path must be present");
+        assert!(
+            url_path.len() <= MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,
+            "url.path must be bounded to <= 512B, got {}B",
+            url_path.len()
+        );
+        assert_eq!(url_path.len(), MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+        assert!(!url_path.chars().any(|ch| ch.is_ascii_control()));
+        assert!(!url_path.contains("secret") && !url_path.contains("frag"));
+        assert!(url_path.starts_with("/api/aaa"));
+
+        let ev2 = &batch[1];
+        assert!(
+            !ev2.attributes.contains_key("http.request.method"),
+            "control-char-padded FA\\x07STCGI must be rejected"
+        );
+        assert_eq!(
+            ev2.attributes.get("url.path").map(String::as_str),
+            Some("/clean/route")
+        );
+    }
+
+    #[test]
+    fn r2_high_02_mixed_case_reserved_keys_stripped_from_labels_and_resource_extra_attrs() {
+        let mut raw = BTreeMap::new();
+        raw.insert("SERVICE.NAME".into(), "spoofed-service".into());
+        raw.insert("Host.Name".into(), "spoofed-host".into());
+        raw.insert("XDR.AGENT.ID".into(), "spoofed-agent".into());
+        raw.insert("XDR.PROBE_LAYER".into(), "host".into());
+        raw.insert(" \x07Xdr.Upstream.Mode\n ".into(), "master".into());
+        raw.insert("K8S.NAMESPACE.NAME".into(), "   ".into());
+        raw.insert("Namespace".into(), "prod".into());
+        raw.insert("team".into(), "secops".into());
+
+        // 1. Direct `sanitize_labels`: drops mixed-case/padded reserved keys and empty values.
+        let sanitized = sanitize_labels(&raw);
+        assert!(
+            !sanitized.keys().any(|k| is_reserved_resource_attr(k)),
+            "reserved keys must not survive sanitize_labels: {sanitized:?}"
+        );
+        assert!(!sanitized.contains_key("K8S.NAMESPACE.NAME"));
+        assert_eq!(sanitized.get("Namespace").map(String::as_str), Some("prod"));
+        assert_eq!(sanitized.get("team").map(String::as_str), Some("secops"));
+
+        // 2. Direct `labels_to_resource_extra_attrs` (defense-in-depth on unsanitized input):
+        //    drops mixed-case reserved keys and resolves mixed-case alias when canonical is blank.
+        let direct_extra = labels_to_resource_extra_attrs(&raw);
+        assert!(
+            !direct_extra
+                .iter()
+                .any(|(k, _)| is_reserved_resource_attr(k)),
+            "reserved keys must not survive labels_to_resource_extra_attrs: {direct_extra:?}"
+        );
+        assert_eq!(
+            direct_extra,
+            vec![
+                ("k8s.namespace.name".to_string(), "prod".to_string()),
+                ("team".to_string(), "secops".to_string()),
+            ]
+        );
+
+        // 3. End-to-end via `RaspRuntime::new` and OTLP Resource serialization.
+        let rt = RaspRuntime::new(RaspConfig {
+            agent_id: "real-agent-1".into(),
+            service_name: "real-service".into(),
+            hostname: "real-host".into(),
+            labels: raw,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !rt.config()
+                .labels
+                .keys()
+                .any(|k| is_reserved_resource_attr(k))
+        );
+        assert_eq!(rt.resource_meta().extra_attributes, direct_extra);
+
+        let otlp = xdr_proto::events_to_otlp_request(&rt.resource_meta(), &[]);
+        let res_attrs = &otlp.resource_logs[0].resource.as_ref().unwrap().attributes;
+        let matching_ci = |target: &str| -> Vec<(&str, &str)> {
+            res_attrs
+                .iter()
+                .filter(|kv| kv.key.eq_ignore_ascii_case(target))
+                .filter_map(|kv| match kv.value.as_ref()?.value.as_ref()? {
+                    xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => {
+                        Some((kv.key.as_str(), s.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            matching_ci("service.name"),
+            vec![("service.name", "real-service")]
+        );
+        assert_eq!(matching_ci("host.name"), vec![("host.name", "real-host")]);
+        assert_eq!(
+            matching_ci("xdr.agent.id"),
+            vec![("xdr.agent.id", "real-agent-1")]
+        );
+        assert_eq!(
+            matching_ci("xdr.probe_layer"),
+            vec![("xdr.probe_layer", "application")]
+        );
+        assert_eq!(
+            matching_ci("k8s.namespace.name"),
+            vec![("k8s.namespace.name", "prod")]
+        );
+        assert_eq!(matching_ci("team"), vec![("team", "secops")]);
     }
 }

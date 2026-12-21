@@ -1,6 +1,6 @@
 # XDR Monorepo 全仓独立对抗性审查与闭环修复台账（Gate R1 + Gate R2 + 全仓 6 路复审）
 
-本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 10 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
+本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 11 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
 
 ## 1. 双门禁独立只读对抗审查治理方法
 
@@ -9,7 +9,7 @@
 1. **Gate R1（立项/规格补盲门禁）**：每份 OpenSpec 变更提案完稿后、正式编码前，必须派遣独立只读审计子代理（`adversarial-reviewer`，禁用写工具）从攻击者与运维故障视角逐条挑刺边界竞态、密码学逃逸、资源耗尽与架构耦合，并合入规格修订通过 `openspec validate --all`。
 2. **Gate R2（实现后代码对抗审计门禁）**：全部实现代码与单元测试就绪后、OpenSpec 归档前，必须派遣全新的独立只读审计子代理逐行审计源码与测试覆盖，所有确认有效的 `CRITICAL` / `HIGH` / `MEDIUM` 发现均须落盘修复、补充针对性对抗回归测试并复验通过，方可归档。
 
-## 2. 全仓 10 轮独立对抗审查总览
+## 2. 全仓 11 轮独立对抗审查总览
 
 | 轮次 | 门禁阶段 | 覆盖范围 | 发现分级统计 | 闭环状态 |
 | --- | --- | --- | --- | --- |
@@ -23,8 +23,9 @@
 | **`R-L5-Code`** | Gate R2 代码审计 | `master/ctl`（`xdr-ctl`）与 `master/server`（`xdr-master`） | 4C / 10H / 5M / 1L（20 项） | 100% 修复并归档（`xdr-ctl` 12/12、`xdr-master` 37 单元 + 5 端到端集成） |
 | **`Round 9`** | 全仓 6 路独立深度复审 | 全仓 285 个文件（13 个 Rust Crate、双组 CO-RE BPF C、Python/Go/Java/Node 四语言 RASP、Proto、7 大 OpenSpec 规格与文档） | 5C / 23H / 17M / 7L（52 项） | 52/52 按 Tier 1 权威归属单源根治并补齐跨层端到端回归测试 |
 | **`Round 10`** | Owner 架构审查 + Gate R1 规格审计 + Gate R2 双路代码审计 | `refactor-gateway-plane-and-owner-remediations`（新增 Tier 2 `planes/gateway/guard` / `xdr-gateway-guard`、`xdr-proto`、`xdr-appsec-ffi`、`xdr-lsm-policy`、`xdr-netsec-engine`、`planes/host/{bpf,agent}`、`planes/network/ndr-sensor`、`master/server`、8 大权威规格与文档） | Owner 12 项（4C/6H/2M）+ Gate R1 12 项（2C/5H/4M/1L）+ Gate R2 双路 18 项（`GW` 1C/5H/4M/2L + `R2-HNM-01..06` 6 项），合计 42 项 | 42/42 闭环修复并补齐跨层/双架构对抗回归测试 |
+| **`Round 11`** | Gate R1 规格审计 + Owner 架构审查 + Gate R2 双路代码审计 | `preserve-master-northbound-workload-attrs`（`crates/xdr-proto/src/{otlp,lib}.rs`、`master/server/src/conduits/data_otlp.rs`、`crates/xdr-appsec-ffi/src/runtime.rs`、`planes/gateway/guard/src/proxy_{http,fastcgi,mysql}.rs`、规范契约与文档） | Gate R1 8 项（2C/3H/2M/1L）+ Owner 架构审查 4 项 + Gate R2 7 项（`R2-HIGH-01..02`、`R2-MED-01..02`、`R2-LOW-01..02`、`R2-WL-LOW-02`，即 2H/2M/3L），合计 19 项 | 19/19 闭环修复并补齐跨平面/多跳/抗放大对抗回归测试 |
 
-合计：**10 轮独立对抗审查，捕获并闭环修复 244 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项）。
+合计：**11 轮独立对抗审查，捕获并闭环修复 263 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项；第 11 轮 19 项含 Gate R1 2C/3H/2M/1L、Owner 架构审查 4 项、Gate R2 2H/2M/3L）。
 
 ## 3. 各层代表性高危缺陷与根治方案
 
@@ -166,3 +167,38 @@
 | **`R2-HNM-03`（MEDIUM）** | `planes/host/bpf/lsm/xdr_lsm.bpf.c`、`crates/xdr-lsm-policy/src/evaluator.rs` | `lsm_bprm_committed_creds` 阶段二命中 `strictZeroToctou` 子句但未触发 `SIGKILL`（如 `ACT_POST` 或 `ObserveOnly`/`Compatible` 下 `Override`）时原先遗漏进程染色状态写回；同步在 BPF 内核侧（经成对 `bpf_rcu_read_lock`/`bpf_rcu_read_unlock` 更新 `task` 与 `group_leader` 的 `TASK_STATE`）及 `PolicySimulator` 补齐 `ACT_STATE_SET`/`ACT_STATE_DELETE`/`ACT_FOLLOW_CHILDREN` 1:1 语义 |
 | **`R2-HNM-04`（MEDIUM）** | `README.md` | 同步 `README.md` 至 14 个 Rust Workspace Crate（新增 `planes/gateway/guard` / `xdr-gateway-guard`）、8 大正交权威 OpenSpec 能力面（新增 `gateway-wire-protection`）、Linux `5.17+` 可睡眠 `TASK_STORAGE` BPF-LSM、双架构 `x86`+`arm64` BPF C 编译命令及包含 `-p xdr-gateway-guard` 的 Windows MinGW 交叉校验命令 |
 | **`R2-HNM-05`（LOW）** | `master/server/src/{state.rs, northbound.rs}` | 子 Master 上游注册（`run_upstream_submaster_loop` `RegisterRequest.hostname`）与父级数据保活（`send_parent_data_keepalive` `ResourceMeta.hostname`）统一改用 `xdr_proto::resolve_effective_hostname(None)`，与北向 OTLP 导出保持主机名完全一致，同时保留 `labels["master_node_id"]` 与 `agent_id` 为逻辑节点 ID，并补充独立进程环境隔离单元测试验证 `XDR_MASTER_NODE_ID != XDR_HOSTNAME` |
+
+---
+
+## 6. Round 11：`xdr-master` 北向工作负载属性保真与网关/RASP 标准事件 Schema 对齐（`preserve-master-northbound-workload-attrs`，`19/19`）
+
+为解决 `XDR_UPSTREAM_MODE=master`（含多级级联 `A -> B -> C`）下北向 OTLP 批次使用 Master 自身 `ResourceMeta` 导致叶探针 Pod/工作负载标签与 `service.name` 丢失，以及应用层 RASP / 协议网关事件与主机引擎在布尔 `"blocked"`、`sink_category` 与 OTel Semantic Conventions 上的字段割裂问题，本轮变更（`preserve-master-northbound-workload-attrs`）先后完成 **Gate R1 独立只读设计审查（8 项）**、**Owner 架构审查（4 项）** 与 **Gate R2 独立只读代码审计（7 项）**，全部 **19 项发现**均以 Tier 1 权威单源收口并补齐回归测试。
+
+### 6.1 Gate R1 独立只读规格与设计审查（`R1-CRIT-01..02`、`R1-HIGH-01..03`、`R1-MED-01..02`、`R1-LOW-01` — 8/8）
+
+| 编号范围 | 权威归属（Canonical Owner） | 编码前合入 `design.md` / `spec.md` 的设计补盲 |
+| --- | --- | --- |
+| **`R1-CRIT-01..02`** | `master/server/src/conduits/data_otlp.rs` | 确立直连/自发记录 `xdr.origin_service_name` 权威身份覆写（先无条件清除自报值再由 `Resource.attributes["service.name"]` 或 `ProbeRecord.app_name` 写入，非 `MASTER` 拒绝 `"xdr-master"`）及多级子 Master 中继隔离（绝不用中间 Master `Resource` 覆盖叶工作负载属性）；对单 `ResourceLogs` 原始 `Resource.attributes`（`<= 256` 项）、单请求记录总数（`<= 10,000` 条）、全批提升双 Map 计费（`<= 2 MiB`，每项叠加 `128`B 开销）与单事件编码体积（`<= 3 MiB`，防 `xdr-spool` 4 MiB 毒丸）设原子 Pass 1 `413` 门控 |
+| **`R1-HIGH-01..03`** | `master/server/src/conduits/data_otlp.rs`、`crates/xdr-appsec-ffi/src/runtime.rs`、`planes/gateway/guard` | 确立“先截断 `<= 64`B 拒空白，再大小写不敏感匹配黑名单与保留键”的清洗序与 `Resource` 优先于回退注册标签的跨源三档确定性优先级（Tier 0 核心 `k8s.*`/`workload_name` 优先于 Tier 1 与 Tier 2，裁切至 `<= 16` 项 / `<= 2,048`B）；要求静态/预注册 OTLP 自动绑定仅写入过滤后的合法工作负载标签防运维键注入；规范 `record_gateway_event` / `maybe_enqueue_event` 顶层布尔 `"blocked"`、`sink_category` 回退优先级与 `?query`/`#fragment` 剥离 |
+| **`R1-MED-01..02`、`R1-LOW-01`** | `master/server/src/conduits/data_otlp.rs`、`crates/xdr-appsec-ffi/src/runtime.rs`、`planes/gateway/guard` | 明确空值在去重与别名映射前即丢弃防空规范键遮蔽短别名；明确提升写回严格后置于 `keepalive`/`watchdog`/`probe_layer`/`action`/`mode`/`rule_id` 解析且不覆盖既有单事件键；明确增量 OTel SemConv（`http.request.method`/`url.path`/`client.address`）与既有遗留键共存并禁止向 `MYSQL`/`FASTCGI` 哨兵输出 `http.request.method` |
+
+### 6.2 Owner 架构审查（4/4）
+
+| 审查捕获项 | 权威归属（Canonical Owner） | 架构级收口方案 |
+| --- | --- | --- |
+| **16 + 12 项遗漏黑名单键补齐（总计 60 键）** | `crates/xdr-proto/src/otlp.rs`、`master/server/src/conduits/data_otlp.rs` | 在 32 项过滤器/关联器/运维敏感键基础上，一次性补齐 16 项单事件请求/取证键（`http.request.method`、`url.path`、`client.address`、`http.method`、`http.path`、`http.route`、`http_method`、`http_route`、`http_status`、`client.ip`、`client_ip`、`request_id`、`category`、`evidence`、`runtime_dump_id`、`db.system`）与 12 项无前缀规范事件坐标键（`community_id`、`process_guid`、`parent_process_guid`、`username`、`conn_tuple`、`nat_conn_tuple`、`session_uid`、`cgroup_id`、`target_path`、`dropped_events`、`event_kind`、`rollup`），杜绝工作负载标签污染单事件坐标或 HTTP/取证元数据 |
+| **子 Master 多跳中继清洗与 `2 MiB` 预算门控** | `master/server/src/conduits/data_otlp.rs` | 对 `sender_is_submaster && origin_agent_id != resource_agent_id` 中继子树记录实施控制字符剥离、剔除非法内嵌 `RESERVED_RESOURCE_ATTRS`、校验并清洗 `xdr.origin_service_name`（非 `MASTER` 拒绝 `"xdr-master"`）与 `xdr.origin_hostname`，且将中继扩展工作负载属性一并计入全批 `2 MiB` 预算防失陷边缘子 Master 借中继放大或绕过清洗 |
+| **Tier 1 `direct` / `master` OTLP 与 JSONL 100% 同构** | `crates/xdr-proto/src/otlp.rs` | 在 `event_to_ocsf_jsonl` 与 `event_to_log_record`（`direct` / 默认空 `upstream_mode`）同步合入经统一过滤的工作负载属性与非 Master `xdr.origin_service_name`，确保 `direct`（OTLP / JSONL）与 `master` 北向导出在记录级工作负载归因上 100% 同构，同时保持 `master` 南向线宽精简不冗余 |
+| **Option A MySQL OTel SemConv 语义对齐** | `planes/gateway/guard/src/proxy_mysql.rs`、`crates/xdr-appsec-ffi/src/runtime.rs` | 确认 MySQL 协议网关采用 Option A 语义：输出 `db.system = "mysql"`、规范命令路径 `url.path`（如 `/mysql/query`）与 `client.address`，严格省略 `http.request.method`（不向数据库协议事件伪造 HTTP 方法），并与 `record_gateway_event` 哨兵屏蔽保持一致 |
+
+### 6.3 Gate R2 独立只读代码审计（`R2-HIGH-01..02`、`R2-MED-01..02`、`R2-LOW-01..02`、`R2-WL-LOW-02` — 7/7）
+
+| 编号与分级 | 权威归属（Canonical Owner） | 代码漏洞机理与回归验证闭环 |
+| --- | --- | --- |
+| **`R2-HIGH-01`（HIGH）** | `crates/xdr-proto/src/{otlp,lib}.rs`、`master/server/src/conduits/data_otlp.rs` | 将工作负载文本清洗器（`sanitize_workload_text`）、60 键 `WORKLOAD_PROMOTION_DENYLIST`、`is_denylisted_workload_key`（覆盖大小写不敏感 `RESERVED_RESOURCE_ATTRS` + 4 组前缀 `xdr.`/`ocsf.`/`telemetry.sdk.`/`rasp.`）、先截断 `<= 64`B 拒空白再规范化 4 组 K8s 短别名的 `sanitize_and_canonicalize_workload_key` 及三档优先级定型器 `finalize_promoted_workload_attrs`（`<= 16` 项 / `<= 2,048`B）收口至 Tier 1 纯 Rust 零 C `crates/xdr-proto/src/otlp.rs`（`--no-default-features` + `wasm32` 兼容），由 `merge_direct_resource_attrs`（`direct` OTLP 与 JSONL）与 `master/server/src/conduits/data_otlp.rs` 单源复用，彻底杜绝 `direct` 导出走私 `lsm_blocked`/`rasp.blocked`/`xdr.*`/`ocsf.*` 与双份实现漂移，补齐对抗单元测试 |
+| **`R2-HIGH-02`（HIGH）** | `crates/xdr-proto/src/otlp.rs` | 修复 `sanitize_extra_attributes` 在去重前未先清洗并跳过空值（允许 `("k8s.namespace.name", "   \x00 ")` 遮蔽后续合法值）、未对 `RESERVED_RESOURCE_ATTRS` 做大小写不敏感检查（放行 `"SERVICE.NAME"`/`"Host.Name"`/`"XDR.AGENT.ID"`/`"XDR.PROBE_LAYER"`）及未按小写键去重的缺陷，补齐混合大小写保留键、空值前置与大小写冲突回归测试 |
+| **`R2-MED-01`（MEDIUM）** | `master/server/src/conduits/data_otlp.rs` | 对子 Master 中继 `xdr.origin_hostname`（及 `resource_hostname`）统一应用 `xdr_proto::sanitize_hostname`（去除控制字符并按 UTF-8 边界截断至 `<= 253`B，清洗后为空回退 `resource_hostname`）；在子 Master 中继子树分支中对合法系统/黑名单键的值就地剥离 ASCII 控制字符而不截断 `detail`/`evidence` 合法长度，拒绝非小写 `xdr.*`/`ocsf.*` 伪造键（`"OCSF.CLASS_UID"`/`"XDR.ORIGIN_AGENT_ID"`/`"XDR.ROLLUP"`）与规范小写键共存，并对全部保留中继工作负载键强制大小写不敏感唯一且优先保留规范小写键（如 `("K8S.POD.NAME", "spoof")` + `("k8s.pod.name", "real")` -> 仅保留 `"k8s.pod.name" = "real"`），补齐对抗回归测试 |
+| **`R2-LOW-01`（LOW）** | `crates/xdr-proto/src/otlp.rs` | 将 `is_master_resource_meta` 与 `infer_probe_layer_from_service_name` 对齐以识别空 `probe_layer` 下的自定义 Master 服务名（如 `"regional-master"`），并将 `event_to_log_record` 的空 `upstream_mode` 统一按 `"direct"` 处理（保持 `upstream_mode == "master"` 南向精简的同时与 `event_to_ocsf_jsonl` 完全一致），补齐单元测试 |
+| **`R2-WL-LOW-02`（LOW）** | `crates/xdr-appsec-ffi/src/runtime.rs` | 修复 `sanitize_labels` 保留空值导致空白规范键（如 `"k8s.namespace.name": "   "`）在 `labels_to_resource_extra_attrs` 中遮蔽非空短别名（如 `"namespace": "prod"` / `"NAMESPACE": "prod"`）及未做大小写不敏感短别名解析的缺陷；改为在 `sanitize_labels` 丢弃清洗后空值，并在 `labels_to_resource_extra_attrs` 对 4 组 `(canonical, alias)` 实施大小写不敏感非空优先解析与回退空值过滤，补齐单元测试 |
+| **`R2-LOW-02`（LOW）** | `crates/xdr-appsec-ffi/src/runtime.rs` | 修复 `maybe_enqueue_event` 写入 OTel SemConv 属性前仅做 `.trim()` 而未剥离控制字符/限制 `<= 512`B 的缺口（允许含 NUL 的 `"MY\x00SQL"` 绕过哨兵检测或注入超长/含控制字节的 `url.path`）；对 `client.address`、`http.request.method`（先清洗再校验 `is_valid_http_request_method`）与剥离 `?`/`#` 后的 `url.path`/回退 `route` 统一应用 `sanitize_bounded_text(..., MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES)`，补齐对抗单元测试 |
+| **`R2-MED-02`（MEDIUM）** | `planes/gateway/guard/src/proxy_fastcgi.rs`、`planes/gateway/guard/tests/e2e_gateway.rs` | 修复 FastCGI 超大 `FCGI_STDIN` 阻断路径在 `FCGI_PARAMS` 缺失或畸形时将方法硬编码回退为 `"POST"`、导致 `gateway.fastcgi.body_too_large` 错误输出伪造 `http.request.method = "POST"` 的契约偏离；改为回退 `"FASTCGI"` 哨兵（与 `params_too_large` / `malformed_params` 及 `gateway-wire-protection/spec.md` 一致），补齐缺失与畸形 `FCGI_PARAMS` 超限 E2E 回归测试验证 `blocked: true`、`sink_category: "protocol_guard"` 且省略 `http.request.method` |

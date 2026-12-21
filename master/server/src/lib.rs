@@ -233,7 +233,9 @@ impl MasterNode {
             ));
         } else {
             tasks.push(tokio::spawn(
-                state.clone().run_northbound_data_keepalive_loop(shutdown_rx),
+                state
+                    .clone()
+                    .run_northbound_data_keepalive_loop(shutdown_rx),
             ));
         }
 

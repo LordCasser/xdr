@@ -69,9 +69,15 @@ pub use openc2::{
     OpenC2ArtifactSpec, OpenC2CommandEnvelope, OpenC2Receipt, OpenC2ReceiptStatus, OpenC2Target,
 };
 pub use otlp::{
-    MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES, MAX_EXTRA_RESOURCE_ATTRS,
-    RESERVED_RESOURCE_ATTRS, ResourceMeta, event_to_ocsf_jsonl, events_to_otlp_request,
-    sanitize_extra_attributes, verify_otlp_http_export_response,
+    CanonicalWorkloadMap, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,
+    MAX_EXTRA_RESOURCE_ATTRS, MAX_ORIGIN_SERVICE_NAME_BYTES, MAX_PROMOTED_WORKLOAD_ATTRS,
+    MAX_PROMOTED_WORKLOAD_BYTES_PER_RECORD, MAX_PROMOTED_WORKLOAD_KEY_BYTES,
+    MAX_PROMOTED_WORKLOAD_VAL_BYTES, RESERVED_RESOURCE_ATTRS, ResourceMeta,
+    WORKLOAD_PROMOTION_DENYLIST, event_to_ocsf_jsonl, events_to_otlp_request,
+    finalize_promoted_workload_attrs, insert_canonical_workload_attr, is_denylisted_workload_key,
+    is_forbidden_key_char, sanitize_and_canonicalize_workload_key, sanitize_bounded_workload_str,
+    sanitize_extra_attributes, sanitize_workload_text, strip_control_chars,
+    verify_otlp_http_export_response,
 };
 pub use topology::{
     CA_ENV, CERT_ENV, COMMUNITY_ID_SEED_ENV, CONTROL_ENDPOINT_ENV, CONTROL_MODE_ENV,
