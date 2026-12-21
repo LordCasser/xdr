@@ -4,10 +4,12 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::community_id::canonicalize_ip;
 use crate::protocols::AppProtocol;
 
 /// Default byte threshold after which encrypted sessions with extracted
@@ -49,6 +51,9 @@ pub const MAX_POLICY_RULES: usize = 4_096;
 pub const MAX_THREAT_INTEL_ENTRIES: usize = 100_000;
 /// Maximum byte length for a single `BinOp::SliceEq` literal operand.
 pub const MAX_SLICE_EQ_BYTES: usize = 256;
+/// Maximum number of exact `(ip, port)` endpoints allowed in
+/// [`NetSecPolicy::beacon_exclude_endpoints`].
+pub const MAX_BEACON_EXCLUDE_ENDPOINTS: usize = 1_024;
 
 /// Operating mode for the strictly passive network sensor.
 ///
@@ -136,6 +141,10 @@ pub struct NetSecPolicy {
     pub hypervision_window_secs: u64,
     #[serde(default)]
     pub hypervision_allowlist_cidrs: Vec<String>,
+    /// Exact `(ip, port)` endpoints (e.g. `"10.42.0.1:8444"`, `"[::1]:8444"`) excluded
+    /// from encrypted beacon alerting (`IOA-NET-ENC-01` / `IOA-NET-ENC-02`).
+    #[serde(default)]
+    pub beacon_exclude_endpoints: Vec<String>,
     #[serde(default)]
     pub rules: Vec<DpiRule>,
     #[serde(default)]
@@ -218,6 +227,7 @@ impl Default for NetSecPolicy {
             hypervision_max_edges: DEFAULT_HYPERVISION_MAX_EDGES,
             hypervision_window_secs: DEFAULT_HYPERVISION_WINDOW_SECS,
             hypervision_allowlist_cidrs: Vec::new(),
+            beacon_exclude_endpoints: Vec::new(),
             rules: Vec::new(),
             threat_intel: ThreatIntelBundle::default(),
         }
@@ -339,6 +349,15 @@ impl NetSecPolicy {
                     "invalid hypervision_allowlist_cidrs entry `{cidr}`"
                 )));
             }
+        }
+        if self.beacon_exclude_endpoints.len() > MAX_BEACON_EXCLUDE_ENDPOINTS {
+            return Err(PolicyError::new(format!(
+                "beacon_exclude_endpoints count {} exceeds maximum {MAX_BEACON_EXCLUDE_ENDPOINTS}",
+                self.beacon_exclude_endpoints.len()
+            )));
+        }
+        for ep in &self.beacon_exclude_endpoints {
+            let _ = parse_beacon_exclude_endpoint(ep)?;
         }
         if self.rules.len() > MAX_POLICY_RULES {
             return Err(PolicyError::new(format!(
@@ -1030,6 +1049,30 @@ fn looks_like_ja4(s: &str) -> bool {
         && c.bytes().all(|x| x.is_ascii_hexdigit())
 }
 
+/// Parses an exact beacon exclusion endpoint via strict [`SocketAddr::from_str`]
+/// (`"10.42.0.1:8444"` or `"[::1]:8444"`), requiring `port > 0`, rejecting IPv6
+/// zone/scope IDs, and canonicalizing IPv4-mapped IPv6 addresses to IPv4.
+pub fn parse_beacon_exclude_endpoint(raw: &str) -> Result<(IpAddr, u16), PolicyError> {
+    let addr = SocketAddr::from_str(raw).map_err(|_| {
+        PolicyError::new(format!(
+            "invalid beacon_exclude_endpoints entry `{raw}` (expected IP:port or [IPv6]:port)"
+        ))
+    })?;
+    if addr.port() == 0 {
+        return Err(PolicyError::new(format!(
+            "invalid beacon_exclude_endpoints entry `{raw}`: port must be > 0"
+        )));
+    }
+    if let SocketAddr::V6(v6) = addr
+        && v6.scope_id() != 0
+    {
+        return Err(PolicyError::new(format!(
+            "invalid beacon_exclude_endpoints entry `{raw}`: IPv6 scope_id is not permitted"
+        )));
+    }
+    Ok((canonicalize_ip(addr.ip()), addr.port()))
+}
+
 /// Parses an IPv4 address or CIDR string into `(network_u32, mask_u32)`.
 pub(crate) fn parse_ipv4_cidr(input: &str) -> Result<(u32, u32), PolicyError> {
     let (ip_str, prefix_len) = match input.split_once('/') {
@@ -1229,5 +1272,60 @@ mod tests {
         // R-L4-C03: max_total_carve_bytes defaults to 64 MiB and validates >= 1024.
         assert_eq!(omitted.max_total_carve_bytes, DEFAULT_MAX_TOTAL_CARVE_BYTES);
         assert!(NetSecPolicy::from_json_strict(r#"{"max_total_carve_bytes": 512}"#).is_err());
+    }
+
+    #[test]
+    fn beacon_exclude_endpoints_validation_enforces_cap_port_and_socket_addr_format() {
+        // Valid IPv4, IPv6, and IPv4-mapped IPv6 entries parse and canonicalize cleanly.
+        assert_eq!(
+            parse_beacon_exclude_endpoint("10.42.0.1:8444").expect("v4"),
+            (IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)), 8444)
+        );
+        assert_eq!(
+            parse_beacon_exclude_endpoint("[::1]:8444").expect("v6"),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), 8444)
+        );
+        assert_eq!(
+            parse_beacon_exclude_endpoint("[::ffff:10.42.0.1]:8444").expect("v4-mapped"),
+            (IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)), 8444)
+        );
+
+        // Exactly MAX_BEACON_EXCLUDE_ENDPOINTS entries is accepted.
+        let max_policy = NetSecPolicy {
+            beacon_exclude_endpoints: (1..=MAX_BEACON_EXCLUDE_ENDPOINTS)
+                .map(|i| format!("10.42.{}.{}:8444", i / 256, i % 256))
+                .collect(),
+            ..NetSecPolicy::default()
+        };
+        assert!(max_policy.validate().is_ok());
+
+        // > MAX_BEACON_EXCLUDE_ENDPOINTS entries is rejected.
+        let mut over_cap = max_policy;
+        over_cap
+            .beacon_exclude_endpoints
+            .push("10.42.99.99:8444".to_string());
+        assert!(over_cap.validate().is_err());
+
+        // Port 0 and malformed strings are rejected.
+        for bad in [
+            "10.42.0.1:0",
+            "[::1]:0",
+            "10.42.0.1",
+            "example.com:8444",
+            "",
+            "::1:8444",
+            " 10.42.0.1:8444",
+            "[fe80::1%1]:8444",
+            "10.42.0.1:99999",
+        ] {
+            let p = NetSecPolicy {
+                beacon_exclude_endpoints: vec![bad.to_string()],
+                ..NetSecPolicy::default()
+            };
+            assert!(
+                p.validate().is_err(),
+                "malformed beacon_exclude_endpoints entry `{bad}` must be rejected"
+            );
+        }
     }
 }

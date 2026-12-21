@@ -135,15 +135,37 @@
 
 #define TP_EXECVE_ARGV_OFF 24u
 #define TP_EXECVEAT_ARGV_OFF 32u
-#define LSM_ARGS_MAX_SCAN 48u
+#define LSM_ARGS_MAX_SCAN 256u
 #define PATH_SCRATCH_LEN 512u
+/* 阶段二 mm->arg_start..arg_end 有界扫描上限：512 × 512B = 256 KiB，覆盖完整 MAX_ARG_STRLEN(128 KiB) + 空参数填充 */
+#define COMMITTED_ARGS_MAX_CHUNKS 512u
 
 #define AUDIT_RATE_WINDOW_NS 100000000ULL
 #define AUDIT_RATE_BURST 128u
 
 #define EPERM_ERR (-1)
 #define EACCES_ERR (-13)
+#define MAX_LSM_ERRNO (-4095L)
 #define SIGKILL_NUM 9u
+
+ALWAYS_INLINE long clamp_lsm_deny(s32 raw_err)
+{
+    long v = (long)raw_err;
+    asm volatile("" : "+r"(v));
+    if (v >= 0L || v < MAX_LSM_ERRNO)
+        return (long)EPERM_ERR;
+    return v;
+}
+
+ALWAYS_INLINE long clamp_lsm_ret(long ret)
+{
+    asm volatile("" : "+r"(ret));
+    if (ret >= 0L)
+        return 0L;
+    if (ret < MAX_LSM_ERRNO)
+        return (long)EPERM_ERR;
+    return ret;
+}
 
 // Linux 6.2+ 睡眠型 lsm.s/* 中访问 BTF_TYPE_SAFE_RCU（如 task->group_leader）所需弱 kfunc；
 // Linux 5.17~6.1 无此 kfunc 时由加载器裁剪为静默空分支，非睡眠 lsm/* 挂点永不调用。
@@ -231,7 +253,8 @@ struct kernel_clause {
     u8 net_prefix_len;
     u8 net_set_op;
     u8 path_set_op;
-    u16 _pad0;
+    u8 parent_container_filter;
+    u8 _pad0;
     u16 net_set_id;
     u16 path_set_id;
     u16 port_min;
@@ -289,6 +312,9 @@ _Static_assert(__builtin_offsetof(struct path_set_key, path) == 8, "path_set_key
 _Static_assert(sizeof(struct kernel_clause) == 584, "kernel_clause size mismatch");
 _Static_assert(__builtin_offsetof(struct kernel_clause, args_op) == 22, "clause args_op");
 _Static_assert(__builtin_offsetof(struct kernel_clause, net_set_op) == 32, "clause net_set_op");
+_Static_assert(
+    __builtin_offsetof(struct kernel_clause, parent_container_filter) == 34,
+    "clause parent_container_filter");
 _Static_assert(__builtin_offsetof(struct kernel_clause, net_set_id) == 36, "clause net_set_id");
 _Static_assert(__builtin_offsetof(struct kernel_clause, port_min) == 40, "clause port_min");
 _Static_assert(__builtin_offsetof(struct kernel_clause, uid_min) == 48, "clause uid_min");
@@ -307,6 +333,9 @@ _Static_assert(sizeof(struct lsm_audit_event) == 368, "lsm_audit_event size mism
 
 struct parent_bin_entry {
     u32 len;
+    u8 parent_in_container;
+    u8 has_parent_in_container;
+    u16 _pad;
     u8 path[PATH_PATTERN_LEN];
 };
 
@@ -334,6 +363,7 @@ struct eval_scratch {
     u32 uid;
     u32 access_ops;
     u8 in_container;
+    u8 parent_in_container;
     u8 is_suid;
     u8 remote_family;
     u8 remote_proto;
@@ -538,15 +568,65 @@ struct {
 
 /* ---- 字符串与网络匹配原语 ---- */
 
+#define BPF_MASK_U64(val, mask)               \
+    ({                                        \
+        u64 __v = (u64)(u32)(val);            \
+        asm volatile("" : "+r"(__v));         \
+        __v &= (u64)(mask);                   \
+        __v;                                  \
+    })
+
 ALWAYS_INLINE u32 bounded_strlen(const u8 *buf)
 {
     u32 len = 0;
     for (u32 i = 0; i < PATH_PATTERN_LEN; i++) {
-        if (buf[i] == 0)
+        u64 idx = BPF_MASK_U64(i, PATH_PATTERN_LEN - 1u);
+        if (buf[idx] == 0)
             break;
         len++;
     }
     return len;
+}
+
+struct str_cmp_ctx {
+    const u8 *hay;
+    const u8 *pat;
+    u32 start;
+    int mismatch;
+};
+
+static long str_cmp_step(u32 i, void *raw_ctx)
+{
+    struct str_cmp_ctx *ctx = (struct str_cmp_ctx *)raw_ctx;
+    if (!ctx || !ctx->hay || !ctx->pat) {
+        if (ctx)
+            ctx->mismatch = 1;
+        return 1;
+    }
+    u64 hidx = BPF_MASK_U64(ctx->start + i, PATH_PATTERN_LEN - 1u);
+    u64 pidx = BPF_MASK_U64(i, PATH_PATTERN_LEN - 1u);
+    if (ctx->hay[hidx] != ctx->pat[pidx]) {
+        ctx->mismatch = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static long args_cmp_step(u32 i, void *raw_ctx)
+{
+    struct str_cmp_ctx *ctx = (struct str_cmp_ctx *)raw_ctx;
+    if (!ctx || !ctx->hay || !ctx->pat) {
+        if (ctx)
+            ctx->mismatch = 1;
+        return 1;
+    }
+    u64 hidx = BPF_MASK_U64(ctx->start + i, ARGS_WINDOW_LEN - 1u);
+    u64 pidx = BPF_MASK_U64(i, ARGS_PATTERN_LEN - 1u);
+    if (ctx->hay[hidx] != ctx->pat[pidx]) {
+        ctx->mismatch = 1;
+        return 1;
+    }
+    return 0;
 }
 
 ALWAYS_INLINE int match_str_raw(
@@ -563,44 +643,33 @@ ALWAYS_INLINE int match_str_raw(
     if (hlen >= PATH_PATTERN_LEN)
         hlen = PATH_PATTERN_LEN - 1u;
 
+    u32 start = 0;
     if (op == STR_OP_EXACT) {
         if (hlen != plen)
             return 0;
-        for (u32 i = 0; i < PATH_PATTERN_LEN; i++) {
-            if (i >= plen)
-                break;
-            if (hay[i] != pat[i])
-                return 0;
-        }
-        return 1;
-    }
-    if (op == STR_OP_PREFIX) {
+    } else if (op == STR_OP_PREFIX) {
         if (hlen < plen)
             return 0;
-        for (u32 i = 0; i < PATH_PATTERN_LEN; i++) {
-            if (i >= plen)
-                break;
-            if (hay[i] != pat[i])
-                return 0;
-        }
-        return 1;
-    }
-    if (op == STR_OP_POSTFIX) {
+    } else if (op == STR_OP_POSTFIX) {
         if (plen > POSTFIX_MAX_LEN)
             plen = POSTFIX_MAX_LEN;
         if (hlen < plen)
             return 0;
-        u32 start = hlen - plen;
-        for (u32 i = 0; i < POSTFIX_MAX_LEN; i++) {
-            if (i >= plen)
-                break;
-            u32 idx = (start + i) & (PATH_PATTERN_LEN - 1u);
-            if (hay[idx] != pat[i])
-                return 0;
-        }
+        start = hlen - plen;
+    } else {
         return 1;
     }
-    return 1;
+
+    if (plen == 0)
+        return 1;
+    struct str_cmp_ctx sctx = {
+        .hay = hay,
+        .pat = pat,
+        .start = start,
+        .mismatch = 0,
+    };
+    bpf_loop(plen, str_cmp_step, &sctx, 0);
+    return !sctx.mismatch;
 }
 
 static __noinline int match_string(
@@ -621,6 +690,41 @@ static __noinline int match_string(
     return match_str_raw(op, pat, plen, hay, hlen);
 }
 
+struct args_contains_ctx {
+    const u8 *hay;
+    const u8 *pat;
+    u32 plen;
+    u32 limit;
+    u32 pos;
+    u32 matched_len;
+    int matched;
+};
+
+static long args_contains_step(u32 step, void *raw_ctx)
+{
+    (void)step;
+    struct args_contains_ctx *ctx = (struct args_contains_ctx *)raw_ctx;
+    if (!ctx || !ctx->hay || !ctx->pat)
+        return 1;
+    if (ctx->pos > ctx->limit)
+        return 1;
+    u64 hidx = BPF_MASK_U64(ctx->pos + ctx->matched_len, ARGS_WINDOW_LEN - 1u);
+    u64 pidx = BPF_MASK_U64(ctx->matched_len, ARGS_PATTERN_LEN - 1u);
+    if (ctx->hay[hidx] == ctx->pat[pidx]) {
+        ctx->matched_len++;
+        if (ctx->matched_len >= ctx->plen) {
+            ctx->matched = 1;
+            return 1;
+        }
+        return 0;
+    }
+    ctx->pos++;
+    ctx->matched_len = 0;
+    if (ctx->pos > ctx->limit)
+        return 1;
+    return 0;
+}
+
 static __noinline int match_args_raw(
     u8 op,
     const u8 *pat,
@@ -628,73 +732,56 @@ static __noinline int match_args_raw(
     const u8 *hay,
     u32 raw_hlen)
 {
-    u32 plen = raw_plen;
-    u32 hlen = raw_hlen;
+    u64 plen = raw_plen;
+    u64 hlen = raw_hlen;
     if (plen > ARGS_PATTERN_LEN)
         plen = ARGS_PATTERN_LEN;
     if (hlen > ARGS_WINDOW_LEN)
         hlen = ARGS_WINDOW_LEN;
+    asm volatile("" : "+r"(plen), "+r"(hlen));
+    if (plen > ARGS_PATTERN_LEN || hlen > ARGS_WINDOW_LEN)
+        return 0;
 
-    if (op == STR_OP_EXACT) {
-        if (hlen != plen)
-            return 0;
-        for (u32 i = 0; i < ARGS_PATTERN_LEN; i++) {
-            if (i >= plen)
-                break;
-            if (hay[i] != pat[i])
+    if (op == STR_OP_EXACT || op == STR_OP_PREFIX || op == STR_OP_POSTFIX) {
+        u32 start = 0;
+        if (op == STR_OP_EXACT) {
+            if (hlen != plen)
                 return 0;
-        }
-        return 1;
-    }
-    if (op == STR_OP_PREFIX) {
-        if (hlen < plen)
-            return 0;
-        for (u32 i = 0; i < ARGS_PATTERN_LEN; i++) {
-            if (i >= plen)
-                break;
-            if (hay[i] != pat[i])
+        } else {
+            if (hlen < plen)
                 return 0;
+            if (op == STR_OP_POSTFIX)
+                start = (u32)(hlen - plen);
         }
-        return 1;
-    }
-    if (op == STR_OP_POSTFIX) {
-        if (hlen < plen)
-            return 0;
-        u32 start = hlen - plen;
-        for (u32 i = 0; i < ARGS_PATTERN_LEN; i++) {
-            if (i >= plen)
-                break;
-            u32 idx = (start + i) & (ARGS_WINDOW_LEN - 1u);
-            if (hay[idx] != pat[i])
-                return 0;
-        }
-        return 1;
+        if (plen == 0)
+            return 1;
+        struct str_cmp_ctx actx = {
+            .hay = hay,
+            .pat = pat,
+            .start = start,
+            .mismatch = 0,
+        };
+        bpf_loop((u32)plen, args_cmp_step, &actx, 0);
+        return !actx.mismatch;
     }
     if (op == STR_OP_CONTAINS) {
         if (plen == 0 || hlen < plen)
             return 0;
-        u32 limit = hlen - plen;
-        if (limit >= ARGS_WINDOW_LEN)
-            limit = ARGS_WINDOW_LEN - 1u;
-        u8 first = pat[0];
-        for (u32 i = 0; i < ARGS_WINDOW_LEN; i++) {
-            if (i > limit)
-                break;
-            if (hay[i] != first)
-                continue;
-            int ok = 1;
-            for (u32 j = 1; j < ARGS_PATTERN_LEN; j++) {
-                if (j >= plen)
-                    break;
-                if (hay[(i + j) & (ARGS_WINDOW_LEN - 1u)] != pat[j]) {
-                    ok = 0;
-                    break;
-                }
-            }
-            if (ok)
-                return 1;
-        }
-        return 0;
+        u32 limit = (u32)(hlen - plen);
+        u32 max_steps = (limit + 1u) * (u32)plen;
+        if (max_steps > ARGS_WINDOW_LEN * ARGS_PATTERN_LEN)
+            max_steps = ARGS_WINDOW_LEN * ARGS_PATTERN_LEN;
+        struct args_contains_ctx cctx = {
+            .hay = hay,
+            .pat = pat,
+            .plen = (u32)plen,
+            .limit = limit,
+            .pos = 0,
+            .matched_len = 0,
+            .matched = 0,
+        };
+        bpf_loop(max_steps, args_contains_step, &cctx, 0);
+        return cctx.matched;
     }
     return 1;
 }
@@ -785,6 +872,7 @@ static __noinline void reconstruct_dentry_path(struct dentry *dentry, struct eva
         if (name_ptr) {
             bpf_probe_read_kernel_str(sc->target_path, PATH_PATTERN_LEN, name_ptr);
             sc->target_len = bounded_strlen(sc->target_path);
+            sc->target_path[sc->target_len & (PATH_PATTERN_LEN - 1u)] = 0;
         }
         return;
     }
@@ -808,6 +896,7 @@ ALWAYS_INLINE u32 copy_d_path_to_buf(const u8 *scratch, u8 *dst)
     u32 len = (u32)(copied - 1);
     if (len >= PATH_PATTERN_LEN)
         len = PATH_PATTERN_LEN - 1u;
+    dst[len & (PATH_PATTERN_LEN - 1u)] = 0;
     return len;
 }
 
@@ -868,6 +957,24 @@ ALWAYS_INLINE int hook_has_clauses(const struct kernel_config *cfg, u16 hook_id)
     return span && span->count > 0;
 }
 
+/* 通过命名 struct ns_common 精确重定位 mnt_namespace->ns.inum 判定任务是否位于容器命名空间 */
+ALWAYS_INLINE u8 task_is_in_container(struct task_struct *t, u64 init_mnt_ns)
+{
+    if (!t || init_mnt_ns == 0)
+        return 0;
+    struct nsproxy *nsp = NULL;
+    bpf_probe_read_kernel(&nsp, sizeof(nsp), &t->nsproxy);
+    if (!nsp)
+        return 0;
+    struct mnt_namespace *mns = NULL;
+    bpf_probe_read_kernel(&mns, sizeof(mns), &nsp->mnt_ns);
+    if (!mns)
+        return 0;
+    unsigned int inum = 0;
+    bpf_probe_read_kernel(&inum, sizeof(inum), &mns->ns.inum);
+    return (inum != 0 && (u64)inum != init_mnt_ns) ? 1u : 0u;
+}
+
 ALWAYS_INLINE struct eval_scratch *init_scratch_impl(
     const struct kernel_config *cfg,
     int sleepable)
@@ -899,6 +1006,7 @@ ALWAYS_INLINE struct eval_scratch *init_scratch_impl(
     sc->uid = (u32)bpf_get_current_uid_gid();
     sc->access_ops = 0;
     sc->in_container = 0;
+    sc->parent_in_container = 0;
     sc->is_suid = 0;
     sc->remote_family = 0;
     sc->remote_proto = 0;
@@ -930,24 +1038,14 @@ ALWAYS_INLINE struct eval_scratch *init_scratch_impl(
 
     /* F1 修复：通过命名 struct ns_common 精确重定位 mnt_namespace->ns.inum */
     if (sc->cfg_snap.init_mnt_ns != 0) {
-        struct nsproxy *nsp = NULL;
-        bpf_probe_read_kernel(&nsp, sizeof(nsp), &task->nsproxy);
-        if (nsp) {
-            struct mnt_namespace *mns = NULL;
-            bpf_probe_read_kernel(&mns, sizeof(mns), &nsp->mnt_ns);
-            if (mns) {
-                unsigned int inum = 0;
-                bpf_probe_read_kernel(&inum, sizeof(inum), &mns->ns.inum);
-                if (inum != 0 && (u64)inum != sc->cfg_snap.init_mnt_ns)
-                    sc->in_container = 1;
-            }
-        }
+        sc->in_container = task_is_in_container(task, sc->cfg_snap.init_mnt_ns);
     }
 
     // 睡眠型 lsm.s/* 仅将极短的 group_leader 读取 + TASK_STATE/TASK_PARENT_BIN 访问置于 RCU 读锁内，
     // 严禁在 RCU 读锁内调用任何可睡眠辅助函数或 resolve_task_exe_to_target。
     int need_exe_resolve = 0;
     int has_pbin = 0;
+    int has_parent_in_container = 0;
     if (sleepable) {
         if (bpf_rcu_read_lock)
             bpf_rcu_read_lock();
@@ -966,8 +1064,12 @@ ALWAYS_INLINE struct eval_scratch *init_scratch_impl(
         if (st->binary_len == 0) {
             need_exe_resolve = 1;
         } else {
+            u32 blen = st->binary_len;
+            if (blen >= PATH_PATTERN_LEN)
+                blen = PATH_PATTERN_LEN - 1u;
             bpf_probe_read_kernel(sc->binary_path, PATH_PATTERN_LEN, st->binary_path);
-            sc->bin_len = st->binary_len;
+            sc->binary_path[blen & (PATH_PATTERN_LEN - 1u)] = 0;
+            sc->bin_len = blen;
         }
         sc->cur_state = st->state_val;
         sc->has_state = st->has_state;
@@ -981,16 +1083,48 @@ ALWAYS_INLINE struct eval_scratch *init_scratch_impl(
     }
 
     struct parent_bin_entry *pbin = bpf_task_storage_get(&TASK_PARENT_BIN, task, NULL, 0);
-    if ((!pbin || pbin->len == 0) && leader != task)
-        pbin = bpf_task_storage_get(&TASK_PARENT_BIN, leader, NULL, 0);
-    if (pbin && pbin->len > 0) {
-        bpf_probe_read_kernel(sc->parent_binary_path, PATH_PATTERN_LEN, pbin->path);
-        sc->parent_bin_len = pbin->len;
-        has_pbin = 1;
+    if (pbin) {
+        if (pbin->len > 0) {
+            u32 plen = pbin->len;
+            if (plen >= PATH_PATTERN_LEN)
+                plen = PATH_PATTERN_LEN - 1u;
+            bpf_probe_read_kernel(sc->parent_binary_path, PATH_PATTERN_LEN, pbin->path);
+            sc->parent_binary_path[plen & (PATH_PATTERN_LEN - 1u)] = 0;
+            sc->parent_bin_len = plen;
+            has_pbin = 1;
+        }
+        if (pbin->has_parent_in_container) {
+            sc->parent_in_container = pbin->parent_in_container;
+            has_parent_in_container = 1;
+        }
+    }
+    if ((!has_pbin || !has_parent_in_container) && leader != task) {
+        struct parent_bin_entry *lpbin = bpf_task_storage_get(&TASK_PARENT_BIN, leader, NULL, 0);
+        if (lpbin) {
+            if (!has_pbin && lpbin->len > 0) {
+                u32 plen = lpbin->len;
+                if (plen >= PATH_PATTERN_LEN)
+                    plen = PATH_PATTERN_LEN - 1u;
+                bpf_probe_read_kernel(sc->parent_binary_path, PATH_PATTERN_LEN, lpbin->path);
+                sc->parent_binary_path[plen & (PATH_PATTERN_LEN - 1u)] = 0;
+                sc->parent_bin_len = plen;
+                has_pbin = 1;
+            }
+            if (!has_parent_in_container && lpbin->has_parent_in_container) {
+                sc->parent_in_container = lpbin->parent_in_container;
+                has_parent_in_container = 1;
+            }
+        }
     }
     if (sleepable) {
         if (bpf_rcu_read_unlock)
             bpf_rcu_read_unlock();
+    }
+
+    /* 仅当 TASK_PARENT_BIN 尚未记录派生期父容器态快照（BPF 加载前已存在的进程）时，
+     * 才回退读取实时 real_parent->nsproxy->mnt_ns->ns.inum，防止双 fork/父退出逃逸 */
+    if (!has_parent_in_container && parent && sc->cfg_snap.init_mnt_ns != 0) {
+        sc->parent_in_container = task_is_in_container(parent, sc->cfg_snap.init_mnt_ns);
     }
 
     /* 惰性解析预存常驻守护进程（如 sshd/nginx）的 task->mm->exe_file 并回填缓存（位于 RCU 锁外） */
@@ -1136,6 +1270,11 @@ static __noinline int clause_matches(
     if (c->container_filter == FILTER_REQUIRE_FALSE && sc->in_container)
         return 0;
 
+    if (c->parent_container_filter == FILTER_REQUIRE_TRUE && !sc->parent_in_container)
+        return 0;
+    if (c->parent_container_filter == FILTER_REQUIRE_FALSE && sc->parent_in_container)
+        return 0;
+
     if (c->suid_filter == FILTER_REQUIRE_TRUE && !sc->is_suid)
         return 0;
     if (c->suid_filter == FILTER_REQUIRE_FALSE && sc->is_suid)
@@ -1180,11 +1319,16 @@ static __noinline int clause_matches(
         c->path_set_op != SET_OP_NONE) {
         sc->path_set_lookup.set_id = (u32)c->path_set_id;
         sc->path_set_lookup._pad = 0;
+        __builtin_memset(sc->path_set_lookup.path, 0, PATH_PATTERN_LEN);
         u32 tlen = sc->target_len;
         if (tlen >= PATH_PATTERN_LEN)
             tlen = PATH_PATTERN_LEN - 1u;
-        for (u32 i = 0; i < PATH_PATTERN_LEN; i++)
-            sc->path_set_lookup.path[i] = (i < tlen) ? sc->target_path[i] : 0;
+        sc->target_path[tlen & (PATH_PATTERN_LEN - 1u)] = 0;
+        if (tlen > 0) {
+            bpf_probe_read_kernel_str(
+                sc->path_set_lookup.path, PATH_PATTERN_LEN, sc->target_path);
+            sc->path_set_lookup.path[tlen & (PATH_PATTERN_LEN - 1u)] = 0;
+        }
         int in_set = (cfg->active_bank == 1u)
             ? (bpf_map_lookup_elem(&PATH_SETS_B, &sc->path_set_lookup) != NULL)
             : (bpf_map_lookup_elem(&PATH_SETS_A, &sc->path_set_lookup) != NULL);
@@ -1256,7 +1400,59 @@ static __noinline int clause_matches_net(
     return 1;
 }
 
-ALWAYS_INLINE int evaluate_hook_impl(
+struct eval_loop_ctx {
+    const struct kernel_config *cfg;
+    struct eval_scratch *sc;
+    u32 base;
+    u16 hook_id;
+    u16 required_action_flags;
+    u32 matched_idx;
+    int has_match;
+};
+
+static long eval_host_clause_step(u32 i, void *raw_ctx)
+{
+    struct eval_loop_ctx *ectx = (struct eval_loop_ctx *)raw_ctx;
+    if (!ectx || !ectx->cfg || !ectx->sc)
+        return 1;
+    u32 idx = (ectx->base + i) & (MAX_CLAUSES_PER_BANK - 1u);
+    const struct kernel_clause *c = (ectx->cfg->active_bank == 1u)
+        ? bpf_map_lookup_elem(&CLAUSES_B, &idx)
+        : bpf_map_lookup_elem(&CLAUSES_A, &idx);
+    if (!c || c->hook_id != ectx->hook_id)
+        return 0;
+    if (ectx->required_action_flags) {
+        if ((c->action_flags & ectx->required_action_flags) != ectx->required_action_flags)
+            return 0;
+        if ((ectx->required_action_flags & ACT_STRICT_ZERO_TOCTOU) && c->args_op == STR_OP_NONE)
+            return 0;
+    }
+    if (!clause_matches(ectx->cfg, c, ectx->sc, ectx->hook_id))
+        return 0;
+    ectx->matched_idx = idx;
+    ectx->has_match = 1;
+    return 1;
+}
+
+static long eval_net_clause_step(u32 i, void *raw_ctx)
+{
+    struct eval_loop_ctx *ectx = (struct eval_loop_ctx *)raw_ctx;
+    if (!ectx || !ectx->cfg || !ectx->sc)
+        return 1;
+    u32 idx = (ectx->base + i) & (MAX_CLAUSES_PER_BANK - 1u);
+    const struct kernel_clause *c = (ectx->cfg->active_bank == 1u)
+        ? bpf_map_lookup_elem(&CLAUSES_B, &idx)
+        : bpf_map_lookup_elem(&CLAUSES_A, &idx);
+    if (!c || c->hook_id != ectx->hook_id)
+        return 0;
+    if (!clause_matches_net(ectx->cfg, c, ectx->sc, ectx->hook_id))
+        return 0;
+    ectx->matched_idx = idx;
+    ectx->has_match = 1;
+    return 1;
+}
+
+ALWAYS_INLINE long evaluate_hook_impl(
     const struct kernel_config *cfg,
     struct eval_scratch *sc,
     u16 hook_id,
@@ -1281,26 +1477,35 @@ ALWAYS_INLINE int evaluate_hook_impl(
     if (!span || span->count == 0)
         return 0;
 
-    u32 base = span->start;
     u32 count = span->count;
     if (count > MAX_SCAN_PER_HOOK)
         count = MAX_SCAN_PER_HOOK;
 
-    for (u32 i = 0; i < MAX_SCAN_PER_HOOK; i++) {
-        if (i >= count)
-            break;
-        u32 idx = (base + i) & (MAX_CLAUSES_PER_BANK - 1u);
-        const struct kernel_clause *c = (cfg_snap->active_bank == 1u)
-            ? bpf_map_lookup_elem(&CLAUSES_B, &idx)
-            : bpf_map_lookup_elem(&CLAUSES_A, &idx);
-        if (!c || c->hook_id != hook_id)
-            continue;
-        int matched = is_net
-            ? clause_matches_net(cfg_snap, c, sc, hook_id)
-            : clause_matches(cfg_snap, c, sc, hook_id);
-        if (!matched)
-            continue;
+    struct eval_loop_ctx ectx = {
+        .cfg = cfg_snap,
+        .sc = sc,
+        .base = span->start,
+        .hook_id = hook_id,
+        .required_action_flags = 0,
+        .matched_idx = 0,
+        .has_match = 0,
+    };
+    if (is_net)
+        bpf_loop(count, eval_net_clause_step, &ectx, 0);
+    else
+        bpf_loop(count, eval_host_clause_step, &ectx, 0);
 
+    if (!ectx.has_match)
+        return 0L;
+
+    u32 midx = ectx.matched_idx & (MAX_CLAUSES_PER_BANK - 1u);
+    const struct kernel_clause *c = (cfg_snap->active_bank == 1u)
+        ? bpf_map_lookup_elem(&CLAUSES_B, &midx)
+        : bpf_map_lookup_elem(&CLAUSES_A, &midx);
+    if (!c)
+        return 0L;
+
+    {
         sc->matched_rule = 1;
 
         /* 命中规则：先计算新进程状态；非 exec 挂点直接写回线程组共享的 TASK_STATE，exec 挂点由调用方按放行结论提交 */
@@ -1341,26 +1546,27 @@ ALWAYS_INLINE int evaluate_hook_impl(
         }
 
         u16 act = c->action_flags;
-        s32 deny_err = (c->override_errno < 0) ? c->override_errno : EPERM_ERR;
+        long deny_long = clamp_lsm_deny(c->override_errno);
+        s32 deny_err = (s32)deny_long;
         int wants_block = (act & (ACT_OVERRIDE | ACT_SIGKILL)) != 0;
 
         if (!wants_block) {
             if (act & ACT_POST)
                 emit_audit_event(cfg_snap, sc, hook_id, ACT_POST, 0, c->rule_id);
-            return 0;
+            return 0L;
         }
 
         /* ObserveOnly：记录 would_block 影子审计事件并放行 */
         if (cfg_snap->protection_mode == MODE_OBSERVE_ONLY) {
             emit_audit_event(
                 cfg_snap, sc, hook_id, (u16)(act | ACT_WOULD_BLOCK), deny_err, c->rule_id);
-            return 0;
+            return 0L;
         }
 
         /* Compatible：同步拒绝本次系统调用，但不发送 SIGKILL 强杀宿主进程 */
         if (cfg_snap->protection_mode == MODE_COMPATIBLE) {
             emit_audit_event(cfg_snap, sc, hook_id, ACT_OVERRIDE, deny_err, c->rule_id);
-            return deny_err;
+            return clamp_lsm_ret(deny_long);
         }
 
         /* Enforcing：完整执行 Override 与可选内核级 SIGKILL */
@@ -1371,34 +1577,34 @@ ALWAYS_INLINE int evaluate_hook_impl(
         } else {
             emit_audit_event(cfg_snap, sc, hook_id, ACT_OVERRIDE, deny_err, c->rule_id);
         }
-        return deny_err;
+        return clamp_lsm_ret(deny_long);
     }
 
-    return 0;
+    return 0L;
 }
 
-ALWAYS_INLINE int evaluate_hook_sleepable(
+ALWAYS_INLINE long evaluate_hook_sleepable(
     const struct kernel_config *cfg,
     struct eval_scratch *sc,
     u16 hook_id)
 {
-    return evaluate_hook_impl(cfg, sc, hook_id, 0, 1);
+    return clamp_lsm_ret(evaluate_hook_impl(cfg, sc, hook_id, 0, 1));
 }
 
-ALWAYS_INLINE int evaluate_hook_nonsleepable(
+ALWAYS_INLINE long evaluate_hook_nonsleepable(
     const struct kernel_config *cfg,
     struct eval_scratch *sc,
     u16 hook_id)
 {
-    return evaluate_hook_impl(cfg, sc, hook_id, 0, 0);
+    return clamp_lsm_ret(evaluate_hook_impl(cfg, sc, hook_id, 0, 0));
 }
 
-ALWAYS_INLINE int evaluate_net_hook(
+ALWAYS_INLINE long evaluate_net_hook(
     const struct kernel_config *cfg,
     struct eval_scratch *sc,
     u16 hook_id)
 {
-    return evaluate_hook_impl(cfg, sc, hook_id, 1, 0);
+    return clamp_lsm_ret(evaluate_hook_impl(cfg, sc, hook_id, 1, 0));
 }
 
 /* ---- 自保护 Inode 命中判定 ---- */
@@ -1423,60 +1629,60 @@ ALWAYS_INLINE int is_inode_in_protected_map(struct inode *ino_ptr)
     return bpf_map_lookup_elem(&PROTECTED_INODES, &key) != NULL;
 }
 
-ALWAYS_INLINE int check_inode_protected(
+ALWAYS_INLINE long check_inode_protected(
     const struct kernel_config *cfg,
     struct eval_scratch *sc,
     struct inode *ino_ptr)
 {
     static const u8 SELF_RULE[RULE_ID_LEN] = "__self_defense_inode__";
     if (!cfg || cfg->protection_mode != MODE_ENFORCING)
-        return 0;
+        return 0L;
     if (!(cfg->self_defense_flags & SD_PROTECT_FILES) || !ino_ptr)
-        return 0;
+        return 0L;
     if (cfg->agent_tgid != 0 && sc->pid == cfg->agent_tgid)
-        return 0;
+        return 0L;
 
     if (is_inode_in_protected_map(ino_ptr)) {
         emit_audit_event(cfg, sc, HOOK_SELF_DEFENSE, ACT_OVERRIDE, EPERM_ERR, SELF_RULE);
-        return EPERM_ERR;
+        return (long)EPERM_ERR;
     }
-    return 0;
+    return 0L;
 }
 
 /* ---- 1. IMA 哈希探测（兼容 BLOCK_EXECUTION 内容阻断） ---- */
 
 SEC("lsm.s/file_ioctl")
-int probe_hash(u64 *ctx)
+long probe_hash(u64 *ctx)
 {
-    int previous = (int)ctx[3];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[3];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
     u64 tid = bpf_get_current_pid_tgid();
     struct probe_result *result = bpf_map_lookup_elem(&PROBE, &tid);
     if (!result)
-        return 0;
+        return 0L;
     struct digest digest = {};
     long algorithm = bpf_ima_file_hash((struct file *)ctx[0], digest.bytes, sizeof(digest.bytes));
     result->error = algorithm < 0 ? (int)algorithm : 0;
     digest.algorithm = algorithm < 0 ? 0 : (u32)algorithm;
     result->digest = digest;
-    return 0;
+    return 0L;
 }
 
 /* ---- 2. 任务派生血缘与染色状态克隆（lsm/task_alloc，支持 CLONE_THREAD 线程组共享） ---- */
 
 SEC("lsm/task_alloc")
-int lsm_task_alloc(u64 *ctx)
+long lsm_task_alloc(u64 *ctx)
 {
-    int previous = (int)ctx[2];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[2];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct task_struct *child = (struct task_struct *)ctx[0];
     unsigned long clone_flags = (unsigned long)ctx[1];
     struct task_struct *parent = (struct task_struct *)bpf_get_current_task_btf();
     if (!child || !parent)
-        return 0;
+        return 0L;
 
     int is_thread = (clone_flags & CLONE_THREAD) != 0;
     struct task_struct *parent_leader = task_group_leader(parent);
@@ -1510,33 +1716,108 @@ int lsm_task_alloc(u64 *ctx)
         }
     }
 
+    struct kernel_config cfg_snap = {};
+    int has_init_mnt_ns = load_active_cfg(&cfg_snap) && cfg_snap.init_mnt_ns != 0;
+
     if (is_thread) {
-        /* 线程创建：复制父线程所属进程的 TASK_PARENT_BIN，确保 matchParentBinaries 跨线程一致 */
+        /* 线程创建：复制父线程所属进程的 TASK_PARENT_BIN，确保 matchParentBinaries 与 parentInContainer 跨线程一致 */
         struct parent_bin_entry *ppbin =
             bpf_task_storage_get(&TASK_PARENT_BIN, parent_leader, NULL, 0);
-        if ((!ppbin || ppbin->len == 0) && parent_leader != parent)
+        if ((!ppbin || (ppbin->len == 0 && !ppbin->has_parent_in_container)) &&
+            parent_leader != parent)
             ppbin = bpf_task_storage_get(&TASK_PARENT_BIN, parent, NULL, 0);
-        if (ppbin && ppbin->len > 0) {
+        if (ppbin && (ppbin->len > 0 || ppbin->has_parent_in_container)) {
             struct parent_bin_entry *cpbin =
                 bpf_task_storage_get(&TASK_PARENT_BIN, child, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
             if (cpbin) {
                 cpbin->len = ppbin->len;
-                bpf_probe_read_kernel(cpbin->path, PATH_PATTERN_LEN, ppbin->path);
+                if (ppbin->len > 0)
+                    bpf_probe_read_kernel(cpbin->path, PATH_PATTERN_LEN, ppbin->path);
+                else
+                    cpbin->path[0] = 0;
+                cpbin->parent_in_container = ppbin->parent_in_container;
+                cpbin->has_parent_in_container = ppbin->has_parent_in_container;
+                cpbin->_pad = 0;
             }
         }
-    } else if (pst && pst->binary_len > 0) {
-        /* 进程派生：在可信父/子 task 指针上下文直接快照父二进制路径，供子进程 execve 评估 matchParentBinaries */
-        struct parent_bin_entry *pbin =
-            bpf_task_storage_get(&TASK_PARENT_BIN, child, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
-        if (pbin) {
-            pbin->len = pst->binary_len;
-            bpf_probe_read_kernel(pbin->path, PATH_PATTERN_LEN, pst->binary_path);
+    } else {
+        /* 进程派生：在父进程存活上下文直接快照父二进制路径与父进程容器态（抗双 fork/父退出逃逸） */
+        int has_pbin_path = pst && pst->binary_len > 0;
+        if (has_pbin_path || has_init_mnt_ns) {
+            struct parent_bin_entry *pbin =
+                bpf_task_storage_get(&TASK_PARENT_BIN, child, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
+            if (pbin) {
+                if (has_pbin_path) {
+                    pbin->len = pst->binary_len;
+                    bpf_probe_read_kernel(pbin->path, PATH_PATTERN_LEN, pst->binary_path);
+                } else {
+                    pbin->len = 0;
+                    pbin->path[0] = 0;
+                }
+                if (has_init_mnt_ns) {
+                    pbin->parent_in_container = task_is_in_container(parent, cfg_snap.init_mnt_ns);
+                    pbin->has_parent_in_container = 1;
+                } else {
+                    pbin->parent_in_container = 0;
+                    pbin->has_parent_in_container = 0;
+                }
+                pbin->_pad = 0;
+            }
         }
     }
-    return 0;
+    return 0L;
 }
 
-/* ---- 3. 双阶 matchArgs 阶段一：execve 入口参数暂存（跳过 argv[0] 与空参数，完整填充 256B 窗口） ---- */
+/* ---- 3. 双阶 matchArgs 阶段一：execve 入口参数暂存（跳过 argv[0] 与空参数，bpf_loop 覆盖至多 256 个 argv 指针） ---- */
+
+struct stage_args_loop_ctx {
+    const char *const *argv_ptr;
+    struct staged_args_scratch *scratch;
+    u32 off;
+};
+
+static long stage_exec_args_step(u32 idx, void *raw_ctx)
+{
+    struct stage_args_loop_ctx *actx = (struct stage_args_loop_ctx *)raw_ctx;
+    if (!actx || !actx->argv_ptr || !actx->scratch)
+        return 1;
+    if (actx->off >= ARGS_WINDOW_LEN)
+        return 1;
+
+    /* 跳过攻击者可控的 argv[0]，依次扫描 argv[1..LSM_ARGS_MAX_SCAN] */
+    const char *arg = NULL;
+    if (bpf_probe_read_user(&arg, sizeof(arg), actx->argv_ptr + (idx + 1u)) < 0 || !arg)
+        return 1;
+
+    u32 off = actx->off;
+    u64 safe_off = BPF_MASK_U64(off, ARGS_WINDOW_LEN - 1u);
+    if (off > 0) {
+        /* 空参数 "" 跳过且不消耗有效载荷位置，不写入多余空格 */
+        actx->scratch->buf[safe_off] = ' ';
+        long n = bpf_probe_read_user_str(
+            &actx->scratch->buf[safe_off + 1u], ARGS_WINDOW_LEN + 1u, arg);
+        if (n < 0)
+            return 1;
+        if (n <= 1)
+            return 0;
+        u32 chunk = (u32)(n - 1);
+        if (chunk > ARGS_WINDOW_LEN)
+            chunk = ARGS_WINDOW_LEN;
+        off += 1u + chunk;
+    } else {
+        long n = bpf_probe_read_user_str(&actx->scratch->buf[0], ARGS_WINDOW_LEN + 1u, arg);
+        if (n < 0)
+            return 1;
+        if (n <= 1)
+            return 0;
+        u32 chunk = (u32)(n - 1);
+        if (chunk > ARGS_WINDOW_LEN)
+            chunk = ARGS_WINDOW_LEN;
+        off += chunk;
+    }
+    actx->off = off;
+    return (off >= ARGS_WINDOW_LEN) ? 1 : 0;
+}
 
 ALWAYS_INLINE int stage_exec_args(const void *ctx, u32 argv_offset)
 {
@@ -1567,41 +1848,14 @@ ALWAYS_INLINE int stage_exec_args(const void *ctx, u32 argv_offset)
         return 0;
     }
 
-    u32 off = 0;
-    for (u32 i = 1u; i <= LSM_ARGS_MAX_SCAN; i++) {
-        if (off >= ARGS_WINDOW_LEN)
-            break;
-        const char *arg = NULL;
-        if (bpf_probe_read_user(&arg, sizeof(arg), argv_ptr + i) < 0 || !arg)
-            break;
+    struct stage_args_loop_ctx actx = {
+        .argv_ptr = argv_ptr,
+        .scratch = scratch,
+        .off = 0,
+    };
+    bpf_loop(LSM_ARGS_MAX_SCAN, stage_exec_args_step, &actx, 0);
 
-        u32 safe_off = off & (ARGS_WINDOW_LEN - 1u);
-        if (off > 0) {
-            /* 空参数 "" 跳过且不消耗有效载荷位置，不写入多余空格 */
-            scratch->buf[safe_off] = ' ';
-            long n = bpf_probe_read_user_str(
-                &scratch->buf[safe_off + 1u], ARGS_WINDOW_LEN + 1u, arg);
-            if (n < 0)
-                break;
-            if (n <= 1)
-                continue;
-            u32 chunk = (u32)(n - 1);
-            if (chunk > ARGS_WINDOW_LEN)
-                chunk = ARGS_WINDOW_LEN;
-            off += 1u + chunk;
-        } else {
-            long n = bpf_probe_read_user_str(&scratch->buf[0], ARGS_WINDOW_LEN + 1u, arg);
-            if (n < 0)
-                break;
-            if (n <= 1)
-                continue;
-            u32 chunk = (u32)(n - 1);
-            if (chunk > ARGS_WINDOW_LEN)
-                chunk = ARGS_WINDOW_LEN;
-            off += chunk;
-        }
-    }
-
+    u32 off = actx.off;
     if (off > ARGS_WINDOW_LEN)
         off = ARGS_WINDOW_LEN;
     scratch->out.len = off;
@@ -1652,15 +1906,15 @@ ALWAYS_INLINE void commit_proc_exec_state(
 }
 
 SEC("lsm.s/bprm_check_security")
-int lsm_bprm_check(u64 *ctx)
+long lsm_bprm_check(u64 *ctx)
 {
-    int previous = (int)ctx[1];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[1];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct linux_binprm *bprm = (struct linux_binprm *)ctx[0];
     if (!bprm)
-        return 0;
+        return 0L;
 
     /* 4.1 应急按文件内容摘要阻断优先执行 */
     u32 zero = 0;
@@ -1669,17 +1923,17 @@ int lsm_bprm_check(u64 *ctx)
         struct digest digest = {};
         long algorithm = bpf_ima_file_hash(bprm->file, digest.bytes, sizeof(digest.bytes));
         if (algorithm < 0)
-            return EACCES_ERR;
+            return (long)EACCES_ERR;
         digest.algorithm = (u32)algorithm;
         if (bpf_map_lookup_elem(&DENIED, &digest))
-            return EACCES_ERR;
+            return (long)EACCES_ERR;
     }
 
     struct kernel_config cfg_snap = {};
     int has_cfg = load_active_cfg(&cfg_snap);
     struct eval_scratch *sc = init_scratch_sleepable(has_cfg ? &cfg_snap : NULL);
     if (!sc)
-        return 0;
+        return 0L;
 
     sc->access_ops = ACC_EXEC;
     sc->bin_len = 0;
@@ -1718,6 +1972,9 @@ int lsm_bprm_check(u64 *ctx)
     }
     bpf_probe_read_kernel(sc->target_path, PATH_PATTERN_LEN, sc->binary_path);
     sc->target_len = sc->bin_len;
+    if (sc->target_len >= PATH_PATTERN_LEN)
+        sc->target_len = PATH_PATTERN_LEN - 1u;
+    sc->target_path[sc->target_len & (PATH_PATTERN_LEN - 1u)] = 0;
 
     /* 取走阶段一暂存的命令行参数窗口（存在则覆盖 sc->args） */
     sc->args_len = 0;
@@ -1733,13 +1990,13 @@ int lsm_bprm_check(u64 *ctx)
         bpf_map_delete_elem(&EXEC_ARGS_STAGE, &tid);
     }
 
-    int ret = has_cfg ? evaluate_hook_sleepable(&cfg_snap, sc, HOOK_PROCESS_EXEC) : 0;
+    long ret = has_cfg ? evaluate_hook_sleepable(&cfg_snap, sc, HOOK_PROCESS_EXEC) : 0L;
 
     /* F3 修复：仅当策略评估放行（ret == 0）后才将候选 binary_path 与 base_uid 提交至 TASK_STATE；
      * 若多线程下由非主线程调用 execve，de_thread() 后当前 task 将成为新 group_leader，因此同步写回 task 与 leader。 */
     struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
     if (task) {
-        if (ret == 0) {
+        if (ret == 0L) {
             commit_proc_exec_state(task, sc, task);
             if (bpf_rcu_read_lock)
                 bpf_rcu_read_lock();
@@ -1766,117 +2023,192 @@ int lsm_bprm_check(u64 *ctx)
         }
     }
 
-    return ret;
+    return clamp_lsm_ret(ret);
 }
 
 /* ---- 5. 双阶 matchArgs 阶段二：bprm_committed_creds 零 TOCTOU 复核 ---- */
+
+struct committed_args_ctx {
+    struct eval_scratch *sc;
+    unsigned long arg_start;
+    unsigned long total_len;
+    unsigned long offset;
+    u32 out_len;
+    u8 phase; /* 0 = 寻找 argv[0] 结尾 NUL，1 = 跳过连续空参数 ""，2 = 收集 argv[1..] 窗口 */
+    u8 need_space;
+    u8 done;
+    u8 _pad;
+};
+
+struct committed_args_byte_ctx {
+    struct eval_scratch *sc;
+    u32 chunk_len;
+    u32 out_len;
+    u8 phase;
+    u8 need_space;
+    u8 done;
+    u8 _pad;
+};
+
+static long extract_committed_args_byte_step(u32 i, void *raw_ctx)
+{
+    struct committed_args_byte_ctx *bctx = (struct committed_args_byte_ctx *)raw_ctx;
+    if (!bctx || !bctx->sc || bctx->done || i >= bctx->chunk_len)
+        return 1;
+
+    u8 ch = bctx->sc->path_scratch[BPF_MASK_U64(i, PATH_SCRATCH_LEN - 1u)];
+    if (bctx->phase == 0u) {
+        if (ch == 0)
+            bctx->phase = 1u;
+        return 0;
+    }
+    if (bctx->phase == 1u) {
+        if (ch == 0)
+            return 0;
+        bctx->phase = 2u;
+    }
+    if (ch == 0) {
+        if (bctx->out_len > 0)
+            bctx->need_space = 1u;
+        return 0;
+    }
+    if (bctx->need_space) {
+        if (bctx->out_len >= ARGS_WINDOW_LEN) {
+            bctx->done = 1u;
+            return 1;
+        }
+        bctx->sc->args[BPF_MASK_U64(bctx->out_len, ARGS_WINDOW_LEN - 1u)] = ' ';
+        bctx->out_len++;
+        bctx->need_space = 0u;
+    }
+    if (bctx->out_len >= ARGS_WINDOW_LEN) {
+        bctx->done = 1u;
+        return 1;
+    }
+    bctx->sc->args[BPF_MASK_U64(bctx->out_len, ARGS_WINDOW_LEN - 1u)] = ch;
+    bctx->out_len++;
+    if (bctx->out_len >= ARGS_WINDOW_LEN) {
+        bctx->done = 1u;
+        return 1;
+    }
+    return 0;
+}
+
+static long extract_committed_args_chunk_step(u32 chunk_idx, void *raw_ctx)
+{
+    (void)chunk_idx;
+    struct committed_args_ctx *ctx = (struct committed_args_ctx *)raw_ctx;
+    if (!ctx || !ctx->sc || ctx->done || ctx->out_len >= ARGS_WINDOW_LEN)
+        return 1;
+    if (ctx->offset >= ctx->total_len) {
+        ctx->done = 1u;
+        return 1;
+    }
+
+    unsigned long rem = ctx->total_len - ctx->offset;
+    u32 chunk_len = (rem > PATH_SCRATCH_LEN) ? PATH_SCRATCH_LEN : (u32)rem;
+    asm volatile("" : "+r"(chunk_len));
+    if (chunk_len < 1u || chunk_len > PATH_SCRATCH_LEN) {
+        ctx->done = 1u;
+        return 1;
+    }
+
+    /* sleepable lsm.s 使用 bpf_copy_from_user，按 512B 分块读取新映射栈页至 TASK_STORAGE 暂存区 */
+    if (bpf_copy_from_user(
+            ctx->sc->path_scratch,
+            chunk_len,
+            (const void *)(ctx->arg_start + ctx->offset)) < 0) {
+        ctx->done = 1u;
+        return 1;
+    }
+
+    struct committed_args_byte_ctx bctx = {
+        .sc = ctx->sc,
+        .chunk_len = chunk_len,
+        .out_len = ctx->out_len,
+        .phase = ctx->phase,
+        .need_space = ctx->need_space,
+        .done = 0,
+        ._pad = 0,
+    };
+    bpf_loop(chunk_len, extract_committed_args_byte_step, &bctx, 0);
+
+    ctx->out_len = bctx.out_len;
+    ctx->phase = bctx.phase;
+    ctx->need_space = bctx.need_space;
+    ctx->done = bctx.done;
+    ctx->offset += (unsigned long)chunk_len;
+    if (ctx->done || ctx->out_len >= ARGS_WINDOW_LEN || ctx->offset >= ctx->total_len) {
+        ctx->done = 1u;
+        return 1;
+    }
+    return 0;
+}
 
 static __noinline u32 extract_committed_args(
     unsigned long arg_start,
     unsigned long arg_end,
     struct eval_scratch *sc)
 {
-    if (arg_start == 0 || arg_end <= arg_start)
+    if (arg_start == 0 || arg_end <= arg_start || !sc)
         return 0;
 
-    unsigned long total_len = arg_end - arg_start;
-    u32 scan_len = (total_len > PATH_SCRATCH_LEN) ? PATH_SCRATCH_LEN : (u32)total_len;
-    if (scan_len < 1u || scan_len > PATH_SCRATCH_LEN)
-        return 0;
-
-    /* sleepable lsm.s 使用 bpf_copy_from_user，确保新映射栈页可安全缺页加载 */
-    if (bpf_copy_from_user(sc->path_scratch, scan_len, (const void *)arg_start) < 0)
-        return 0;
-
-    /* 跳过第一个 NUL 分隔符（argv[0]\0），与阶段一和 PolicySimulator 统一匹配 argv[1..] */
-    u32 arg1_off = 0;
-    int found_nul = 0;
-    for (u32 i = 0; i < PATH_SCRATCH_LEN; i++) {
-        if (i >= scan_len)
-            break;
-        if (sc->path_scratch[i] == 0) {
-            arg1_off = i + 1u;
-            found_nul = 1;
-            break;
-        }
-    }
-    if (!found_nul)
-        return 0;
-
-    unsigned long arg1_addr = arg_start + (unsigned long)arg1_off;
-    if (arg1_addr >= arg_end)
-        return 0;
-
-    unsigned long rem = arg_end - arg1_addr;
-    u32 copy_len = (rem > PATH_SCRATCH_LEN) ? PATH_SCRATCH_LEN : (u32)rem;
-    if (copy_len < 1u || copy_len > PATH_SCRATCH_LEN)
-        return 0;
-
-    if (bpf_copy_from_user(sc->path_scratch, copy_len, (const void *)arg1_addr) < 0)
-        return 0;
-
-    u32 out_len = 0;
-    int need_space = 0;
-    for (u32 i = 0; i < PATH_SCRATCH_LEN; i++) {
-        if (i >= copy_len)
-            break;
-        u8 ch = sc->path_scratch[i];
-        if (ch == 0) {
-            if (out_len > 0)
-                need_space = 1;
-            continue;
-        }
-        if (need_space) {
-            if (out_len >= ARGS_WINDOW_LEN)
-                break;
-            sc->args[out_len & (ARGS_WINDOW_LEN - 1u)] = ' ';
-            out_len++;
-            need_space = 0;
-        }
-        if (out_len >= ARGS_WINDOW_LEN)
-            break;
-        sc->args[out_len & (ARGS_WINDOW_LEN - 1u)] = ch;
-        out_len++;
-    }
-    return out_len;
+    struct committed_args_ctx cctx = {
+        .sc = sc,
+        .arg_start = arg_start,
+        .total_len = arg_end - arg_start,
+        .offset = 0,
+        .out_len = 0,
+        .phase = 0,
+        .need_space = 0,
+        .done = 0,
+        ._pad = 0,
+    };
+    bpf_loop(COMMITTED_ARGS_MAX_CHUNKS, extract_committed_args_chunk_step, &cctx, 0);
+    if (cctx.out_len > ARGS_WINDOW_LEN)
+        return ARGS_WINDOW_LEN;
+    return cctx.out_len;
 }
 
 SEC("lsm.s/bprm_committed_creds")
-int lsm_bprm_committed_creds(u64 *ctx)
+long lsm_bprm_committed_creds(u64 *ctx)
 {
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     if (!hook_has_clauses(&cfg_snap, HOOK_PROCESS_EXEC))
-        return 0;
+        return 0L;
 
     u32 tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     if (cfg_snap.agent_tgid != 0 && tgid == cfg_snap.agent_tgid)
-        return 0;
+        return 0L;
 
     struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
     if (!task)
-        return 0;
+        return 0L;
 
     struct mm_struct *mm = NULL;
     bpf_probe_read_kernel(&mm, sizeof(mm), &task->mm);
     if (!mm)
-        return 0;
+        return 0L;
 
     unsigned long arg_start = 0;
     unsigned long arg_end = 0;
     bpf_probe_read_kernel(&arg_start, sizeof(arg_start), &mm->arg_start);
     bpf_probe_read_kernel(&arg_end, sizeof(arg_end), &mm->arg_end);
     if (arg_start == 0 || arg_end <= arg_start)
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_sleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
 
     sc->access_ops = ACC_EXEC;
     bpf_probe_read_kernel(sc->target_path, PATH_PATTERN_LEN, sc->binary_path);
     sc->target_len = sc->bin_len;
+    if (sc->target_len >= PATH_PATTERN_LEN)
+        sc->target_len = PATH_PATTERN_LEN - 1u;
+    sc->target_path[sc->target_len & (PATH_PATTERN_LEN - 1u)] = 0;
 
     /* 从 bprm->file->f_inode->i_mode 回填 is_suid，保证 SUID/SGID 选择器在阶段二同样生效 */
     struct linux_binprm *bprm = (struct linux_binprm *)ctx[0];
@@ -1903,90 +2235,135 @@ int lsm_bprm_committed_creds(u64 *ctx)
         ? bpf_map_lookup_elem(&SPANS_B, &hook_key)
         : bpf_map_lookup_elem(&SPANS_A, &hook_key);
     if (!span || span->count == 0)
-        return 0;
+        return 0L;
 
-    u32 base = span->start;
     u32 count = span->count;
     if (count > MAX_SCAN_PER_HOOK)
         count = MAX_SCAN_PER_HOOK;
 
-    for (u32 i = 0; i < MAX_SCAN_PER_HOOK; i++) {
-        if (i >= count)
-            break;
-        u32 idx = (base + i) & (MAX_CLAUSES_PER_BANK - 1u);
-        const struct kernel_clause *c = (sc->cfg_snap.active_bank == 1u)
-            ? bpf_map_lookup_elem(&CLAUSES_B, &idx)
-            : bpf_map_lookup_elem(&CLAUSES_A, &idx);
-        if (!c || c->hook_id != HOOK_PROCESS_EXEC)
-            continue;
-        if (!(c->action_flags & ACT_STRICT_ZERO_TOCTOU))
-            continue;
-        if (!clause_matches(&sc->cfg_snap, c, sc, HOOK_PROCESS_EXEC))
-            continue;
+    struct eval_loop_ctx ectx = {
+        .cfg = &sc->cfg_snap,
+        .sc = sc,
+        .base = span->start,
+        .hook_id = HOOK_PROCESS_EXEC,
+        .required_action_flags = ACT_STRICT_ZERO_TOCTOU,
+        .matched_idx = 0,
+        .has_match = 0,
+    };
+    bpf_loop(count, eval_host_clause_step, &ectx, 0);
 
-        u16 act = c->action_flags;
-        s32 deny_err = (c->override_errno < 0) ? c->override_errno : EPERM_ERR;
-        int wants_block = (act & (ACT_OVERRIDE | ACT_SIGKILL)) != 0;
+    if (!ectx.has_match)
+        return 0L;
 
-        if (!wants_block) {
-            if (act & ACT_POST) {
-                emit_audit_event(
-                    &sc->cfg_snap,
-                    sc,
-                    HOOK_PROCESS_EXEC,
-                    (u16)(ACT_POST | ACT_STRICT_ZERO_TOCTOU),
-                    0,
-                    c->rule_id);
+    u32 midx = ectx.matched_idx & (MAX_CLAUSES_PER_BANK - 1u);
+    const struct kernel_clause *c = (sc->cfg_snap.active_bank == 1u)
+        ? bpf_map_lookup_elem(&CLAUSES_B, &midx)
+        : bpf_map_lookup_elem(&CLAUSES_A, &midx);
+    if (!c)
+        return 0L;
+
+    u16 act = c->action_flags;
+    s32 deny_err = (s32)clamp_lsm_deny(c->override_errno);
+    int wants_block = (act & (ACT_OVERRIDE | ACT_SIGKILL)) != 0;
+    int will_kill = wants_block && (sc->cfg_snap.protection_mode == MODE_ENFORCING);
+
+    /* R2-HNM-03：当阶段二 strictZeroToctou 命中但未触发 SIGKILL（如 Post，或 ObserveOnly/Compatible 下的 Override）时，
+     * 对齐阶段一 lsm_bprm_check 语义，将 ACT_STATE_SET / ACT_STATE_DELETE / ACT_FOLLOW_CHILDREN 写回 task 与 group_leader。 */
+    if (!will_kill && (act & (ACT_STATE_SET | ACT_STATE_DELETE | ACT_FOLLOW_CHILDREN))) {
+        if (act & ACT_STATE_SET) {
+            sc->cur_state = c->next_state;
+            sc->has_state = 1;
+        } else if (act & ACT_STATE_DELETE) {
+            sc->cur_state = 0;
+            sc->has_state = 0;
+        }
+        if (act & ACT_FOLLOW_CHILDREN)
+            sc->cur_follow = 1;
+        sc->state_mutated = 1;
+
+        struct proc_state_entry *tst =
+            bpf_task_storage_get(&TASK_STATE, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
+        if (tst) {
+            tst->state_val = sc->cur_state;
+            tst->has_state = sc->has_state;
+            tst->follow_children = sc->cur_follow;
+            tst->args_len = sc->args_len;
+            bpf_probe_read_kernel(tst->args, ARGS_WINDOW_LEN, sc->args);
+        }
+        if (bpf_rcu_read_lock)
+            bpf_rcu_read_lock();
+        struct task_struct *leader = task_group_leader(task);
+        if (leader && leader != task) {
+            struct proc_state_entry *lst =
+                bpf_task_storage_get(&TASK_STATE, leader, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
+            if (lst) {
+                lst->state_val = sc->cur_state;
+                lst->has_state = sc->has_state;
+                lst->follow_children = sc->cur_follow;
+                lst->args_len = sc->args_len;
+                bpf_probe_read_kernel(lst->args, ARGS_WINDOW_LEN, sc->args);
             }
-            return 0;
         }
-
-        if (sc->cfg_snap.protection_mode == MODE_ENFORCING) {
-            /* 仅 Enforcing 且动作含 Override/Sigkill 时才发 SIGKILL 强杀 */
-            bpf_send_signal(SIGKILL_NUM);
-            emit_audit_event(
-                &sc->cfg_snap,
-                sc,
-                HOOK_PROCESS_EXEC,
-                (u16)(ACT_OVERRIDE | ACT_SIGKILL | ACT_STRICT_ZERO_TOCTOU),
-                deny_err,
-                c->rule_id);
-        } else {
-            /* ObserveOnly 或 Compatible：不强杀进程，仅上报 would_block 审计事件 */
-            emit_audit_event(
-                &sc->cfg_snap,
-                sc,
-                HOOK_PROCESS_EXEC,
-                (u16)(act | ACT_WOULD_BLOCK),
-                deny_err,
-                c->rule_id);
-        }
-        return 0;
+        if (bpf_rcu_read_unlock)
+            bpf_rcu_read_unlock();
     }
 
-    return 0;
+    if (!wants_block) {
+        if (act & ACT_POST) {
+            emit_audit_event(
+                &sc->cfg_snap,
+                sc,
+                HOOK_PROCESS_EXEC,
+                (u16)(ACT_POST | ACT_STRICT_ZERO_TOCTOU),
+                0,
+                c->rule_id);
+        }
+        return 0L;
+    }
+
+    if (will_kill) {
+        /* 仅 Enforcing 且动作含 Override/Sigkill 时才发 SIGKILL 强杀 */
+        bpf_send_signal(SIGKILL_NUM);
+        emit_audit_event(
+            &sc->cfg_snap,
+            sc,
+            HOOK_PROCESS_EXEC,
+            (u16)(ACT_OVERRIDE | ACT_SIGKILL | ACT_STRICT_ZERO_TOCTOU),
+            deny_err,
+            c->rule_id);
+    } else {
+        /* ObserveOnly 或 Compatible：不强杀进程，仅上报 would_block 审计事件 */
+        emit_audit_event(
+            &sc->cfg_snap,
+            sc,
+            HOOK_PROCESS_EXEC,
+            (u16)(act | ACT_WOULD_BLOCK),
+            deny_err,
+            c->rule_id);
+    }
+    return 0L;
 }
 
 /* ---- 6. 敏感文件访问安全检查点（file_open） ---- */
 
 SEC("lsm.s/file_open")
-int lsm_file_open(u64 *ctx)
+long lsm_file_open(u64 *ctx)
 {
-    int previous = (int)ctx[1];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[1];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
 
     struct file *f = (struct file *)ctx[0];
     if (!f)
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_sleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
 
     u32 f_mode = 0;
     u32 f_flags = 0;
@@ -2019,9 +2396,9 @@ int lsm_file_open(u64 *ctx)
     if (ops & (ACC_WRITE | ACC_APPEND)) {
         struct inode *ino = NULL;
         bpf_probe_read_kernel(&ino, sizeof(ino), &f->f_inode);
-        int sd = check_inode_protected(&cfg_snap, sc, ino);
-        if (sd < 0)
-            return sd;
+        long sd = check_inode_protected(&cfg_snap, sc, ino);
+        if (sd < 0L)
+            return clamp_lsm_ret(sd);
     }
 
     return evaluate_hook_sleepable(&cfg_snap, sc, HOOK_FILE_OPEN);
@@ -2030,87 +2407,87 @@ int lsm_file_open(u64 *ctx)
 /* ---- 7. 文件删除与重命名检查点（inode_unlink / inode_rename + F2 16 层逆向路径与全端自保护） ---- */
 
 SEC("lsm/inode_unlink")
-int lsm_inode_unlink(u64 *ctx)
+long lsm_inode_unlink(u64 *ctx)
 {
-    int previous = (int)ctx[2];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[2];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
 
     struct inode *dir = (struct inode *)ctx[0];
     struct dentry *dentry = (struct dentry *)ctx[1];
     if (!dentry)
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
     sc->access_ops = ACC_UNLINK;
 
     reconstruct_dentry_path(dentry, sc);
 
     struct inode *ino = NULL;
     bpf_probe_read_kernel(&ino, sizeof(ino), &dentry->d_inode);
-    int sd = check_inode_protected(&cfg_snap, sc, ino);
-    if (sd < 0)
-        return sd;
+    long sd = check_inode_protected(&cfg_snap, sc, ino);
+    if (sd < 0L)
+        return clamp_lsm_ret(sd);
     sd = check_inode_protected(&cfg_snap, sc, dir);
-    if (sd < 0)
-        return sd;
+    if (sd < 0L)
+        return clamp_lsm_ret(sd);
 
     return evaluate_hook_nonsleepable(&cfg_snap, sc, HOOK_FILE_UNLINK);
 }
 
 SEC("lsm/inode_rename")
-int lsm_inode_rename(u64 *ctx)
+long lsm_inode_rename(u64 *ctx)
 {
-    int previous = (int)ctx[4];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[4];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
 
     struct inode *old_dir = (struct inode *)ctx[0];
     struct dentry *old_dentry = (struct dentry *)ctx[1];
     struct inode *new_dir = (struct inode *)ctx[2];
     struct dentry *new_dentry = (struct dentry *)ctx[3];
     if (!old_dentry)
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
     sc->access_ops = ACC_RENAME;
 
     reconstruct_dentry_path(old_dentry, sc);
 
     struct inode *old_ino = NULL;
     bpf_probe_read_kernel(&old_ino, sizeof(old_ino), &old_dentry->d_inode);
-    int sd = check_inode_protected(&cfg_snap, sc, old_ino);
-    if (sd < 0)
-        return sd;
+    long sd = check_inode_protected(&cfg_snap, sc, old_ino);
+    if (sd < 0L)
+        return clamp_lsm_ret(sd);
     if (new_dentry) {
         struct inode *new_ino = NULL;
         bpf_probe_read_kernel(&new_ino, sizeof(new_ino), &new_dentry->d_inode);
         sd = check_inode_protected(&cfg_snap, sc, new_ino);
-        if (sd < 0)
-            return sd;
+        if (sd < 0L)
+            return clamp_lsm_ret(sd);
     }
     sd = check_inode_protected(&cfg_snap, sc, old_dir);
-    if (sd < 0)
-        return sd;
+    if (sd < 0L)
+        return clamp_lsm_ret(sd);
     sd = check_inode_protected(&cfg_snap, sc, new_dir);
-    if (sd < 0)
-        return sd;
+    if (sd < 0L)
+        return clamp_lsm_ret(sd);
 
-    int ret = evaluate_hook_nonsleepable(&cfg_snap, sc, HOOK_FILE_RENAME);
-    if (ret < 0 || sc->matched_rule || !new_dentry)
-        return ret;
+    long ret = evaluate_hook_nonsleepable(&cfg_snap, sc, HOOK_FILE_RENAME);
+    if (ret < 0L || sc->matched_rule || !new_dentry)
+        return clamp_lsm_ret(ret);
 
     reconstruct_dentry_path(new_dentry, sc);
     return evaluate_hook_nonsleepable(&cfg_snap, sc, HOOK_FILE_RENAME);
@@ -2168,71 +2545,71 @@ ALWAYS_INLINE int populate_sockaddr(
 }
 
 SEC("lsm/socket_connect")
-int lsm_socket_connect(u64 *ctx)
+long lsm_socket_connect(u64 *ctx)
 {
-    int previous = (int)ctx[3];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[3];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     if (!hook_has_clauses(&cfg_snap, HOOK_SOCKET_CONNECT))
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
 
     if (!populate_sockaddr((struct socket *)ctx[0], (struct sockaddr *)ctx[1], (int)ctx[2], sc))
-        return 0;
+        return 0L;
 
     return evaluate_net_hook(&cfg_snap, sc, HOOK_SOCKET_CONNECT);
 }
 
 SEC("lsm/socket_bind")
-int lsm_socket_bind(u64 *ctx)
+long lsm_socket_bind(u64 *ctx)
 {
-    int previous = (int)ctx[3];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[3];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     if (!hook_has_clauses(&cfg_snap, HOOK_SOCKET_BIND))
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
 
     if (!populate_sockaddr((struct socket *)ctx[0], (struct sockaddr *)ctx[1], (int)ctx[2], sc))
-        return 0;
+        return 0L;
 
     return evaluate_net_hook(&cfg_snap, sc, HOOK_SOCKET_BIND);
 }
 
 SEC("lsm/socket_sendmsg")
-int lsm_socket_sendmsg(u64 *ctx)
+long lsm_socket_sendmsg(u64 *ctx)
 {
-    int previous = (int)ctx[3];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[3];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     /* 热路径零开销快速返回：无 HOOK_SOCKET_SENDMSG 规则时绝不分配或初始化暂存区 */
     if (!hook_has_clauses(&cfg_snap, HOOK_SOCKET_SENDMSG))
-        return 0;
+        return 0L;
 
     struct socket *sock = (struct socket *)ctx[0];
     struct msghdr *msg = (struct msghdr *)ctx[1];
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
 
     int resolved = 0;
     if (msg) {
@@ -2273,7 +2650,7 @@ int lsm_socket_sendmsg(u64 *ctx)
     }
 
     if (!resolved)
-        return 0;
+        return 0L;
 
     return evaluate_net_hook(&cfg_snap, sc, HOOK_SOCKET_SENDMSG);
 }
@@ -2281,25 +2658,25 @@ int lsm_socket_sendmsg(u64 *ctx)
 /* ---- 9. F6 匿名/W->X 可执行内存转换防护（file_mprotect + mmap_file -> HOOK_MEMORY_EXEC） ---- */
 
 SEC("lsm/file_mprotect")
-int lsm_file_mprotect(u64 *ctx)
+long lsm_file_mprotect(u64 *ctx)
 {
-    int previous = (int)ctx[3];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[3];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     unsigned long prot = (unsigned long)ctx[2];
     if ((prot & PROT_EXEC_BIT) == 0)
-        return 0;
+        return 0L;
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     if (!hook_has_clauses(&cfg_snap, HOOK_MEMORY_EXEC))
-        return 0;
+        return 0L;
 
     struct vm_area_struct *vma = (struct vm_area_struct *)ctx[0];
     if (!vma)
-        return 0;
+        return 0L;
 
     struct file *vm_file = NULL;
     unsigned long vm_flags = 0;
@@ -2308,11 +2685,11 @@ int lsm_file_mprotect(u64 *ctx)
 
     /* 仅拦截匿名内存 PROT_EXEC 或 RWX / W->X 危险内存页转换 */
     if (vm_file != NULL && (prot & PROT_WRITE_BIT) == 0 && (vm_flags & VM_WRITE_BIT) == 0)
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
     sc->access_ops = ACC_EXEC;
 
     if (vm_file) {
@@ -2325,30 +2702,30 @@ int lsm_file_mprotect(u64 *ctx)
 }
 
 SEC("lsm/mmap_file")
-int lsm_mmap_file(u64 *ctx)
+long lsm_mmap_file(u64 *ctx)
 {
-    int previous = (int)ctx[4];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[4];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     unsigned long prot = (unsigned long)ctx[2];
     if ((prot & PROT_EXEC_BIT) == 0)
-        return 0;
+        return 0L;
 
     struct file *f = (struct file *)ctx[0];
     /* 仅拦截匿名可执行映射（file == NULL）或文件映射同时请求 RWX（PROT_WRITE | PROT_EXEC） */
     if (f != NULL && (prot & PROT_WRITE_BIT) == 0)
-        return 0;
+        return 0L;
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     if (!hook_has_clauses(&cfg_snap, HOOK_MEMORY_EXEC))
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
     sc->access_ops = ACC_EXEC;
 
     if (f) {
@@ -2363,22 +2740,22 @@ int lsm_mmap_file(u64 *ctx)
 /* ---- 10. 非 root 向 root 异常提权拦截（task_fix_setuid -> HOOK_CRED_ESCALATE，覆盖 uid/euid/suid/fsuid） ---- */
 
 SEC("lsm/task_fix_setuid")
-int lsm_task_fix_setuid(u64 *ctx)
+long lsm_task_fix_setuid(u64 *ctx)
 {
-    int previous = (int)ctx[3];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[3];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     if (!hook_has_clauses(&cfg_snap, HOOK_CRED_ESCALATE))
-        return 0;
+        return 0L;
 
     const struct cred *new_cred = (const struct cred *)ctx[0];
     const struct cred *old_cred = (const struct cred *)ctx[1];
     if (!new_cred || !old_cred)
-        return 0;
+        return 0L;
 
     u32 new_uid = 0;
     u32 new_euid = 0;
@@ -2389,7 +2766,7 @@ int lsm_task_fix_setuid(u64 *ctx)
     bpf_probe_read_kernel(&new_suid, sizeof(new_suid), &new_cred->suid.val);
     bpf_probe_read_kernel(&new_fsuid, sizeof(new_fsuid), &new_cred->fsuid.val);
     if (new_uid != 0 && new_euid != 0 && new_suid != 0 && new_fsuid != 0)
-        return 0;
+        return 0L;
 
     u32 old_uid = 0;
     u32 old_euid = 0;
@@ -2412,11 +2789,11 @@ int lsm_task_fix_setuid(u64 *ctx)
          (base_uid != 0 && (new_uid == 0 || new_euid == 0 || new_suid == 0)) ||
          (new_fsuid == 0 && old_fsuid != 0));
     if (!escalating)
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
     sc->uid = (old_uid != 0) ? old_uid : ((old_euid != 0) ? old_euid : old_fsuid);
 
     return evaluate_hook_nonsleepable(&cfg_snap, sc, HOOK_CRED_ESCALATE);
@@ -2425,21 +2802,21 @@ int lsm_task_fix_setuid(u64 *ctx)
 /* ---- 11. 凭据窃取防护与探针自保护（ptrace / task_kill / bpf / bpf_map / sb_mount / move_mount） ---- */
 
 SEC("lsm/ptrace_access_check")
-int lsm_ptrace_check(u64 *ctx)
+long lsm_ptrace_check(u64 *ctx)
 {
     static const u8 SELF_PTRACE[RULE_ID_LEN] = "__self_defense_ptrace__";
-    int previous = (int)ctx[2];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[2];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
 
     struct task_struct *child = (struct task_struct *)ctx[0];
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
 
     if (child && cfg_snap.agent_tgid != 0 && (cfg_snap.self_defense_flags & SD_PROTECT_PROCESS)) {
         s32 target_tgid = 0;
@@ -2448,7 +2825,7 @@ int lsm_ptrace_check(u64 *ctx)
             if (cfg_snap.protection_mode == MODE_ENFORCING) {
                 emit_audit_event(
                     &cfg_snap, sc, HOOK_SELF_DEFENSE, ACT_OVERRIDE, EPERM_ERR, SELF_PTRACE);
-                return EPERM_ERR;
+                return (long)EPERM_ERR;
             }
         }
     }
@@ -2457,58 +2834,58 @@ int lsm_ptrace_check(u64 *ctx)
 }
 
 SEC("lsm/task_kill")
-int lsm_task_kill(u64 *ctx)
+long lsm_task_kill(u64 *ctx)
 {
     static const u8 SELF_KILL[RULE_ID_LEN] = "__self_defense_kill__";
-    int previous = (int)ctx[4];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[4];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode != MODE_ENFORCING)
-        return 0;
+        return 0L;
     if (!(cfg_snap.self_defense_flags & SD_PROTECT_PROCESS) || cfg_snap.agent_tgid == 0)
-        return 0;
+        return 0L;
 
     struct task_struct *target = (struct task_struct *)ctx[0];
     int sig = (int)ctx[2];
     if (!target || sig == 0)
-        return 0;
+        return 0L;
 
     s32 target_tgid = 0;
     bpf_probe_read_kernel(&target_tgid, sizeof(target_tgid), &target->tgid);
     if ((u32)target_tgid != cfg_snap.agent_tgid)
-        return 0;
+        return 0L;
 
     u32 caller_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     /* 允许 PID 1（systemd / init 服务管理器优雅停机升级）与 Agent 自身线程信号 */
     if (caller_tgid <= 1u || caller_tgid == cfg_snap.agent_tgid)
-        return 0;
+        return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (sc)
         emit_audit_event(&cfg_snap, sc, HOOK_SELF_DEFENSE, ACT_OVERRIDE, EPERM_ERR, SELF_KILL);
-    return EPERM_ERR;
+    return (long)EPERM_ERR;
 }
 
-ALWAYS_INLINE int check_bpf_cmd(int cmd, const union bpf_attr_min *attr, int previous)
+ALWAYS_INLINE long check_bpf_cmd(int cmd, const union bpf_attr_min *attr, long previous)
 {
     static const u8 SELF_BPF[RULE_ID_LEN] = "__self_defense_bpf__";
-    if (previous)
-        return previous;
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode != MODE_ENFORCING)
-        return 0;
+        return 0L;
     if (!(cfg_snap.self_defense_flags & SD_PROTECT_BPF) || cfg_snap.agent_tgid == 0)
-        return 0;
+        return 0L;
 
     u32 caller_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     if (caller_tgid == cfg_snap.agent_tgid)
-        return 0;
+        return 0L;
 
     if (!attr)
-        return 0;
+        return 0L;
 
     int deny = 0;
     if (cmd == BPF_CMD_MAP_GET_FD_BY_ID) {
@@ -2532,54 +2909,57 @@ ALWAYS_INLINE int check_bpf_cmd(int cmd, const union bpf_attr_min *attr, int pre
         struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
         if (sc)
             emit_audit_event(&cfg_snap, sc, HOOK_SELF_DEFENSE, ACT_OVERRIDE, EPERM_ERR, SELF_BPF);
-        return EPERM_ERR;
+        return (long)EPERM_ERR;
     }
-    return 0;
+    return 0L;
 }
 
 /* 默认 3 参数入口（Linux < 6.9，兼容既有加载器按 lsm_bpf_protect 名称挂载） */
 SEC("lsm/bpf")
-int lsm_bpf_protect(u64 *ctx)
+long lsm_bpf_protect(u64 *ctx)
 {
-    return check_bpf_cmd((int)ctx[0], (const union bpf_attr_min *)ctx[1], (int)ctx[3]);
+    return clamp_lsm_ret(
+        check_bpf_cmd((int)ctx[0], (const union bpf_attr_min *)ctx[1], (long)(s32)ctx[3]));
 }
 
 /* 显式 3 参数入口（Linux < 6.9：cmd, attr, size -> previous = ctx[3]） */
 SEC("lsm/bpf")
-int lsm_bpf_protect_3(u64 *ctx)
+long lsm_bpf_protect_3(u64 *ctx)
 {
-    return check_bpf_cmd((int)ctx[0], (const union bpf_attr_min *)ctx[1], (int)ctx[3]);
+    return clamp_lsm_ret(
+        check_bpf_cmd((int)ctx[0], (const union bpf_attr_min *)ctx[1], (long)(s32)ctx[3]));
 }
 
 /* 显式 4 参数入口（Linux 6.9+：cmd, attr, size, kernel -> previous = ctx[4]） */
 SEC("lsm/bpf")
-int lsm_bpf_protect_4(u64 *ctx)
+long lsm_bpf_protect_4(u64 *ctx)
 {
-    return check_bpf_cmd((int)ctx[0], (const union bpf_attr_min *)ctx[1], (int)ctx[4]);
+    return clamp_lsm_ret(
+        check_bpf_cmd((int)ctx[0], (const union bpf_attr_min *)ctx[1], (long)(s32)ctx[4]));
 }
 
 SEC("lsm/bpf_map")
-int lsm_bpf_map_protect(u64 *ctx)
+long lsm_bpf_map_protect(u64 *ctx)
 {
     static const u8 SELF_BPF_MAP[RULE_ID_LEN] = "__self_defense_bpf__";
-    int previous = (int)ctx[2];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[2];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode != MODE_ENFORCING)
-        return 0;
+        return 0L;
     if (!(cfg_snap.self_defense_flags & SD_PROTECT_BPF) || cfg_snap.agent_tgid == 0)
-        return 0;
+        return 0L;
 
     u32 caller_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     if (caller_tgid == cfg_snap.agent_tgid)
-        return 0;
+        return 0L;
 
     struct bpf_map *map = (struct bpf_map *)ctx[0];
     u32 fmode = (u32)ctx[1];
     if (!map || (fmode & FMODE_WRITE_BIT) == 0)
-        return 0;
+        return 0L;
 
     u32 map_id = 0;
     bpf_probe_read_kernel(&map_id, sizeof(map_id), &map->id);
@@ -2588,31 +2968,31 @@ int lsm_bpf_map_protect(u64 *ctx)
         if (sc)
             emit_audit_event(
                 &cfg_snap, sc, HOOK_SELF_DEFENSE, ACT_OVERRIDE, EPERM_ERR, SELF_BPF_MAP);
-        return EPERM_ERR;
+        return (long)EPERM_ERR;
     }
-    return 0;
+    return 0L;
 }
 
-ALWAYS_INLINE int check_mount_path_protected(const struct path *mnt_path)
+ALWAYS_INLINE long check_mount_path_protected(const struct path *mnt_path)
 {
     static const u8 SELF_MOUNT[RULE_ID_LEN] = "__self_defense_mount__";
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode != MODE_ENFORCING)
-        return 0;
+        return 0L;
     if (!(cfg_snap.self_defense_flags & SD_PROTECT_MOUNTS) || cfg_snap.agent_tgid == 0)
-        return 0;
+        return 0L;
 
     u32 caller_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
     if (caller_tgid == cfg_snap.agent_tgid)
-        return 0;
+        return 0L;
 
     if (!mnt_path)
-        return 0;
+        return 0L;
 
     struct dentry *dentry = NULL;
     bpf_probe_read_kernel(&dentry, sizeof(dentry), &mnt_path->dentry);
     if (!dentry)
-        return 0;
+        return 0L;
 
     struct inode *ino = NULL;
     bpf_probe_read_kernel(&ino, sizeof(ino), &dentry->d_inode);
@@ -2623,52 +3003,52 @@ ALWAYS_INLINE int check_mount_path_protected(const struct path *mnt_path)
             emit_audit_event(
                 &cfg_snap, sc, HOOK_SELF_DEFENSE, ACT_OVERRIDE, EPERM_ERR, SELF_MOUNT);
         }
-        return EPERM_ERR;
+        return (long)EPERM_ERR;
     }
-    return 0;
+    return 0L;
 }
 
 SEC("lsm/sb_mount")
-int lsm_sb_mount(u64 *ctx)
+long lsm_sb_mount(u64 *ctx)
 {
-    int previous = (int)ctx[5];
-    if (previous)
-        return previous;
-    return check_mount_path_protected((const struct path *)ctx[1]);
+    long previous = (long)(s32)ctx[5];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
+    return clamp_lsm_ret(check_mount_path_protected((const struct path *)ctx[1]));
 }
 
 SEC("lsm/move_mount")
-int lsm_move_mount(u64 *ctx)
+long lsm_move_mount(u64 *ctx)
 {
-    int previous = (int)ctx[2];
-    if (previous)
-        return previous;
-    return check_mount_path_protected((const struct path *)ctx[1]);
+    long previous = (long)(s32)ctx[2];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
+    return clamp_lsm_ret(check_mount_path_protected((const struct path *)ctx[1]));
 }
 
 /* ---- 12. 内核模块加载检查点（kernel_read_file，仅拦截 READING_MODULE == 2，3 参数 previous=ctx[3]） ---- */
 
 SEC("lsm.s/kernel_read_file")
-int lsm_kernel_read_file(u64 *ctx)
+long lsm_kernel_read_file(u64 *ctx)
 {
-    int previous = (int)ctx[3];
-    if (previous)
-        return previous;
+    long previous = (long)(s32)ctx[3];
+    if (previous != 0L)
+        return clamp_lsm_ret(previous);
 
     unsigned int id = (unsigned int)ctx[1];
     if (id != READING_MODULE_ID)
-        return 0;
+        return 0L;
 
     struct kernel_config cfg_snap = {};
     if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
-        return 0;
+        return 0L;
     if (!hook_has_clauses(&cfg_snap, HOOK_KERNEL_MODULE))
-        return 0;
+        return 0L;
 
     struct file *f = (struct file *)ctx[0];
     struct eval_scratch *sc = init_scratch_sleepable(&cfg_snap);
     if (!sc)
-        return 0;
+        return 0L;
 
     if (f) {
         long n = bpf_d_path(&f->f_path, (char *)sc->path_scratch, PATH_SCRATCH_LEN);

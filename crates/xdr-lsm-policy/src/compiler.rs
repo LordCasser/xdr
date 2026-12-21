@@ -531,6 +531,7 @@ fn compile_rule(
                                     net_prefix_len: cidr.prefix_len,
                                     net_set_op,
                                     path_set_op,
+                                    parent_container_filter: proc_fields.parent_container_filter,
                                     _pad0: 0,
                                     net_set_id,
                                     path_set_id,
@@ -596,6 +597,7 @@ fn validate_selector(
     let has_proc = sel.match_process.as_ref().is_some_and(|p| {
         p.uid_range.is_some()
             || p.in_container.is_some()
+            || p.parent_in_container.is_some()
             || p.suid_or_sgid.is_some()
             || p.match_state.is_some()
     });
@@ -764,6 +766,16 @@ fn enforce_anti_self_lockout(
 
     match hook {
         HookPoint::ProcessExec => {
+            if !scoped_by_bin
+                && sel.match_binaries.is_none()
+                && sel.match_paths.is_none()
+                && sel.match_path_set.is_none()
+            {
+                return Err(format!(
+                    "防自锁拦截：规则 {:?} 在宿主机全局 ProcessExec 挂点未限定正向作用域或目标二进制/路径集合（须至少限定正向非核心 matchBinaries/matchPaths/matchPathSet、正向 matchParentBinaries、inContainer=true、排除 root 的 uidRange、suidOrSgid=true 或 Equal matchState 之一）",
+                    rule_id
+                ));
+            }
             if let Some(bin) = &sel.match_binaries {
                 check_exec_pred_lockout(rule_id, "matchBinaries", bin, protected_exes)?;
             }
@@ -803,6 +815,13 @@ fn enforce_anti_self_lockout(
                         .any(|op| matches!(op, FileOp::Read | FileOp::Exec))
             });
             if !scoped_by_bin {
+                if affects_read_or_exec && sel.match_paths.is_none() && sel.match_path_set.is_none()
+                {
+                    return Err(format!(
+                        "防自锁拦截：规则 {:?} 在宿主机全局 FileOpen 挂点未限定正向进程、正向上下文或目标路径/路径集合，会阻断核心系统文件读取/加载",
+                        rule_id
+                    ));
+                }
                 if let Some(path_set) = &sel.match_path_set
                     && path_set.negate
                 {
@@ -843,9 +862,24 @@ fn enforce_anti_self_lockout(
         }
         HookPoint::SocketConnect | HookPoint::SocketSendmsg | HookPoint::SocketBind => {
             let scoped_by_narrow_port = sel.match_network.as_ref().is_some_and(|n| {
-                !n.ports.is_empty() && n.ports.iter().all(|p| u32::from(p.max - p.min) < 1024)
+                !n.ports.is_empty()
+                    && n.ports
+                        .iter()
+                        .all(|p| p.max > 0 && p.min <= p.max && u32::from(p.max - p.min) < 1024)
             });
             if !scoped_by_bin {
+                if !scoped_by_narrow_port
+                    && sel
+                        .match_network
+                        .as_ref()
+                        .is_none_or(|n| n.cidrs.is_empty())
+                    && sel.match_network_set.is_none()
+                {
+                    return Err(format!(
+                        "防自锁拦截：规则 {:?} 在宿主机全局 {:?} 挂点未限定正向进程、窄端口、正向上下文或非空目标网段/网络集合",
+                        rule_id, hook
+                    ));
+                }
                 if let Some(net) = &sel.match_network {
                     if net.negate_cidrs && !net.cidrs.is_empty() {
                         return Err(format!(
@@ -1206,6 +1240,7 @@ fn fill_prefix_mask(dst: &mut [u8], prefix_bits: u8) {
 
 struct EncodedProcess {
     container_filter: u8,
+    parent_container_filter: u8,
     suid_filter: u8,
     uid_op: u8,
     uid_min: u32,
@@ -1221,6 +1256,7 @@ fn encode_process_pred(
     let Some(p) = proc_pred else {
         return Ok(EncodedProcess {
             container_filter: abi::FILTER_ANY,
+            parent_container_filter: abi::FILTER_ANY,
             suid_filter: abi::FILTER_ANY,
             uid_op: abi::UID_OP_NONE,
             uid_min: 0,
@@ -1231,6 +1267,11 @@ fn encode_process_pred(
     };
 
     let container_filter = match p.in_container {
+        None => abi::FILTER_ANY,
+        Some(true) => abi::FILTER_REQUIRE_TRUE,
+        Some(false) => abi::FILTER_REQUIRE_FALSE,
+    };
+    let parent_container_filter = match p.parent_in_container {
         None => abi::FILTER_ANY,
         Some(true) => abi::FILTER_REQUIRE_TRUE,
         Some(false) => abi::FILTER_REQUIRE_FALSE,
@@ -1270,6 +1311,7 @@ fn encode_process_pred(
 
     Ok(EncodedProcess {
         container_filter,
+        parent_container_filter,
         suid_filter,
         uid_op,
         uid_min,
@@ -1449,6 +1491,7 @@ mod tests {
                         }),
                         negate_uid: false,
                         in_container: Some(true),
+                        parent_in_container: None,
                         suid_or_sgid: None,
                         match_state: Some(StatePredicate {
                             operator: StateMatchOp::Equal,
@@ -2849,5 +2892,387 @@ mod tests {
         let compiled =
             compile(&scoped).expect("带正向作用域收敛的 CredEscalate 阻断规则应编译通过");
         assert_eq!(compiled.spans[abi::HOOK_CRED_ESCALATE as usize].count, 3);
+    }
+
+    #[test]
+    fn parent_in_container_validates_selector_encodes_abi_and_never_relaxes_host_lockout() {
+        // 1. 纯 parentInContainer 选择器（无其他谓词）在非阻断 Post 规则下应被 validate_selector 接受
+        let audit_parent_true = LsmPolicy {
+            version: 1,
+            mode: ProtectionMode::Enforcing,
+            rules: vec![
+                PolicyRule {
+                    id: "audit-parent-in-ctr".into(),
+                    ioa_id: None,
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_process: Some(ProcessPredicate {
+                            parent_in_container: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Post,
+                        errno: None,
+                        update_state: None,
+                    },
+                },
+                PolicyRule {
+                    id: "block-ctr-child-sh".into(),
+                    ioa_id: None,
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_binaries: Some(BinaryPredicate {
+                            operator: StringOp::In,
+                            values: vec!["/bin/sh".into()],
+                            follow_children: false,
+                        }),
+                        match_process: Some(ProcessPredicate {
+                            in_container: Some(true),
+                            parent_in_container: Some(true),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Override,
+                        errno: Some(-1),
+                        update_state: None,
+                    },
+                },
+                PolicyRule {
+                    id: "audit-ctr-pid1".into(),
+                    ioa_id: None,
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_process: Some(ProcessPredicate {
+                            in_container: Some(true),
+                            parent_in_container: Some(false),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Post,
+                        errno: None,
+                        update_state: None,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        let compiled = compile(&audit_parent_true).expect(
+            "standalone parentInContainer Post & inContainer+parentInContainer block must compile",
+        );
+        assert_eq!(compiled.clauses.len(), 3);
+        assert_eq!(compiled.clauses[0].container_filter, abi::FILTER_ANY);
+        assert_eq!(
+            compiled.clauses[0].parent_container_filter,
+            abi::FILTER_REQUIRE_TRUE
+        );
+        assert_eq!(
+            compiled.clauses[1].container_filter,
+            abi::FILTER_REQUIRE_TRUE
+        );
+        assert_eq!(
+            compiled.clauses[1].parent_container_filter,
+            abi::FILTER_REQUIRE_TRUE
+        );
+        assert_eq!(
+            compiled.clauses[2].container_filter,
+            abi::FILTER_REQUIRE_TRUE
+        );
+        assert_eq!(
+            compiled.clauses[2].parent_container_filter,
+            abi::FILTER_REQUIRE_FALSE
+        );
+
+        // 2. 孤立 parentInContainer=true 或 parentInContainer=false（缺少 inContainer=true）
+        // 绝不得放宽宿主机防自锁门禁（ProcessExec / FileOpen / MemoryExec / CredEscalate）
+        for parent_flag in [true, false] {
+            let unsafe_host_sh = LsmPolicy {
+                version: 2,
+                mode: ProtectionMode::Enforcing,
+                rules: vec![PolicyRule {
+                    id: "unsafe-parent-only-sh".into(),
+                    ioa_id: None,
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_binaries: Some(BinaryPredicate {
+                            operator: StringOp::In,
+                            values: vec!["/bin/sh".into()],
+                            follow_children: false,
+                        }),
+                        match_process: Some(ProcessPredicate {
+                            parent_in_container: Some(parent_flag),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Override,
+                        errno: None,
+                        update_state: None,
+                    },
+                }],
+                ..Default::default()
+            };
+            let err = compile(&unsafe_host_sh).expect_err(&format!(
+                "standalone parentInContainer={parent_flag} must not relax host /bin/sh lockout"
+            ));
+            assert!(err.contains("防自锁拦截"), "unexpected err: {err}");
+
+            for hook in [HookPoint::MemoryExec, HookPoint::CredEscalate] {
+                let unsafe_priv = LsmPolicy {
+                    version: 3,
+                    mode: ProtectionMode::Enforcing,
+                    rules: vec![PolicyRule {
+                        id: "unsafe-parent-only-priv".into(),
+                        ioa_id: None,
+                        hook,
+                        selectors: vec![RuleSelector {
+                            match_process: Some(ProcessPredicate {
+                                parent_in_container: Some(parent_flag),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }],
+                        action: RuleAction {
+                            kind: ActionKind::Sigkill,
+                            errno: None,
+                            update_state: None,
+                        },
+                    }],
+                    ..Default::default()
+                };
+                let err = compile(&unsafe_priv).expect_err(&format!(
+                    "standalone parentInContainer={parent_flag} must not relax {hook:?} lockout"
+                ));
+                assert!(err.contains("防自锁拦截"), "unexpected err: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unscoped_blocking_rules_with_bare_process_or_protocol_predicates() {
+        let protected = ["/usr/local/bin/xdr-agent"];
+
+        // 1. 仅含宽泛非正向谓词（parentInContainer: false/true、inContainer: false、suidOrSgid: false、
+        // uidRange 含 root、matchState: NotEqual）的阻断规则在 ProcessExec / FileOpen / SocketConnect 上必须全部被拒
+        let bare_proc_selectors: &[(&str, RuleSelector)] = &[
+            (
+                "pic-false",
+                RuleSelector {
+                    match_process: Some(ProcessPredicate {
+                        parent_in_container: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "pic-true",
+                RuleSelector {
+                    match_process: Some(ProcessPredicate {
+                        parent_in_container: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "ctr-false",
+                RuleSelector {
+                    match_process: Some(ProcessPredicate {
+                        in_container: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "suid-false",
+                RuleSelector {
+                    match_process: Some(ProcessPredicate {
+                        suid_or_sgid: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "uid-root",
+                RuleSelector {
+                    match_process: Some(ProcessPredicate {
+                        uid_range: Some(UidRange { min: 0, max: 1000 }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+            (
+                "state-ne",
+                RuleSelector {
+                    match_process: Some(ProcessPredicate {
+                        match_state: Some(StatePredicate {
+                            operator: StateMatchOp::NotEqual,
+                            value: 1,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for &(label, ref sel) in bare_proc_selectors {
+            for hook in [
+                HookPoint::ProcessExec,
+                HookPoint::FileOpen,
+                HookPoint::SocketConnect,
+                HookPoint::SocketSendmsg,
+                HookPoint::SocketBind,
+            ] {
+                for kind in [ActionKind::Override, ActionKind::Sigkill] {
+                    let policy = LsmPolicy {
+                        version: 10,
+                        mode: ProtectionMode::Enforcing,
+                        rules: vec![PolicyRule {
+                            id: format!("bare-{label}"),
+                            ioa_id: None,
+                            hook,
+                            selectors: vec![sel.clone()],
+                            action: RuleAction {
+                                kind,
+                                errno: None,
+                                update_state: None,
+                            },
+                        }],
+                        ..Default::default()
+                    };
+                    let err =
+                        compile_with_protected_exes(&policy, &protected).expect_err(&format!(
+                            "blocking ({kind:?}) {hook:?} rule with bare {label} must be rejected"
+                        ));
+                    assert!(err.contains("防自锁拦截"), "unexpected err: {err}");
+                }
+
+                // 仅审计 Post 规则仍应允许编译通过
+                let audit_policy = LsmPolicy {
+                    version: 11,
+                    mode: ProtectionMode::Enforcing,
+                    rules: vec![PolicyRule {
+                        id: format!("audit-bare-{label}"),
+                        ioa_id: None,
+                        hook,
+                        selectors: vec![sel.clone()],
+                        action: RuleAction {
+                            kind: ActionKind::Post,
+                            errno: None,
+                            update_state: None,
+                        },
+                    }],
+                    ..Default::default()
+                };
+                assert!(
+                    compile_with_protected_exes(&audit_policy, &protected).is_ok(),
+                    "Post audit-only {hook:?} rule with bare {label} must remain allowed"
+                );
+            }
+        }
+
+        // 2. matchNetwork: { protocol: "tcp" }（空 cidrs 与空 ports）在网络挂点阻断必须被拒，Post 仍允许
+        let proto_only_sel = RuleSelector {
+            match_network: Some(NetworkPredicate {
+                protocol: Some(NetProto::Tcp),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for hook in [
+            HookPoint::SocketConnect,
+            HookPoint::SocketSendmsg,
+            HookPoint::SocketBind,
+        ] {
+            for kind in [ActionKind::Override, ActionKind::Sigkill] {
+                let policy = LsmPolicy {
+                    version: 12,
+                    mode: ProtectionMode::Enforcing,
+                    rules: vec![PolicyRule {
+                        id: "proto-only-block".into(),
+                        ioa_id: None,
+                        hook,
+                        selectors: vec![proto_only_sel.clone()],
+                        action: RuleAction {
+                            kind,
+                            errno: None,
+                            update_state: None,
+                        },
+                    }],
+                    ..Default::default()
+                };
+                let err = compile_with_protected_exes(&policy, &protected).expect_err(&format!(
+                    "blocking ({kind:?}) {hook:?} rule with bare protocol=tcp must be rejected"
+                ));
+                assert!(err.contains("防自锁拦截"), "unexpected err: {err}");
+            }
+
+            let audit_proto = LsmPolicy {
+                version: 13,
+                mode: ProtectionMode::Enforcing,
+                rules: vec![PolicyRule {
+                    id: "proto-only-audit".into(),
+                    ioa_id: None,
+                    hook,
+                    selectors: vec![proto_only_sel.clone()],
+                    action: RuleAction {
+                        kind: ActionKind::Post,
+                        errno: None,
+                        update_state: None,
+                    },
+                }],
+                ..Default::default()
+            };
+            assert!(
+                compile_with_protected_exes(&audit_proto, &protected).is_ok(),
+                "Post audit-only {hook:?} rule with protocol=tcp must remain allowed"
+            );
+        }
+
+        // 3. 容器收敛（inContainer: true）的阻断规则在 ProcessExec / FileOpen / SocketConnect 上仍应允许
+        let ctr_sel = RuleSelector {
+            match_process: Some(ProcessPredicate {
+                in_container: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for hook in [
+            HookPoint::ProcessExec,
+            HookPoint::FileOpen,
+            HookPoint::SocketConnect,
+        ] {
+            let ctr_policy = LsmPolicy {
+                version: 14,
+                mode: ProtectionMode::Enforcing,
+                rules: vec![PolicyRule {
+                    id: "ctr-scoped-block".into(),
+                    ioa_id: None,
+                    hook,
+                    selectors: vec![ctr_sel.clone()],
+                    action: RuleAction {
+                        kind: ActionKind::Override,
+                        errno: Some(-1),
+                        update_state: None,
+                    },
+                }],
+                ..Default::default()
+            };
+            assert!(
+                compile_with_protected_exes(&ctr_policy, &protected).is_ok(),
+                "container-scoped inContainer=true blocking rule on {hook:?} must remain allowed"
+            );
+        }
     }
 }

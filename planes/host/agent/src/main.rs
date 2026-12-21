@@ -584,13 +584,14 @@ async fn agent() {
     // 5. 构造独立于控制面的数据面导出器（otlp-grpc / otlp-http / jsonl）
     let resource_meta = ResourceMeta {
         agent_id: cached_agent_id.clone().unwrap_or_default(),
-        hostname: enroll::hostname(),
+        hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
         service_name: "xdr-agent".into(),
         service_version: env!("CARGO_PKG_VERSION").into(),
         upstream_mode: upstream_mode.as_str().into(),
         probe_layer: "host".into(),
+        extra_attributes: Vec::new(),
     };
     let mut exporter = delivery::DataExporter::from_config(
         data_sink,
@@ -1121,7 +1122,7 @@ async fn https_json_enroll(
 ) -> Result<(String, u64, Option<pb::DsseEnvelope>), String> {
     let url = delivery::join_control_path(control_endpoint, "/v1/xdr/enroll");
     let req = HttpEnrollRequest {
-        hostname: enroll::hostname(),
+        hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.into(),
         ip_addrs: local_ips(),
         agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -1513,7 +1514,7 @@ async fn register(
 
 fn register_request() -> pb::RegisterRequest {
     pb::RegisterRequest {
-        hostname: enroll::hostname(),
+        hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.into(),
         ip_addrs: local_ips(),
         agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -2820,6 +2821,7 @@ mod command_tests {
                 service_version: "0.1.0".into(),
                 upstream_mode: "direct".into(),
                 probe_layer: "host".into(),
+                extra_attributes: Vec::new(),
             },
             delivery::JsonlTarget::File(jsonl_file.clone()),
         );

@@ -579,12 +579,13 @@ fn write_jsonl_target(target: &JsonlTarget, bytes: &[u8]) -> io::Result<()> {
 pub fn build_resource_meta(agent_id: impl Into<String>, upstream_mode: &str) -> ResourceMeta {
     ResourceMeta {
         agent_id: agent_id.into(),
-        hostname: gethostname::gethostname().to_string_lossy().into_owned(),
+        hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         service_name: "xdr-ndr-sensor".to_string(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),
         upstream_mode: upstream_mode.to_string(),
         probe_layer: "network".to_string(),
+        extra_attributes: Vec::new(),
     }
 }

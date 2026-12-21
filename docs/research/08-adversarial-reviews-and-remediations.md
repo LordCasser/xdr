@@ -1,6 +1,6 @@
 # XDR Monorepo 全仓独立对抗性审查与闭环修复台账（Gate R1 + Gate R2 + 全仓 6 路复审）
 
-本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 9 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
+本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 10 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
 
 ## 1. 双门禁独立只读对抗审查治理方法
 
@@ -9,7 +9,7 @@
 1. **Gate R1（立项/规格补盲门禁）**：每份 OpenSpec 变更提案完稿后、正式编码前，必须派遣独立只读审计子代理（`adversarial-reviewer`，禁用写工具）从攻击者与运维故障视角逐条挑刺边界竞态、密码学逃逸、资源耗尽与架构耦合，并合入规格修订通过 `openspec validate --all`。
 2. **Gate R2（实现后代码对抗审计门禁）**：全部实现代码与单元测试就绪后、OpenSpec 归档前，必须派遣全新的独立只读审计子代理逐行审计源码与测试覆盖，所有确认有效的 `CRITICAL` / `HIGH` / `MEDIUM` 发现均须落盘修复、补充针对性对抗回归测试并复验通过，方可归档。
 
-## 2. 全仓 9 轮独立对抗审查总览
+## 2. 全仓 10 轮独立对抗审查总览
 
 | 轮次 | 门禁阶段 | 覆盖范围 | 发现分级统计 | 闭环状态 |
 | --- | --- | --- | --- | --- |
@@ -22,8 +22,9 @@
 | **`R-L5-Cascade-Spec`** | Gate R1 增量规格审计 | 多级隔离网域 `A->B->C->D` 级联看门狗与 `ActiveBackChecker` 增量规格 | 3C / 5H / 2M（10 项） | 100% 合入规格并在实现中落地 |
 | **`R-L5-Code`** | Gate R2 代码审计 | `master/ctl`（`xdr-ctl`）与 `master/server`（`xdr-master`） | 4C / 10H / 5M / 1L（20 项） | 100% 修复并归档（`xdr-ctl` 12/12、`xdr-master` 37 单元 + 5 端到端集成） |
 | **`Round 9`** | 全仓 6 路独立深度复审 | 全仓 285 个文件（13 个 Rust Crate、双组 CO-RE BPF C、Python/Go/Java/Node 四语言 RASP、Proto、7 大 OpenSpec 规格与文档） | 5C / 23H / 17M / 7L（52 项） | 52/52 按 Tier 1 权威归属单源根治并补齐跨层端到端回归测试 |
+| **`Round 10`** | Owner 架构审查 + Gate R1 规格审计 + Gate R2 双路代码审计 | `refactor-gateway-plane-and-owner-remediations`（新增 Tier 2 `planes/gateway/guard` / `xdr-gateway-guard`、`xdr-proto`、`xdr-appsec-ffi`、`xdr-lsm-policy`、`xdr-netsec-engine`、`planes/host/{bpf,agent}`、`planes/network/ndr-sensor`、`master/server`、8 大权威规格与文档） | Owner 12 项（4C/6H/2M）+ Gate R1 12 项（2C/5H/4M/1L）+ Gate R2 双路 18 项（`GW` 1C/5H/4M/2L + `R2-HNM-01..06` 6 项），合计 42 项 | 42/42 闭环修复并补齐跨层/双架构对抗回归测试 |
 
-合计：**9 轮独立对抗审查，捕获并闭环修复 202 项高价值设计盲区与代码漏洞（含 40 项 `CRITICAL` 与 91 项 `HIGH`）**。
+合计：**10 轮独立对抗审查，捕获并闭环修复 244 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项）。
 
 ## 3. 各层代表性高危缺陷与根治方案
 
@@ -130,3 +131,38 @@
 | **`REV-L05`** | `master/server/src/{cascade.rs, edge_wal.rs}` | `cascade.rs` 强制校验 `hop_path` 尾部必等于直属 `child_master_id` 且无重复节点；`edge_wal.rs` 轮转时补 `sync_data()` 并按最大 `observed_ts_ns` 打破同 `mtime` 排序平局 |
 | **`REV-L06`** | `proto/xdr/agent/v1/agent.proto`、`crates/xdr-proto/src/openc2.rs`、`master/server/src/rollout.rs`、`docs/protocol.md` | 明确 `RegisterResponse` / `HttpEnrollResponse` / `HttpPollResponse` 外层 `workload_isolated` 仅为只读展示提示，任何隔离状态变更及断线重连恢复均由保留并重推的 DSSE 签名 `SET_WORKLOAD_ISOLATION` 信封闭环驱动 |
 | **`REV-L07`** | `planes/host/agent/src/runtime/upgrade.rs`、`planes/host/status-ipc/src/lib.rs`、`.gitignore` | 修正过期注释，并在 `.gitignore` 补齐 `*.so`、`*.dylib`、`*.dll`、`*.o`、`*.class` 防止编译中间产物误入仓库 |
+
+---
+
+## 5. Round 10：独立协议网关防护面重构与全仓 Owner 架构红线治理（`refactor-gateway-plane-and-owner-remediations`，`42/42`）
+
+针对真实 Kubernetes 与遗留闭源应用联调暴露的架构偏移，本轮变更（`refactor-gateway-plane-and-owner-remediations`）先后完成 **Owner 架构对抗审查（12 项）**、**Gate R1 独立只读设计审查（12 项）** 与 **Gate R2 双路独立只读代码审计（18 项）**，全部 **42 项发现**均以 Tier 1 权威归属单源根治并补充针对性对抗回归测试。
+
+### 5.1 Owner 架构对抗审查（`OWN-C01..C04`、`OWN-H01..H06`、`OWN-M01..M02` — 12/12）
+
+| 编号范围 | 权威归属（Canonical Owner） | 缺陷机理与架构级重构方案 |
+| --- | --- | --- |
+| **`OWN-C01..C02`** | `planes/gateway/guard`（新建）、`crates/xdr-appsec-ffi`（删除 `planes/app/rasp-go/cmd/xdr-app-guard/`） | 彻底移除错置于进程内 RASP 的 Go 反向代理与降级手写控制循环，新建第 14 个纯 Rust `#![forbid(unsafe_code)]` Workspace Crate `xdr-gateway-guard` 作为独立 Tier 2 能力面 `gateway-wire-protection`；直接复用 `xdr-appsec-ffi` 3×3 零信任运行时，彻底杜绝明文 `workload_isolated` 绕过 DSSE 验签，以及在 HTTP/FastCGI 模式拼装伪造 SQL/Shell 模板引发的正常输入（如 `O'Reilly`）误杀 |
+| **`OWN-C03..C04`** | `crates/xdr-netsec-engine`、`planes/network/ndr-sensor` | 清除 Tier 1 纯算法网络引擎中硬编码测试集群端口（`8443`/`6443`/`8102`/`4317`/`4318`/`8444..8446`）及 RFC1918/CGNAT/ULA 内网东西向加密信标一刀切屏蔽；新增声明式精确 `(ip, port)` 二元组 `NetSecPolicy.beacon_exclude_endpoints`，并将传感器自流量过滤严格收敛至实际配置的 `(server_ip, server_port)` 精确端点，消除 `:8443` C2 / K8s API（`:6443`）与横向跳板致盲 |
+| **`OWN-H01..H06`** | `crates/xdr-proto`、`crates/xdr-lsm-policy`、`planes/host/{bpf,agent}`、`planes/gateway/guard`、`planes/network/ndr-sensor` | 在 `xdr-proto` 沉淀唯一带清洗与长度封顶的 `resolve_effective_hostname`（`XDR_HOSTNAME`）、纯 Rust 从右向左反 XFF 投毒提取器 `TrustedProxyExtractor`（`XDR_TRUSTED_PROXIES`）及保留键保护的 `ResourceMeta.extra_attributes`，消除控制/数据面身份脑裂；在 `xdr-lsm-policy` 与 `xdr_lsm.bpf.c` 复用 `KernelClause` 偏移 34 落地零 ABI 漂移的显式 `parentInContainer` 1:1 契约，补齐 `lsm_bprm_committed_creds` `bpf_loop` 迁移与 `PATH_SETS` NUL 保障；网关落地 FastCGI `FCGI_KEEP_CONN` 多请求与 MySQL 抗压缩/TLS 降级及有界包检查；`ndr-sensor` 移除网桥 `/32` 自动白名单注入 |
+| **`OWN-M01..M02`** | `crates/xdr-spool`、`planes/host/agent`、`master/server/src/rollout.rs`、`AGENTS.md`、`docs/` | 统一清零全仓历史代号默认路径与测试夹具；保持 `POLICY_KIND_AGENT_CONFIG` 灰度分母收窄至 `Host \| Cloud \| Unspecified`；同步 `AGENTS.md` 红线 #7/#8 与四层文档权威 |
+
+### 5.2 Gate R1 独立只读规格与设计审查（`R1-CRIT-01..02`、`R1-HIGH-01..05`、`R1-MED-01..04`、`R1-LOW-01` — 12/12）
+
+| 编号范围 | 权威归属（Canonical Owner） | 编码前合入的设计补盲 |
+| --- | --- | --- |
+| **`R1-CRIT-01..02`** | `planes/host/bpf/lsm/xdr_lsm.bpf.c`、`crates/xdr-appsec-ffi` | 在 `eval_loop_ctx` 复用填充槽位增加 `required_action_flags`，确保 `lsm_bprm_committed_creds` 阶段二仅匹配含 `ACT_STRICT_ZERO_TOCTOU` 且 `args_op != STR_OP_NONE` 的规则避免非严格规则提前短路漏判；`xdr-appsec-ffi`（`feature = "transport"`）接入持久化 `xdr-spool::Receipts` 与 `<state_dir>/session.json` UUID 持久化、修复 `HttpsJsonControlState::poll()` `403`/`404` 重注册，并在内联 PEM 路径强制与文件 PEM 一致的 `https://` + 禁 `userinfo@` fail-closed 门控 |
+| **`R1-HIGH-01..05`** | `planes/gateway/guard`、`crates/xdr-netsec-engine`、`planes/host/{bpf,agent}` | 网关 HTTP 补齐防走私（拒绝 `TE+CL`/冲突 `CL`/`CONNECT`/`Upgrade`）、RFC 9110 逐跳头剥离与线级增量有界请求体（阻断态 `413`，观测态恒定内存流式转发）；FastCGI 落地两跳代理信任链、清上游 `FCGI_KEEP_CONN` 防死锁、`FCGI_CANT_MPX_CONN` 与 `413` 即关连接；MySQL 落地 `HandshakeV10` 四标志位剥离、多轮认证收口、同步客户端写序列化与超限 `#1153`+关连接；`observe_whisper` 统一按会话规范 `(server_ip, server_port)` 保持 S2C 一致性；`lsm/task_alloc` 快照 `parent_in_container` 至 `TASK_PARENT_BIN` 抗双 fork / 父退出逃逸 |
+| **`R1-MED-01..04`** | `planes/gateway/guard`、`planes/host/agent/src/policy/mod.rs`、`crates/xdr-appsec-ffi`、`planes/network/ndr-sensor` | 网关采用专用 HTTP URI 路径遍历校验器（2 轮解码、拒绝 `%00`/超长 UTF-8/`..;`，不误伤 `//` 与 `:action`）并写入规范化 `route`；升级主机 BPF ELF 静态调用图测试覆盖 `x86`+`arm64` 双架构与三类 `BPF_PSEUDO_FUNC` 回调编码；`RaspRuntime` 公开 `set_degraded_reason` / `record_gateway_event`；`SelfTrafficFilter` 校验 `frame.tunnel.outer_src.is_none()` 防止外层隧道流量伪装宿主机自流量 |
+| **`R1-LOW-01`** | `openspec/specs/`、`docs/{architecture,protocol}.md` | 统一中性默认路径与跨文档字段、环境变量权威映射，消除冗余重复与过时描述 |
+
+### 5.3 Gate R2 双路独立只读代码审计（`GW-CRIT-01`、`GW-HIGH-01..05`、`GW-MED-01..04`、`GW-LOW-01..02` + `R2-HNM-01..06` — 18/18）
+
+| 审计路次与编号 | 权威归属（Canonical Owner） | 代码漏洞机理与回归验证闭环 |
+| --- | --- | --- |
+| **Gateway / FFI / Proto 专项审计（`GW-CRIT-01`、`GW-HIGH-01..05`、`GW-MED-01..04`、`GW-LOW-01..02` — 12 项）** | `planes/gateway/guard`、`crates/xdr-proto`、`crates/xdr-appsec-ffi` | 封堵 HTTP 原始请求行字面 `#` 片段截断 URI 路径校验绕过（`GW-HIGH-01`）、补齐慢写客户端超时保护与观测态超限请求体恒定内存流式转发、加固 FastCGI 跨帧 `FCGI_PARAMS` 拼接/空探针/非可信 `REMOTE_ADDR` 降级健康上报、修复 MySQL 多包重组动态 `last_seq + 1` 序列号与超限流式不失步、完善反 XFF 投毒多头从右向左边界与 `xdr-appsec-ffi` 持久化回执/标签/重注册链路，全部补齐端到端对抗回归测试 |
+| **`R2-HNM-01` / `R2-HNM-06`** | `crates/xdr-netsec-engine`、`planes/network/ndr-sensor` | 闭环修复网络精确端点过滤与传感器状态边界细节，并补齐单元测试回归验证 |
+| **`R2-HNM-02`（HIGH）** | `planes/host/bpf/lsm/xdr_lsm.bpf.c`、`planes/host/agent/src/policy/mod.rs` | 原 `extract_committed_args` 仅读取单次 512B 块寻找 `argv[0]` NUL 与 `argv[1..]`，攻击者通过 `argv[0]="A"*512` 或 512 个空 `""` 参数即可完全绕过阶段二 `strictZeroToctou` `SIGKILL`；重构为双层有界 `bpf_loop`（`extract_committed_args_chunk_step` + `extract_committed_args_byte_step`，最多 `512 × 512B = 256 KiB` 覆盖 Linux 完整 `MAX_ARG_STRLEN` 128 KiB 及海量空参数填充，零额外大栈），同步将阶段一 `stage_exec_args` 升级为 `bpf_loop`（`stage_exec_args_step`，扫描最多 `256` 个 `argv` 指针并跳过空 `""` 填充）；双架构 `x86`+`arm64` `-Werror` 零警告并通过 ELF 静态调用图隔离校验（严禁引用 `NET_SETS_{A,B}`） |
+| **`R2-HNM-03`（MEDIUM）** | `planes/host/bpf/lsm/xdr_lsm.bpf.c`、`crates/xdr-lsm-policy/src/evaluator.rs` | `lsm_bprm_committed_creds` 阶段二命中 `strictZeroToctou` 子句但未触发 `SIGKILL`（如 `ACT_POST` 或 `ObserveOnly`/`Compatible` 下 `Override`）时原先遗漏进程染色状态写回；同步在 BPF 内核侧（经成对 `bpf_rcu_read_lock`/`bpf_rcu_read_unlock` 更新 `task` 与 `group_leader` 的 `TASK_STATE`）及 `PolicySimulator` 补齐 `ACT_STATE_SET`/`ACT_STATE_DELETE`/`ACT_FOLLOW_CHILDREN` 1:1 语义 |
+| **`R2-HNM-04`（MEDIUM）** | `README.md` | 同步 `README.md` 至 14 个 Rust Workspace Crate（新增 `planes/gateway/guard` / `xdr-gateway-guard`）、8 大正交权威 OpenSpec 能力面（新增 `gateway-wire-protection`）、Linux `5.17+` 可睡眠 `TASK_STORAGE` BPF-LSM、双架构 `x86`+`arm64` BPF C 编译命令及包含 `-p xdr-gateway-guard` 的 Windows MinGW 交叉校验命令 |
+| **`R2-HNM-05`（LOW）** | `master/server/src/{state.rs, northbound.rs}` | 子 Master 上游注册（`run_upstream_submaster_loop` `RegisterRequest.hostname`）与父级数据保活（`send_parent_data_keepalive` `ResourceMeta.hostname`）统一改用 `xdr_proto::resolve_effective_hostname(None)`，与北向 OTLP 导出保持主机名完全一致，同时保留 `labels["master_node_id"]` 与 `agent_id` 为逻辑节点 ID，并补充独立进程环境隔离单元测试验证 `XDR_MASTER_NODE_ID != XDR_HOSTNAME` |

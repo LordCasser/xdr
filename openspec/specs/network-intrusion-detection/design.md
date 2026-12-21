@@ -79,7 +79,7 @@ flowchart LR
    - **大象流早截断门禁**：仅在（a）`TLS` 双向 `ClientHello` + 非 `NULL`/非 RFC 9150 `0xC0B4`/`0xC0B5`/非 HRR `ServerHello` + 双向 `ApplicationData(0x17)` 超阈值、（b）`SSH` 双向非 `none` 加密套件 + 双向 `SSH_MSG_NEWKEYS`、或（c）`QUIC` 客户端 Initial + 服务端合法 QUIC Long/Short Header 时激活 `Shunted`。
 4. **L7 协议深度抗逃逸、Apache-2.0 许可证隔离与零凭据隐私红线**：
    - 初始 64 字节跨分包协议嗅探覆盖 2B 分包 TCP DNS / HTTP / SSH / SMB2；TLS 重组跨多 `0x16` 记录分片的 `ClientHello`；QUIC 支持每 DCID `<= 16 KiB` `CRYPTO` 重组、合并包与 RFC 9369 v2；HTTP 支持 RFC 9110 无体响应、RFC 9112 Chunked Trailer、畸形压缩尾保留已解压字节与文件提取并告警、以及流式滑窗 `gzip`/`deflate` 检测；SMB2 支持 1 MiB PDU、复合链、`WRITE` 乱序重组、稀疏洞补零与 SPNEGO Type-2 `CHALLENGE`（零 Type-3 哈希）。
-   - STIX 2.1 跳过 `AND`/`NOT` 复合表达式；*HyperVision* 仅在流结束/超时后按失败/短流结果计权避免正常连接误报；*Whisper* 跨流信标应用 CIDR 白名单并排除常规基础设施端口。
+   - STIX 2.1 跳过 `AND`/`NOT` 复合表达式；*HyperVision* 仅在流结束/超时后按失败/短流结果计权并对 `src_ip`/`dst_ip` 执行 `::ffff:` 归一化避免正常连接误报与双栈分裂；*Whisper* 单流与跨流信标（`Tls`/`Ssh`/`Quic` 统一经单流闩锁记录）按会话规范化服务端端点 `(server_ip, server_port)` 应用 CIDR 白名单、传统明文基础设施端口（`53`/`80`/`123`/`161`/`8080`）与声明式精确端点排除表 `NetSecPolicy.beacon_exclude_endpoints`（上限 `1024` 项，严格 `SocketAddr` 且 `port > 0`），绝不硬编码 `:8443`/`:6443`/`:8102` 或一刀切屏蔽 RFC1918/CGNAT/ULA 内网信标；`ndr-sensor` `SelfTrafficFilter` 通过 `http::Uri` + 有界 DNS 解析仅过滤 `frame.tunnel.outer_src.is_none()` 的本机到配置 `(server_ip, server_port)` 精确自流量，绝不把远端 `server_ip` 混入 `local_ips` 或把网桥 `/32` 注入 `hypervision_allowlist_cidrs`，且 `PolicyManager` 严格先校验远端策略再合并本地控制/OTLP 端点。
    - 仅净室实现 BSD-3-Clause `JA4`，服务端特征与 RTT 采用中性名称 `xdr_tls_server_fp`、`xdr_http_header_fp`、`xdr_rtt_ms`。
 5. **端到端零信任、对称多 Worker 分流与抗淘汰 `PcapRing` 取证闭环**：
    - 多 Worker 模式由单 RX 环经 `MultiWorkerDispatcher` 按内层 `(tunnel_domain, min_ip, max_ip)` 对称分流至各 Worker 通道（禁用 `PACKET_FANOUT_FLAG_DEFRAG`），`SensorHealth` 按 Worker 槽汇总统计。

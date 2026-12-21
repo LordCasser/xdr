@@ -2649,7 +2649,6 @@ dependencies = [
  "ed25519-dalek",
  "ferrisetw",
  "flate2",
- "gethostname",
  "http",
  "http-body-util",
  "hyper",
@@ -2707,9 +2706,12 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "tonic",
+ "uuid",
  "xdr-appsec-engine",
  "xdr-proto",
+ "xdr-spool",
 ]
 
 [[package]]
@@ -2727,6 +2729,26 @@ dependencies = [
  "xdr-appsec-engine",
  "xdr-lsm-policy",
  "xdr-netsec-engine",
+ "xdr-proto",
+]
+
+[[package]]
+name = "xdr-gateway-guard"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "uuid",
+ "xdr-appsec-engine",
+ "xdr-appsec-ffi",
  "xdr-proto",
 ]
 
@@ -2834,6 +2856,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
+ "gethostname",
  "http",
  "http-body-util",
  "hyper",

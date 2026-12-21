@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::transport::{Channel, Endpoint};
 use xdr_proto::http_client::HttpClient;
 use xdr_proto::pb::agent_service_client::AgentServiceClient;
 use xdr_proto::pb::otel::collector::logs::v1::ExportLogsServiceResponse;
@@ -37,6 +37,7 @@ use crate::runtime::{RaspConfig, RaspDataSink, RaspRuntime, now_unix_ms, now_uni
 const MAX_EXECUTED_RECEIPT_CACHE: usize = 2048;
 const MAX_PENDING_RECEIPTS: usize = 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_GRPC_HEALTH_INTERVAL_SECS: u64 = 30;
 
 /// Handle to the background transport thread; stops and joins cleanly on [`shutdown`].
 pub(crate) struct TransportHandle {
@@ -251,6 +252,7 @@ async fn run_worker(
     let mut grpc_ctrl = if ctrl == ControlMode::Grpc {
         Some(GrpcControlState::new(
             cfg.control_endpoint.trim().to_string(),
+            keepalive_interval_secs,
         ))
     } else {
         None
@@ -577,7 +579,15 @@ impl HttpsJsonControlState {
                 return;
             }
         }
+        // Flush any pending persisted/queued receipts carried across restarts before polling.
+        let _ = self.flush_receipts(rt).await;
+        if !self.enrolled {
+            return;
+        }
         let _ = self.poll(rt).await;
+        if !self.enrolled {
+            return;
+        }
         let _ = self.flush_receipts(rt).await;
     }
 
@@ -595,7 +605,7 @@ impl HttpsJsonControlState {
             runtime_kind: cfg.runtime_kind.clone(),
             runtime_version: cfg.runtime_version.clone(),
             app_name: meta.service_name,
-            labels: Default::default(),
+            labels: cfg.labels.clone(),
         };
         let body = serde_json::to_vec(&req).map_err(|e| format!("enroll 序列化失败：{e}"))?;
         let url = format!("{}/v1/xdr/enroll", self.base_url);
@@ -649,6 +659,10 @@ impl HttpsJsonControlState {
             .client
             .post_bytes(&url, "application/json", body, HTTP_TIMEOUT)
             .await?;
+        if matches!(resp.status, 403 | 404) {
+            self.enrolled = false;
+            return Err(format!("poll 返回状态码 {}，触发重新注册", resp.status));
+        }
         if !(200..300).contains(&resp.status) {
             return Err(format!("poll 返回状态码 {}", resp.status));
         }
@@ -671,7 +685,9 @@ impl HttpsJsonControlState {
             let Ok(env) = cmd_doc.to_pb() else {
                 continue;
             };
-            if let Some(receipt) = dispatch_dsse_envelope(rt, &env, &mut self.executed).await {
+            if let Some(receipt) = dispatch_dsse_envelope(rt, &env, &mut self.executed).await
+                && !rt.has_persistent_receipts()
+            {
                 enqueue_pending_receipt(&mut self.pending_receipts, receipt);
             }
         }
@@ -679,12 +695,26 @@ impl HttpsJsonControlState {
     }
 
     async fn flush_receipts(&mut self, rt: &RaspRuntime) -> Result<(), String> {
-        if self.pending_receipts.is_empty() {
-            return Ok(());
-        }
+        let agent_id = rt.agent_id();
+        let receipts_to_send = if rt.has_persistent_receipts() {
+            let pending = rt.pending_receipts(&agent_id)?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            pending
+                .iter()
+                .map(OpenC2Receipt::from_pb_result)
+                .collect::<Vec<_>>()
+        } else {
+            if self.pending_receipts.is_empty() {
+                return Ok(());
+            }
+            self.pending_receipts.clone()
+        };
+
         let req = HttpReceiptsRequest {
-            agent_id: rt.agent_id(),
-            receipts: self.pending_receipts.clone(),
+            agent_id: agent_id.clone(),
+            receipts: receipts_to_send,
         };
         let body = serde_json::to_vec(&req).map_err(|e| format!("receipts 序列化失败：{e}"))?;
         let url = format!("{}/v1/xdr/receipts", self.base_url);
@@ -692,19 +722,33 @@ impl HttpsJsonControlState {
             .client
             .post_bytes(&url, "application/json", body, HTTP_TIMEOUT)
             .await?;
+        if matches!(resp.status, 403 | 404) {
+            self.enrolled = false;
+            return Err(format!("receipts 返回状态码 {}，触发重新注册", resp.status));
+        }
         if !(200..300).contains(&resp.status) {
             return Err(format!("receipts 返回状态码 {}", resp.status));
         }
         let parsed: HttpReceiptsResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| format!("receipts 响应解析失败：{e}"))?;
-        let settled: BTreeSet<&str> = parsed
-            .acked_command_ids
-            .iter()
-            .chain(parsed.rejected_command_ids.iter())
-            .map(String::as_str)
-            .collect();
-        self.pending_receipts
-            .retain(|r| !settled.contains(r.command_id.as_str()));
+
+        if rt.has_persistent_receipts() {
+            for cid in &parsed.acked_command_ids {
+                let _ = rt.acknowledge_receipt(&agent_id, cid);
+            }
+            for cid in &parsed.rejected_command_ids {
+                let _ = rt.reject_receipt(&agent_id, cid);
+            }
+        } else {
+            let settled: BTreeSet<&str> = parsed
+                .acked_command_ids
+                .iter()
+                .chain(parsed.rejected_command_ids.iter())
+                .map(String::as_str)
+                .collect();
+            self.pending_receipts
+                .retain(|r| !settled.contains(r.command_id.as_str()));
+        }
         Ok(())
     }
 }
@@ -723,20 +767,35 @@ impl<T> tonic::codegen::tokio_stream::Stream for MpscStream<T> {
 
 struct GrpcControlState {
     endpoint: String,
+    health_interval: Duration,
+    last_health_report: Option<tokio::time::Instant>,
     client: Option<AgentServiceClient<Channel>>,
     registered: bool,
     executed: ExecutedReceiptCache,
+    pending_receipts: Vec<pb::CommandResult>,
     stream_tx: Option<mpsc::Sender<pb::CommandResult>>,
     stream_rx: Option<tonic::Streaming<pb::DsseEnvelope>>,
 }
 
+#[inline]
+fn is_reregister_status(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::NotFound | tonic::Code::PermissionDenied | tonic::Code::Unauthenticated
+    )
+}
+
 impl GrpcControlState {
-    fn new(endpoint: String) -> Self {
+    fn new(endpoint: String, keepalive_interval_secs: u64) -> Self {
+        let health_secs = keepalive_interval_secs.clamp(1, MAX_GRPC_HEALTH_INTERVAL_SECS);
         Self {
             endpoint,
+            health_interval: Duration::from_secs(health_secs),
+            last_health_report: None,
             client: None,
             registered: false,
             executed: ExecutedReceiptCache::new(),
+            pending_receipts: Vec::new(),
             stream_tx: None,
             stream_rx: None,
         }
@@ -753,6 +812,7 @@ impl GrpcControlState {
             };
             self.client = Some(AgentServiceClient::new(ch));
             self.registered = false;
+            self.last_health_report = None;
             self.stream_tx = None;
             self.stream_rx = None;
         }
@@ -773,7 +833,11 @@ impl GrpcControlState {
                 runtime_kind: cfg.runtime_kind.clone(),
                 runtime_version: cfg.runtime_version.clone(),
                 app_name: meta.service_name,
-                labels: HashMap::new(),
+                labels: cfg
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
             };
             match tokio::time::timeout(HTTP_TIMEOUT, cli.register(req)).await {
                 Ok(Ok(resp)) => {
@@ -791,6 +855,7 @@ impl GrpcControlState {
                         let _ = rt.apply_policy_dsse_envelope(pol, true);
                     }
                     self.registered = true;
+                    self.last_health_report = None;
                 }
                 _ => {
                     self.client = None;
@@ -808,16 +873,28 @@ impl GrpcControlState {
                 agent_id: rt.agent_id(),
                 ..Default::default()
             });
-            if let Ok(Ok(resp)) =
-                tokio::time::timeout(HTTP_TIMEOUT, cli.commands(MpscStream { rx })).await
-            {
-                self.stream_tx = Some(tx);
-                self.stream_rx = Some(resp.into_inner());
+            match tokio::time::timeout(HTTP_TIMEOUT, cli.commands(MpscStream { rx })).await {
+                Ok(Ok(resp)) => {
+                    self.stream_tx = Some(tx);
+                    self.stream_rx = Some(resp.into_inner());
+                }
+                Ok(Err(status)) if is_reregister_status(status.code()) => {
+                    self.registered = false;
+                    self.last_health_report = None;
+                    self.stream_tx = None;
+                    self.stream_rx = None;
+                    return;
+                }
+                _ => {}
             }
         }
 
+        // Re-deliver any pending persisted/queued receipts on connect/reconnect or retry tick.
+        self.flush_pending_receipts(rt).await;
+
         // Drain any immediately ready DSSE envelopes on the bidi stream (OpenC2 commands,
         // fleet-scoped `PAYLOAD_TYPE_POLICY_BUNDLE`, and `PAYLOAD_TYPE_TRUST_ROTATION`).
+        let mut received_new_receipt = false;
         if let Some(stream) = self.stream_rx.as_mut() {
             for _ in 0..16 {
                 match tokio::time::timeout(Duration::from_millis(10), stream.message()).await {
@@ -825,20 +902,26 @@ impl GrpcControlState {
                         if let Some(receipt) =
                             dispatch_dsse_envelope(rt, &env, &mut self.executed).await
                         {
-                            let pb_res = receipt.to_pb_result();
-                            if let Some(tx) = self.stream_tx.as_ref() {
-                                let _ = tx.try_send(pb_res.clone());
+                            if !rt.has_persistent_receipts() {
+                                enqueue_pending_pb_receipt(
+                                    &mut self.pending_receipts,
+                                    receipt.to_pb_result(),
+                                );
                             }
-                            if let Some(cli) = self.client.as_mut() {
-                                let _ = tokio::time::timeout(
-                                    HTTP_TIMEOUT,
-                                    cli.report_command_result(pb_res),
-                                )
-                                .await;
-                            }
+                            received_new_receipt = true;
                         }
                     }
-                    Ok(Ok(None)) | Ok(Err(_)) => {
+                    Ok(Err(status)) => {
+                        self.stream_rx = None;
+                        self.stream_tx = None;
+                        if is_reregister_status(status.code()) {
+                            self.registered = false;
+                            self.last_health_report = None;
+                            return;
+                        }
+                        break;
+                    }
+                    Ok(Ok(None)) => {
                         self.stream_rx = None;
                         self.stream_tx = None;
                         break;
@@ -848,23 +931,114 @@ impl GrpcControlState {
             }
         }
 
-        // Report health snapshot.
-        if let Some(cli) = self.client.as_mut() {
+        if received_new_receipt {
+            self.flush_pending_receipts(rt).await;
+        }
+
+        // Report health snapshot on a throttled cadence (immediately once after register, then
+        // at most once per `health_interval`).
+        let should_report_health = self
+            .last_health_report
+            .is_none_or(|last| last.elapsed() >= self.health_interval);
+        if should_report_health && let Some(cli) = self.client.as_mut() {
             let health_req = pb::HealthRequest {
                 agent_id: rt.agent_id(),
                 health_json: rt.health_json(),
             };
-            if !matches!(
+            if matches!(
                 tokio::time::timeout(HTTP_TIMEOUT, cli.report_health(health_req)).await,
                 Ok(Ok(_))
             ) {
+                self.last_health_report = Some(tokio::time::Instant::now());
+            } else {
                 self.client = None;
                 self.registered = false;
+                self.last_health_report = None;
                 self.stream_rx = None;
                 self.stream_tx = None;
             }
         }
     }
+
+    async fn flush_pending_receipts(&mut self, rt: &RaspRuntime) {
+        let Some(cli) = self.client.as_mut() else {
+            return;
+        };
+        let agent_id = rt.agent_id();
+        let pending = if rt.has_persistent_receipts() {
+            match rt.pending_receipts(&agent_id) {
+                Ok(list) => list,
+                Err(_) => return,
+            }
+        } else {
+            self.pending_receipts.clone()
+        };
+        if pending.is_empty() {
+            return;
+        }
+
+        for pb_res in pending {
+            let cid = pb_res.command_id.clone();
+            match tokio::time::timeout(HTTP_TIMEOUT, cli.report_command_result(pb_res.clone()))
+                .await
+            {
+                Ok(Ok(ack)) if ack.get_ref().command_id == cid => {
+                    if rt.has_persistent_receipts() {
+                        let _ = rt.acknowledge_receipt(&agent_id, &cid);
+                    } else {
+                        self.pending_receipts.retain(|r| r.command_id != cid);
+                    }
+                }
+                Ok(Ok(_)) => {
+                    // Ack command_id mismatch: keep pending for safe retry.
+                }
+                Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
+                    if let Some(tx) = self.stream_tx.as_ref()
+                        && tx.send(pb_res).await.is_ok()
+                    {
+                        if rt.has_persistent_receipts() {
+                            let _ = rt.acknowledge_receipt(&agent_id, &cid);
+                        } else {
+                            self.pending_receipts.retain(|r| r.command_id != cid);
+                        }
+                    }
+                }
+                Ok(Err(status))
+                    if matches!(
+                        status.code(),
+                        tonic::Code::InvalidArgument
+                            | tonic::Code::FailedPrecondition
+                            | tonic::Code::NotFound
+                            | tonic::Code::PermissionDenied
+                    ) =>
+                {
+                    if rt.has_persistent_receipts() {
+                        let _ = rt.reject_receipt(&agent_id, &cid);
+                    } else {
+                        self.pending_receipts.retain(|r| r.command_id != cid);
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // Transient transport error/timeout: retain receipt for retry on reconnect.
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_pending_pb_receipt(pending: &mut Vec<pb::CommandResult>, receipt: pb::CommandResult) {
+    if let Some(existing) = pending
+        .iter_mut()
+        .find(|r| r.command_id == receipt.command_id)
+    {
+        *existing = receipt;
+        return;
+    }
+    if pending.len() >= MAX_PENDING_RECEIPTS {
+        pending.remove(0);
+    }
+    pending.push(receipt);
 }
 
 fn enqueue_pending_receipt(pending: &mut Vec<OpenC2Receipt>, receipt: OpenC2Receipt) {
@@ -921,24 +1095,60 @@ async fn execute_dsse_command(
         Ok(opened) => opened,
         Err(OpenCommandError::AuthenticationFailed(_)) => return None,
         Err(OpenCommandError::SafetyRejected {
-            command_id, reason, ..
+            command_id,
+            expires_unix,
+            reason,
         }) => {
-            return Some(make_receipt(
+            if rt.has_persistent_receipts() {
+                let exp = if expires_unix > 0 {
+                    expires_unix
+                } else {
+                    now.saturating_add(60).max(1)
+                };
+                match rt.reserve_receipt(&agent_id, &command_id, exp) {
+                    Ok(true) => {
+                        let pb_res = make_pb_result(
+                            &agent_id,
+                            rt,
+                            command_id,
+                            OpenC2ReceiptStatus::Failed,
+                            reason,
+                            None,
+                        );
+                        let _ = rt.finish_receipt(pb_res.clone());
+                        return Some(OpenC2Receipt::from_pb_result(&pb_res));
+                    }
+                    Ok(false) | Err(_) => return None,
+                }
+            }
+            if let Some(cached) = executed.get(&command_id) {
+                return Some(cached.clone());
+            }
+            let pb_res = make_pb_result(
+                &agent_id,
                 rt,
                 command_id,
                 OpenC2ReceiptStatus::Failed,
                 reason,
                 None,
-            ));
+            );
+            let receipt = OpenC2Receipt::from_pb_result(&pb_res);
+            executed.insert(receipt.clone());
+            return Some(receipt);
         }
     };
 
-    if let Some(cached) = executed.get(&opened.command.id) {
+    if rt.has_persistent_receipts() {
+        match rt.reserve_receipt(&agent_id, &opened.command.id, opened.expires_unix) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return None,
+        }
+    } else if let Some(cached) = executed.get(&opened.command.id) {
         return Some(cached.clone());
     }
 
     let cmd = &opened.command;
-    let receipt = match cmd.kind() {
+    let pb_res = match cmd.kind() {
         pb::CommandKind::ApplyAppPolicy => {
             let res = if let Some(bundle) = cmd.dsse_bundle.as_ref() {
                 rt.apply_policy_dsse_envelope(bundle, true)
@@ -951,19 +1161,28 @@ async fn execute_dsse_command(
                 rt.apply_authenticated_inline_policy(&cmd.app_policy_json, cmd.app_policy_version)
             };
             match res {
-                Ok(ver) => make_receipt(
+                Ok(ver) => make_pb_result(
+                    &agent_id,
                     rt,
                     cmd.id.clone(),
                     OpenC2ReceiptStatus::Succeeded,
                     format!("已热更新应用安全策略至版本 {ver}"),
                     None,
                 ),
-                Err(e) => make_receipt(rt, cmd.id.clone(), OpenC2ReceiptStatus::Failed, e, None),
+                Err(e) => make_pb_result(
+                    &agent_id,
+                    rt,
+                    cmd.id.clone(),
+                    OpenC2ReceiptStatus::Failed,
+                    e,
+                    None,
+                ),
             }
         }
         pb::CommandKind::SetWorkloadIsolation => {
             rt.set_workload_isolation(cmd.workload_isolated);
-            make_receipt(
+            make_pb_result(
+                &agent_id,
                 rt,
                 cmd.id.clone(),
                 OpenC2ReceiptStatus::Succeeded,
@@ -977,7 +1196,8 @@ async fn execute_dsse_command(
         }
         pb::CommandKind::RotateTrust => match cmd.dsse_bundle.as_ref() {
             Some(bundle) => match rt.apply_trust_rotation_envelope(bundle) {
-                Ok(summary) => make_receipt(
+                Ok(summary) => make_pb_result(
+                    &agent_id,
                     rt,
                     cmd.id.clone(),
                     OpenC2ReceiptStatus::Succeeded,
@@ -987,9 +1207,17 @@ async fn execute_dsse_command(
                     ),
                     None,
                 ),
-                Err(e) => make_receipt(rt, cmd.id.clone(), OpenC2ReceiptStatus::Failed, e, None),
+                Err(e) => make_pb_result(
+                    &agent_id,
+                    rt,
+                    cmd.id.clone(),
+                    OpenC2ReceiptStatus::Failed,
+                    e,
+                    None,
+                ),
             },
-            None => make_receipt(
+            None => make_pb_result(
+                &agent_id,
                 rt,
                 cmd.id.clone(),
                 OpenC2ReceiptStatus::Failed,
@@ -1000,7 +1228,8 @@ async fn execute_dsse_command(
         pb::CommandKind::FetchArtifact => match cmd.artifact.as_ref() {
             Some(req) if req.source_kind() == pb::ArtifactSourceKind::RuntimeClassDump => {
                 match rt.upload_class_dump(req).await {
-                    Ok(art_receipt) => make_receipt(
+                    Ok(art_receipt) => make_pb_result(
+                        &agent_id,
                         rt,
                         cmd.id.clone(),
                         OpenC2ReceiptStatus::Succeeded,
@@ -1010,12 +1239,18 @@ async fn execute_dsse_command(
                         ),
                         Some(art_receipt),
                     ),
-                    Err(e) => {
-                        make_receipt(rt, cmd.id.clone(), OpenC2ReceiptStatus::Failed, e, None)
-                    }
+                    Err(e) => make_pb_result(
+                        &agent_id,
+                        rt,
+                        cmd.id.clone(),
+                        OpenC2ReceiptStatus::Failed,
+                        e,
+                        None,
+                    ),
                 }
             }
-            _ => make_receipt(
+            _ => make_pb_result(
+                &agent_id,
                 rt,
                 cmd.id.clone(),
                 OpenC2ReceiptStatus::Unsupported,
@@ -1023,7 +1258,8 @@ async fn execute_dsse_command(
                 None,
             ),
         },
-        _ => make_receipt(
+        _ => make_pb_result(
+            &agent_id,
             rt,
             cmd.id.clone(),
             OpenC2ReceiptStatus::Unsupported,
@@ -1032,25 +1268,32 @@ async fn execute_dsse_command(
         ),
     };
 
-    executed.insert(receipt.clone());
-    Some(receipt)
+    if rt.has_persistent_receipts() {
+        let _ = rt.finish_receipt(pb_res.clone());
+        Some(OpenC2Receipt::from_pb_result(&pb_res))
+    } else {
+        let receipt = OpenC2Receipt::from_pb_result(&pb_res);
+        executed.insert(receipt.clone());
+        Some(receipt)
+    }
 }
 
-fn make_receipt(
+fn make_pb_result(
+    agent_id: &str,
     rt: &RaspRuntime,
     command_id: String,
     status: OpenC2ReceiptStatus,
     detail: String,
     artifact: Option<pb::ArtifactReceipt>,
-) -> OpenC2Receipt {
+) -> pb::CommandResult {
     let pb_status = match status {
         OpenC2ReceiptStatus::Unspecified => pb::command_result::Status::Unspecified as i32,
         OpenC2ReceiptStatus::Succeeded => pb::command_result::Status::Succeeded as i32,
         OpenC2ReceiptStatus::Failed => pb::command_result::Status::Failed as i32,
         OpenC2ReceiptStatus::Unsupported => pb::command_result::Status::Unsupported as i32,
     };
-    let pb_res = pb::CommandResult {
-        agent_id: rt.agent_id(),
+    pb::CommandResult {
+        agent_id: agent_id.to_string(),
         command_id,
         status: pb_status,
         detail,
@@ -1059,8 +1302,7 @@ fn make_receipt(
         app_protection_mode: rt.app_protection_mode().to_string(),
         workload_isolated: rt.is_workload_isolated(),
         ..Default::default()
-    };
-    OpenC2Receipt::from_pb_result(&pb_res)
+    }
 }
 
 pub(crate) fn build_http_client(cfg: &RaspConfig) -> Result<HttpClient, String> {
@@ -1096,9 +1338,7 @@ fn build_grpc_endpoint(cfg: &RaspConfig, server: &str) -> Result<Endpoint, Strin
     let key = cfg.tls_client_key_pem.trim();
 
     if ca.is_empty() {
-        let env_ca = std::env::var_os(xdr_proto::CA_ENV).map(PathBuf::from);
-        let env_cert = std::env::var_os(xdr_proto::CERT_ENV).map(PathBuf::from);
-        let env_key = std::env::var_os(xdr_proto::KEY_ENV).map(PathBuf::from);
+        let (env_ca, env_cert, env_key) = xdr_proto::topology::mtls_paths_from_env();
         return xdr_proto::tls::endpoint_with_pem_files(
             server,
             env_ca.as_deref(),
@@ -1108,22 +1348,29 @@ fn build_grpc_endpoint(cfg: &RaspConfig, server: &str) -> Result<Endpoint, Strin
         .map_err(|e| format!("构造 gRPC Endpoint 失败：{e}"));
     }
 
+    let any_inline =
+        ca.contains("-----BEGIN ") || cert.contains("-----BEGIN ") || key.contains("-----BEGIN ");
+    if !any_inline {
+        return xdr_proto::tls::endpoint_with_pem_files(
+            server,
+            Some(Path::new(ca)),
+            Some(Path::new(cert)),
+            Some(Path::new(key)),
+        )
+        .map_err(|e| format!("构造 gRPC Endpoint 失败：{e}"));
+    }
+
     let ca_bytes = resolve_pem_bytes(ca, "CA 证书")?;
     let cert_bytes = resolve_pem_bytes(cert, "客户端证书")?;
     let key_bytes = resolve_pem_bytes(key, "客户端私钥")?;
 
-    let ep = Endpoint::from_shared(server.to_string())
-        .map_err(|e| format!("无效的 gRPC 地址 {server:?}：{e}"))?
-        .connect_timeout(Duration::from_secs(15))
-        .http2_keep_alive_interval(Duration::from_secs(60))
-        .keep_alive_timeout(Duration::from_secs(20))
-        .keep_alive_while_idle(true)
-        .tcp_keepalive(Some(Duration::from_secs(60)));
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(ca_bytes))
-        .identity(Identity::from_pem(cert_bytes, key_bytes));
-    ep.tls_config(tls)
-        .map_err(|e| format!("配置 gRPC mTLS 失败：{e}"))
+    xdr_proto::tls::endpoint_with_pem_bytes(
+        server,
+        Some(&ca_bytes),
+        Some(&cert_bytes),
+        Some(&key_bytes),
+    )
+    .map_err(|e| format!("构造 gRPC mTLS Endpoint 失败：{e}"))
 }
 
 fn resolve_pem_bytes(spec: &str, label: &str) -> Result<Vec<u8>, String> {
@@ -1373,5 +1620,585 @@ nNqWbreQ3Y84tp2ZMgI6dIOtXBqeUnZZ5uyomeKJP7Ov/c5esKzNzumo
             parsed["xdr"]["attributes"]["xdr.probe_layer"],
             "application"
         );
+    }
+
+    #[test]
+    fn build_grpc_endpoint_inline_pems_enforces_https_and_rejects_userinfo_fail_closed() {
+        let cfg = RaspConfig {
+            tls_ca_cert_pem: TEST_SELF_SIGNED_CERT_PEM.to_string(),
+            tls_client_cert_pem: TEST_SELF_SIGNED_CERT_PEM.to_string(),
+            tls_client_key_pem: TEST_SELF_SIGNED_KEY_PEM.to_string(),
+            ..Default::default()
+        };
+
+        assert!(build_grpc_endpoint(&cfg, "https://localhost:8443").is_ok());
+
+        let http_err = build_grpc_endpoint(&cfg, "http://localhost:8443")
+            .expect_err("inline PEM gRPC endpoint MUST reject plaintext http://");
+        assert!(
+            http_err.contains("禁止降级使用明文 http://"),
+            "unexpected error: {http_err}"
+        );
+
+        let userinfo_err = build_grpc_endpoint(&cfg, "https://user:pass@localhost:8443")
+            .expect_err("inline PEM gRPC endpoint MUST reject userinfo@");
+        assert!(
+            userinfo_err.contains("userinfo@"),
+            "unexpected error: {userinfo_err}"
+        );
+
+        assert!(build_grpc_endpoint(&cfg, "ftp://localhost:8443").is_err());
+        assert!(build_grpc_endpoint(&cfg, "localhost:8443").is_err());
+    }
+
+    #[tokio::test]
+    async fn persistent_receipts_survive_restart_prevent_replay_and_flag_seen_tamper() {
+        let base = std::env::temp_dir().join(format!(
+            "xdr-ffi-persistent-receipts-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+
+        let cmd_sk = SigningKey::from_bytes(&[71u8; 32]);
+        let trust = TrustState {
+            root: None,
+            command_signer: Some(RoleKey {
+                pubkey: cmd_sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            policy_signer: None,
+            release_signer: None,
+        };
+        let agent_uuid = uuid::Uuid::new_v4().to_string();
+        let cmd_uuid = uuid::Uuid::new_v4().to_string();
+        let now = now_unix_secs();
+
+        let iso_cmd = OpenC2CommandEnvelope {
+            command_id: cmd_uuid.clone(),
+            target_agent_id: agent_uuid.clone(),
+            issued_unix: now - 5,
+            expires_unix: now + 3600,
+            key_epoch: 1,
+            action: OpenC2Action::Contain,
+            target: OpenC2Target::XdrWorkload { isolated: true },
+            args: BTreeMap::new(),
+        };
+        let iso_env = seal_openc2_command(&iso_cmd, &cmd_sk).unwrap();
+
+        // Run 1: enroll UUID agent_id, execute signed command, do NOT ack before shutdown
+        {
+            let rt1 = RaspRuntime::new(RaspConfig {
+                state_dir: state_dir.to_string_lossy().to_string(),
+                trust_state_json: serde_json::to_string(&trust).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+            rt1.set_agent_id(&agent_uuid);
+
+            let mut executed = ExecutedReceiptCache::new();
+            let rcpt = dispatch_dsse_envelope(&rt1, &iso_env, &mut executed)
+                .await
+                .expect("first execution must produce receipt");
+            assert_eq!(rcpt.command_id, cmd_uuid);
+            assert!(rt1.is_workload_isolated());
+            assert_eq!(rt1.pending_receipts(&agent_uuid).unwrap().len(), 1);
+            rt1.shutdown();
+        }
+
+        // Run 2: restart with empty cfg.agent_id -> reloads UUID from session.json & pending receipt
+        {
+            let rt2 = RaspRuntime::new(RaspConfig {
+                state_dir: state_dir.to_string_lossy().to_string(),
+                trust_state_json: serde_json::to_string(&trust).unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(rt2.agent_id(), agent_uuid);
+            assert!(!rt2.is_workload_isolated());
+
+            // Pending receipt survived restart
+            let pending = rt2.pending_receipts(&agent_uuid).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].command_id, cmd_uuid);
+
+            // Replaying same command MUST NOT re-execute (isolation remains false!)
+            let mut executed = ExecutedReceiptCache::new();
+            assert!(
+                dispatch_dsse_envelope(&rt2, &iso_env, &mut executed)
+                    .await
+                    .is_none()
+            );
+            assert!(!rt2.is_workload_isolated());
+
+            // Acknowledge receipt, then replay again -> still blocked by persisted seen table
+            rt2.acknowledge_receipt(&agent_uuid, &cmd_uuid).unwrap();
+            assert!(rt2.pending_receipts(&agent_uuid).unwrap().is_empty());
+            assert!(
+                dispatch_dsse_envelope(&rt2, &iso_env, &mut executed)
+                    .await
+                    .is_none()
+            );
+            rt2.shutdown();
+        }
+
+        // Run 3: tamper persisted receipts/seen -> health_json reports degraded + seen_corrupted
+        fs::write(state_dir.join("receipts").join("seen"), b"tampered").unwrap();
+        let rt3 = RaspRuntime::new(RaspConfig {
+            state_dir: state_dir.to_string_lossy().to_string(),
+            trust_state_json: serde_json::to_string(&trust).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        let h3: serde_json::Value = serde_json::from_str(&rt3.health_json()).unwrap();
+        assert_eq!(h3["healthState"], "degraded");
+        assert_eq!(h3["receipts"]["seen_corrupted"], true);
+        rt3.shutdown();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn https_json_poll_403_and_404_trigger_reenroll_and_propagate_labels() {
+        use http_body_util::{BodyExt, Full};
+        use hyper::body::{Bytes, Incoming};
+        use hyper::service::service_fn;
+        use hyper::{Request, Response, StatusCode};
+        use hyper_util::rt::TokioIo;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let enroll_calls = Arc::new(std::sync::Mutex::new(Vec::<HttpEnrollRequest>::new()));
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let agent_uuid = uuid::Uuid::new_v4().to_string();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let enroll_srv = Arc::clone(&enroll_calls);
+        let poll_srv = Arc::clone(&poll_count);
+        let aid_srv = agent_uuid.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let e_c = Arc::clone(&enroll_srv);
+                let p_c = Arc::clone(&poll_srv);
+                let aid = aid_srv.clone();
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let e_r = Arc::clone(&e_c);
+                                let p_r = Arc::clone(&p_c);
+                                let aid_r = aid.clone();
+                                async move {
+                                    let path = req.uri().path().to_string();
+                                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                                    let resp = match path.as_str() {
+                                        "/v1/xdr/enroll" => {
+                                            let parsed: HttpEnrollRequest =
+                                                serde_json::from_slice(&body).unwrap();
+                                            e_r.lock().unwrap().push(parsed);
+                                            let payload = serde_json::to_vec(&HttpEnrollResponse {
+                                                agent_id: aid_r,
+                                                command_signer_hex: None,
+                                                trust_rotation_dsse: None,
+                                                config_bundle_dsse: None,
+                                                policy_bundle_dsse: None,
+                                                app_policy_bundle_dsse: None,
+                                                network_policy_bundle_dsse: None,
+                                                release_manifest_dsse: None,
+                                                poll_interval_secs: None,
+                                                workload_isolated: false,
+                                            })
+                                            .unwrap();
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header("content-type", "application/json")
+                                                .body(Full::new(Bytes::from(payload)))
+                                                .unwrap()
+                                        }
+                                        "/v1/xdr/poll" => {
+                                            let n = p_r.fetch_add(1, Ordering::SeqCst);
+                                            if n == 0 {
+                                                Response::builder()
+                                                    .status(StatusCode::NOT_FOUND)
+                                                    .body(Full::new(Bytes::new()))
+                                                    .unwrap()
+                                            } else if n == 1 {
+                                                Response::builder()
+                                                    .status(StatusCode::FORBIDDEN)
+                                                    .body(Full::new(Bytes::new()))
+                                                    .unwrap()
+                                            } else {
+                                                let payload =
+                                                    serde_json::to_vec(&HttpPollResponse {
+                                                        commands: Vec::new(),
+                                                        trust_rotation_dsse: None,
+                                                        config_bundle_dsse: None,
+                                                        policy_bundle_dsse: None,
+                                                        app_policy_bundle_dsse: None,
+                                                        network_policy_bundle_dsse: None,
+                                                        release_manifest_dsse: None,
+                                                        workload_isolated: Some(false),
+                                                        next_poll_secs: None,
+                                                    })
+                                                    .unwrap();
+                                                Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header("content-type", "application/json")
+                                                    .body(Full::new(Bytes::from(payload)))
+                                                    .unwrap()
+                                            }
+                                        }
+                                        _ => Response::builder()
+                                            .status(StatusCode::NOT_FOUND)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    };
+                                    Ok::<_, hyper::Error>(resp)
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut labels = BTreeMap::new();
+        labels.insert("namespace".into(), "edge".into());
+        labels.insert("workload".into(), "api-gw".into());
+        let rt = RaspRuntime::new(RaspConfig {
+            hostname: "gw-http-01".into(),
+            runtime_kind: "gateway".into(),
+            labels,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let client = HttpClient::with_pem_bytes(None, None, None).unwrap();
+        let mut state = HttpsJsonControlState::new(format!("http://{addr}"), client);
+
+        // Step 1: enroll #1 + poll #0 returns 404 -> resets enrolled=false
+        state.step(&rt).await;
+        assert!(!state.enrolled);
+        // Step 2: re-enroll #2 + poll #1 returns 403 -> resets enrolled=false
+        state.step(&rt).await;
+        assert!(!state.enrolled);
+        // Step 3: re-enroll #3 + poll #2 returns 200 -> stays enrolled=true
+        state.step(&rt).await;
+        assert!(state.enrolled);
+
+        let enrolls = enroll_calls.lock().unwrap().clone();
+        assert_eq!(enrolls.len(), 3, "expected initial enroll + 2 re-enrolls");
+        assert_eq!(enrolls[0].hostname, "gw-http-01");
+        assert_eq!(
+            enrolls[0].labels.get("namespace").map(String::as_str),
+            Some("edge")
+        );
+        assert_eq!(
+            enrolls[0].labels.get("workload").map(String::as_str),
+            Some("api-gw")
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn grpc_control_propagates_labels_flushes_persisted_receipts_and_throttles_health() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+        use xdr_proto::pb::agent_service_server::{AgentService, AgentServiceServer};
+
+        struct MockGrpcControl {
+            assigned_id: String,
+            registers: Arc<std::sync::Mutex<Vec<pb::RegisterRequest>>>,
+            receipts: Arc<std::sync::Mutex<Vec<pb::CommandResult>>>,
+            health_count: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl AgentService for MockGrpcControl {
+            type CommandsStream = ReceiverStream<Result<pb::DsseEnvelope, tonic::Status>>;
+            type DownloadAgentStream = ReceiverStream<Result<pb::AgentChunk, tonic::Status>>;
+
+            async fn register(
+                &self,
+                request: tonic::Request<pb::RegisterRequest>,
+            ) -> Result<tonic::Response<pb::RegisterResponse>, tonic::Status> {
+                self.registers.lock().unwrap().push(request.into_inner());
+                Ok(tonic::Response::new(pb::RegisterResponse {
+                    agent_id: self.assigned_id.clone(),
+                    ..Default::default()
+                }))
+            }
+
+            async fn commands(
+                &self,
+                _request: tonic::Request<tonic::Streaming<pb::CommandResult>>,
+            ) -> Result<tonic::Response<Self::CommandsStream>, tonic::Status> {
+                let (_tx, rx) = tokio::sync::mpsc::channel(4);
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn report_command_result(
+                &self,
+                request: tonic::Request<pb::CommandResult>,
+            ) -> Result<tonic::Response<pb::CommandResultAck>, tonic::Status> {
+                let res = request.into_inner();
+                let cid = res.command_id.clone();
+                self.receipts.lock().unwrap().push(res);
+                Ok(tonic::Response::new(pb::CommandResultAck {
+                    command_id: cid,
+                }))
+            }
+
+            async fn report_health(
+                &self,
+                _request: tonic::Request<pb::HealthRequest>,
+            ) -> Result<tonic::Response<pb::HealthAck>, tonic::Status> {
+                self.health_count.fetch_add(1, Ordering::SeqCst);
+                Ok(tonic::Response::new(pb::HealthAck::default()))
+            }
+
+            async fn download_agent(
+                &self,
+                _request: tonic::Request<pb::DownloadRequest>,
+            ) -> Result<tonic::Response<Self::DownloadAgentStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let agent_uuid = uuid::Uuid::new_v4().to_string();
+        let cmd_uuid = uuid::Uuid::new_v4().to_string();
+        let registers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let receipts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let health_count = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let svc = MockGrpcControl {
+            assigned_id: agent_uuid.clone(),
+            registers: Arc::clone(&registers),
+            receipts: Arc::clone(&receipts),
+            health_count: Arc::clone(&health_count),
+        };
+        let srv_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(AgentServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        // Pre-populate a pending persisted receipt in state_dir (simulating restart before ACK)
+        let base = std::env::temp_dir().join(format!("xdr-ffi-grpc-{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        crate::dump_store::ensure_dir_0700(&state_dir).unwrap();
+        {
+            let mut store = xdr_spool::Receipts::open(&state_dir.join("receipts")).unwrap();
+            let exp = now_unix_secs() + 3600;
+            assert!(store.reserve(&agent_uuid, &cmd_uuid, exp).unwrap());
+            store
+                .finish(pb::CommandResult {
+                    agent_id: agent_uuid.clone(),
+                    command_id: cmd_uuid.clone(),
+                    status: pb::command_result::Status::Succeeded as i32,
+                    detail: "carried across restart".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        let mut labels = BTreeMap::new();
+        labels.insert("k8s.namespace.name".into(), "payments".into());
+        labels.insert("group".into(), "edge-gw".into());
+        let cfg = RaspConfig {
+            hostname: "gw-grpc-01".into(),
+            runtime_kind: "gateway".into(),
+            state_dir: state_dir.to_string_lossy().to_string(),
+            labels,
+            ..Default::default()
+        };
+        let rt = RaspRuntime::new(cfg.clone()).unwrap();
+        let mut grpc_state = GrpcControlState::new(format!("http://{addr}"), 30);
+
+        // Run 5 rapid steps: register once, flush persisted receipt once & ACK it, report health ONCE!
+        for _ in 0..5 {
+            grpc_state.step(&rt, rt.config()).await;
+        }
+
+        let regs = registers.lock().unwrap().clone();
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].hostname, "gw-grpc-01");
+        assert_eq!(
+            regs[0].labels.get("k8s.namespace.name").map(String::as_str),
+            Some("payments")
+        );
+        assert_eq!(
+            regs[0].labels.get("group").map(String::as_str),
+            Some("edge-gw")
+        );
+
+        let rcpts = receipts.lock().unwrap().clone();
+        assert_eq!(
+            rcpts.len(),
+            1,
+            "persisted receipt must be flushed once and acked"
+        );
+        assert_eq!(rcpts[0].command_id, cmd_uuid);
+        assert!(rt.pending_receipts(&agent_uuid).unwrap().is_empty());
+
+        assert_eq!(
+            health_count.load(Ordering::SeqCst),
+            1,
+            "report_health MUST be throttled across rapid poll ticks"
+        );
+
+        rt.shutdown();
+        srv_handle.abort();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn grpc_commands_auth_or_not_found_errors_trigger_immediate_reregister() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+        use xdr_proto::pb::agent_service_server::{AgentService, AgentServiceServer};
+
+        struct RejectingCommandsControl {
+            assigned_id: String,
+            register_count: Arc<AtomicUsize>,
+            commands_count: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl AgentService for RejectingCommandsControl {
+            type CommandsStream = ReceiverStream<Result<pb::DsseEnvelope, tonic::Status>>;
+            type DownloadAgentStream = ReceiverStream<Result<pb::AgentChunk, tonic::Status>>;
+
+            async fn register(
+                &self,
+                _request: tonic::Request<pb::RegisterRequest>,
+            ) -> Result<tonic::Response<pb::RegisterResponse>, tonic::Status> {
+                self.register_count.fetch_add(1, Ordering::SeqCst);
+                Ok(tonic::Response::new(pb::RegisterResponse {
+                    agent_id: self.assigned_id.clone(),
+                    ..Default::default()
+                }))
+            }
+
+            async fn commands(
+                &self,
+                _request: tonic::Request<tonic::Streaming<pb::CommandResult>>,
+            ) -> Result<tonic::Response<Self::CommandsStream>, tonic::Status> {
+                let n = self.commands_count.fetch_add(1, Ordering::SeqCst);
+                match n {
+                    // Initial stream succeeds then immediately closes (simulates server restart).
+                    0 => {
+                        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+                        Ok(tonic::Response::new(ReceiverStream::new(rx)))
+                    }
+                    // Subsequent reconnect attempts get NotFound / PermissionDenied / Unauthenticated.
+                    1 => Err(tonic::Status::not_found("unknown agent_id")),
+                    2 => Err(tonic::Status::permission_denied("stale binding")),
+                    3 => Err(tonic::Status::unauthenticated("expired session")),
+                    // Final stream succeeds and stays open.
+                    _ => {
+                        let (tx, rx) = tokio::sync::mpsc::channel(4);
+                        tokio::spawn(async move {
+                            let _hold = tx;
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        });
+                        Ok(tonic::Response::new(ReceiverStream::new(rx)))
+                    }
+                }
+            }
+
+            async fn report_command_result(
+                &self,
+                request: tonic::Request<pb::CommandResult>,
+            ) -> Result<tonic::Response<pb::CommandResultAck>, tonic::Status> {
+                Ok(tonic::Response::new(pb::CommandResultAck {
+                    command_id: request.into_inner().command_id,
+                }))
+            }
+
+            async fn report_health(
+                &self,
+                _request: tonic::Request<pb::HealthRequest>,
+            ) -> Result<tonic::Response<pb::HealthAck>, tonic::Status> {
+                Ok(tonic::Response::new(pb::HealthAck::default()))
+            }
+
+            async fn download_agent(
+                &self,
+                _request: tonic::Request<pb::DownloadRequest>,
+            ) -> Result<tonic::Response<Self::DownloadAgentStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let agent_uuid = uuid::Uuid::new_v4().to_string();
+        let register_count = Arc::new(AtomicUsize::new(0));
+        let commands_count = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let svc = RejectingCommandsControl {
+            assigned_id: agent_uuid,
+            register_count: Arc::clone(&register_count),
+            commands_count: Arc::clone(&commands_count),
+        };
+        let srv_handle = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(AgentServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let rt = RaspRuntime::new(RaspConfig {
+            hostname: "gw-grpc-rereg".into(),
+            runtime_kind: "gateway".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut grpc_state = GrpcControlState::new(format!("http://{addr}"), 30);
+
+        // Step 1: initial register (#1), commands (#0 opens and closes -> stream_rx=None), health reported.
+        grpc_state.step(&rt, rt.config()).await;
+        assert!(grpc_state.registered);
+        assert_eq!(register_count.load(Ordering::SeqCst), 1);
+
+        // Step 2: health is throttled for 30s, commands (#1) returns NotFound -> immediately resets registered=false!
+        grpc_state.step(&rt, rt.config()).await;
+        assert!(!grpc_state.registered);
+        assert_eq!(register_count.load(Ordering::SeqCst), 1);
+
+        // Step 3: immediately re-registers (#2), commands (#2) returns PermissionDenied -> resets registered=false!
+        grpc_state.step(&rt, rt.config()).await;
+        assert!(!grpc_state.registered);
+        assert_eq!(register_count.load(Ordering::SeqCst), 2);
+
+        // Step 4: immediately re-registers (#3), commands (#3) returns Unauthenticated -> resets registered=false!
+        grpc_state.step(&rt, rt.config()).await;
+        assert!(!grpc_state.registered);
+        assert_eq!(register_count.load(Ordering::SeqCst), 3);
+
+        // Step 5: immediately re-registers (#4), commands (#4) succeeds -> stays registered=true!
+        grpc_state.step(&rt, rt.config()).await;
+        assert!(grpc_state.registered);
+        assert_eq!(register_count.load(Ordering::SeqCst), 4);
+
+        rt.shutdown();
+        srv_handle.abort();
     }
 }

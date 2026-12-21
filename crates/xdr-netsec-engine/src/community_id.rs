@@ -162,7 +162,10 @@ fn icmpv6_port_equivalents(mtype: u8, mcode: u8) -> (u16, u16, bool) {
     }
 }
 
-fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to native IPv4.
+#[must_use]
+#[inline]
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()

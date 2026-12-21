@@ -6,6 +6,11 @@ use crate::fuel::{BudgetExceeded, Fuel};
 use crate::lexers::{Finding, truncate_evidence};
 use crate::policy::AppSecPolicy;
 
+/// Coarse fuel stride (in bytes) when scanning opaque SQL comments, quoted string literals,
+/// and whitespace runs so medium-sized literals or comment padding cannot starve the SQL lexer
+/// while still guaranteeing strictly bounded linear-time termination.
+const COARSE_SCAN_FUEL_STRIDE: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TokenKind {
     Word,
@@ -196,9 +201,17 @@ fn tokenize(
         fuel.consume(1)?;
         let b = bytes[i];
 
-        // Skip ASCII whitespace.
+        // Skip ASCII whitespace runs with coarse fuel metering.
         if b.is_ascii_whitespace() {
+            let mut next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
             i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                if i >= next_charge {
+                    fuel.consume(1)?;
+                    next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
+                }
+                i += 1;
+            }
             continue;
         }
 
@@ -214,16 +227,21 @@ fn tokenize(
             continue;
         }
 
-        // Line comment: `--` (all dialects) or `#` (MySQL).
+        // Line comment: `--` (all dialects) or `#` (MySQL), using coarse fuel (1 per 64 bytes + exit).
         if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-')
             || (dialect == SqlDialect::MySql && b == b'#')
         {
             let start = i;
             i += if b == b'-' { 2 } else { 1 };
+            let mut next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
             while i < len && bytes[i] != b'\n' {
-                fuel.consume(1)?;
+                if i >= next_charge {
+                    fuel.consume(1)?;
+                    next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
+                }
                 i += 1;
             }
+            fuel.consume(1)?;
             tokens.push(Token {
                 kind: TokenKind::Comment,
                 start,
@@ -266,13 +284,17 @@ fn tokenize(
             }
         }
 
-        // Block comment: `/* ... */` (nested in Postgres).
+        // Block comment: `/* ... */` (nested in Postgres), using coarse fuel (1 per 64 bytes + exit).
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
             let mut depth = 1usize;
+            let mut next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
             while i < len && depth > 0 {
-                fuel.consume(1)?;
+                if i >= next_charge {
+                    fuel.consume(1)?;
+                    next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
+                }
                 if dialect == SqlDialect::Postgres
                     && bytes[i] == b'/'
                     && i + 1 < len
@@ -287,6 +309,7 @@ fn tokenize(
                     i += 1;
                 }
             }
+            fuel.consume(1)?;
             tokens.push(Token {
                 kind: TokenKind::Comment,
                 start,
@@ -295,7 +318,7 @@ fn tokenize(
             continue;
         }
 
-        // Postgres dollar-quoted string: `$$...$$` or `$tag$...$tag$`.
+        // Postgres dollar-quoted string: `$$...$$` or `$tag$...$tag$`, using coarse fuel.
         if dialect == SqlDialect::Postgres
             && b == b'$'
             && let Some((tag_end, is_placeholder)) = scan_pg_dollar_tag(bytes, i)
@@ -313,14 +336,19 @@ fn tokenize(
             let start = i;
             let tag = &bytes[i..tag_end];
             i = tag_end;
+            let mut next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
             while i < len {
-                fuel.consume(1)?;
+                if i >= next_charge {
+                    fuel.consume(1)?;
+                    next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
+                }
                 if bytes[i] == b'$' && i + tag.len() <= len && &bytes[i..i + tag.len()] == tag {
                     i += tag.len();
                     break;
                 }
                 i += 1;
             }
+            fuel.consume(1)?;
             tokens.push(Token {
                 kind: TokenKind::StringLit,
                 start,
@@ -329,7 +357,7 @@ fn tokenize(
             continue;
         }
 
-        // Single-quoted string literal `'...'`.
+        // Single-quoted string literal `'...'`, using coarse fuel (1 per 64 bytes + exit).
         if b == b'\'' {
             let start = i;
             let backslash_escape = dialect == SqlDialect::MySql
@@ -337,8 +365,12 @@ fn tokenize(
                     && start > 0
                     && matches!(bytes[start - 1], b'e' | b'E'));
             i += 1;
+            let mut next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
             while i < len {
-                fuel.consume(1)?;
+                if i >= next_charge {
+                    fuel.consume(1)?;
+                    next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
+                }
                 if backslash_escape && bytes[i] == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
@@ -353,6 +385,7 @@ fn tokenize(
                 }
                 i += 1;
             }
+            fuel.consume(1)?;
             tokens.push(Token {
                 kind: TokenKind::StringLit,
                 start,
@@ -361,13 +394,18 @@ fn tokenize(
             continue;
         }
 
-        // Double-quoted literal (MySQL) or quoted identifier (ANSI/Postgres/SQLite/MSSQL).
+        // Double-quoted literal (MySQL) or quoted identifier (ANSI/Postgres/SQLite/MSSQL),
+        // using coarse fuel (1 per 64 bytes + exit).
         if b == b'"' {
             let start = i;
             let backslash_escape = dialect == SqlDialect::MySql;
             i += 1;
+            let mut next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
             while i < len {
-                fuel.consume(1)?;
+                if i >= next_charge {
+                    fuel.consume(1)?;
+                    next_charge = i.saturating_add(COARSE_SCAN_FUEL_STRIDE);
+                }
                 if backslash_escape && bytes[i] == b'\\' && i + 1 < len {
                     i += 2;
                     continue;
@@ -382,6 +420,7 @@ fn tokenize(
                 }
                 i += 1;
             }
+            fuel.consume(1)?;
             let kind = if dialect == SqlDialect::MySql {
                 TokenKind::StringLit
             } else {

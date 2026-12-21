@@ -293,7 +293,7 @@ impl PathSetKey {
 /// - `12..16`: `access_mask` (`u32`)
 /// - `16..24`: `bin_op`, `bin_len`, `parent_bin_op`, `parent_bin_len`, `path_op`, `path_len`, `args_op`, `args_len` (`8 * u8`)
 /// - `24..32`: `container_filter`, `suid_filter`, `uid_op`, `state_op`, `net_family`, `net_proto`, `net_cidr_op`, `net_prefix_len` (`8 * u8`)
-/// - `32..36`: `net_set_op` (`u8`), `path_set_op` (`u8`), `_pad0` (`u16`)
+/// - `32..36`: `net_set_op` (`u8`), `path_set_op` (`u8`), `parent_container_filter` (`u8`), `_pad0` (`u8`)
 /// - `36..44`: `net_set_id` (`u16`), `path_set_id` (`u16`), `port_min` (`u16`), `port_max` (`u16`)
 /// - `44..48`: `_pad1` (`u32`)
 /// - `48..56`: `uid_min` (`u32`), `uid_max` (`u32`)
@@ -332,7 +332,8 @@ pub struct KernelClause {
     pub net_prefix_len: u8,
     pub net_set_op: u8,
     pub path_set_op: u8,
-    pub _pad0: u16,
+    pub parent_container_filter: u8,
+    pub _pad0: u8,
     pub net_set_id: u16,
     pub path_set_id: u16,
     pub port_min: u16,
@@ -377,6 +378,7 @@ impl Default for KernelClause {
             net_prefix_len: 0,
             net_set_op: SET_OP_NONE,
             path_set_op: SET_OP_NONE,
+            parent_container_filter: FILTER_ANY,
             _pad0: 0,
             net_set_id: 0,
             path_set_id: 0,
@@ -453,7 +455,8 @@ const _: () = {
     assert!(offset_of!(KernelClause, args_len) == 23);
     assert!(offset_of!(KernelClause, net_set_op) == 32);
     assert!(offset_of!(KernelClause, path_set_op) == 33);
-    assert!(offset_of!(KernelClause, _pad0) == 34);
+    assert!(offset_of!(KernelClause, parent_container_filter) == 34);
+    assert!(offset_of!(KernelClause, _pad0) == 35);
     assert!(offset_of!(KernelClause, net_set_id) == 36);
     assert!(offset_of!(KernelClause, path_set_id) == 38);
     assert!(offset_of!(KernelClause, port_min) == 40);
@@ -533,6 +536,11 @@ mod tests {
         assert_eq!(align_of::<PathSetKey>(), 4);
         assert_eq!(size_of::<KernelClause>(), 584);
         assert_eq!(align_of::<KernelClause>(), 8);
+        assert_eq!(offset_of!(KernelClause, net_set_op), 32);
+        assert_eq!(offset_of!(KernelClause, path_set_op), 33);
+        assert_eq!(offset_of!(KernelClause, parent_container_filter), 34);
+        assert_eq!(offset_of!(KernelClause, _pad0), 35);
+        assert_eq!(offset_of!(KernelClause, net_set_id), 36);
         assert_eq!(size_of::<LsmAuditEvent>(), 368);
         assert_eq!(align_of::<LsmAuditEvent>(), 8);
     }

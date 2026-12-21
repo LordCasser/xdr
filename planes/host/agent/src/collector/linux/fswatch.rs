@@ -2220,7 +2220,9 @@ mod tests {
                 Some(std::sync::Arc::new(super::super::Container {
                     runtime: "containerd",
                     uid: "4f1c2a3b5d6e".into(),
-                    full_id: Some("4f1c2a3b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8".into()),
+                    full_id: Some(
+                        "4f1c2a3b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8".into(),
+                    ),
                     k8s_namespace: Some("edge".into()),
                     pod_name: Some("halo-pod".into()),
                     container_name: Some("halo".into()),

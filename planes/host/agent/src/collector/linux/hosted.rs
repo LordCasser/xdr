@@ -131,7 +131,11 @@ pub fn snapshot() -> Vec<Hosted> {
         let addrs = selected
             .iter()
             .copied()
-            .chain(members.values().filter(|m| has_business && m.container.is_pause_sandbox))
+            .chain(
+                members
+                    .values()
+                    .filter(|m| has_business && m.container.is_pause_sandbox),
+            )
             .flat_map(|c| c.pids.iter())
             .find_map(|(_, pid_str, _)| {
                 let a = addrs_in(pid_str, ns);
@@ -144,7 +148,11 @@ pub fn snapshot() -> Vec<Hosted> {
         let listeners = selected
             .iter()
             .copied()
-            .chain(members.values().filter(|m| has_business && m.container.is_pause_sandbox))
+            .chain(
+                members
+                    .values()
+                    .filter(|m| has_business && m.container.is_pause_sandbox),
+            )
             .flat_map(|c| c.pids.iter())
             .find_map(|(_, pid_str, _)| listeners_in(pid_str, ns, eph_low))
             .unwrap_or_default();
@@ -320,7 +328,11 @@ pub fn to_json(list: &[Hosted]) -> Value {
                 if let Some(n) = h.name.as_deref().and_then(sanitize_container_field) {
                     v["name"] = n.into();
                 }
-                if let Some(ns) = h.k8s_namespace.as_deref().and_then(sanitize_container_field) {
+                if let Some(ns) = h
+                    .k8s_namespace
+                    .as_deref()
+                    .and_then(sanitize_container_field)
+                {
                     v["k8s_namespace"] = ns.into();
                 }
                 if let Some(pod) = h.pod_name.as_deref().and_then(sanitize_container_field) {
@@ -329,10 +341,18 @@ pub fn to_json(list: &[Hosted]) -> Value {
                 if let Some(puid) = h.pod_uid.as_deref().and_then(sanitize_container_field) {
                     v["pod_uid"] = puid.into();
                 }
-                if let Some(cname) = h.container_name.as_deref().and_then(sanitize_container_field) {
+                if let Some(cname) = h
+                    .container_name
+                    .as_deref()
+                    .and_then(sanitize_container_field)
+                {
                     v["container_name"] = cname.into();
                 }
-                if let Some(img) = h.container_image.as_deref().and_then(sanitize_container_field) {
+                if let Some(img) = h
+                    .container_image
+                    .as_deref()
+                    .and_then(sanitize_container_field)
+                {
                     v["container_image"] = img.into();
                 }
                 if let Some(os) = &h.os_pretty_name {
@@ -378,7 +398,7 @@ mod tests {
             pod_name: Some("halo-5794bbb8d9-vknvv".into()),
             pod_uid: Some("f032b26c-bcd3-45".into()),
             container_name: Some("halo".into()),
-            container_image: Some("localhost/skynet/halo:2.20.0".into()),
+            container_image: Some("localhost/xdr/demo:2.20.0".into()),
             os_pretty_name: Some("Ubuntu 22.04.5 LTS".into()),
             addrs: vec!["172.17.1.8".parse().unwrap()],
             listeners: vec![HostedListener {
@@ -398,7 +418,7 @@ mod tests {
                 "pod_name": "halo-5794bbb8d9-vknvv",
                 "pod_uid": "f032b26c-bcd3-45",
                 "container_name": "halo",
-                "container_image": "localhost/skynet/halo:2.20.0",
+                "container_image": "localhost/xdr/demo:2.20.0",
                 "os_pretty_name": "Ubuntu 22.04.5 LTS",
                 "addrs": ["172.17.1.8"],
                 "listeners": [{"proto": "tcp", "addr": "10.42.0.40", "port": 8090}],

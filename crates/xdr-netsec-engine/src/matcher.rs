@@ -8,9 +8,11 @@ use std::net::IpAddr;
 use aho_corasick::AhoCorasick;
 use regex_automata::meta::{Builder as RegexBuilder, Config as RegexConfig, Regex};
 
+use crate::community_id::canonicalize_ip;
 use crate::policy::{
     BinOp, DpiRule, FieldPredicate, NetSecPolicy, PolicyError, ThreatIntelBundle,
-    contains_ignore_ascii_case, normalize_domain, parse_ipv4_cidr, parse_ipv6_cidr,
+    contains_ignore_ascii_case, normalize_domain, parse_beacon_exclude_endpoint, parse_ipv4_cidr,
+    parse_ipv6_cidr,
 };
 use crate::protocols::{AppProtocol, ProtocolView};
 
@@ -673,6 +675,9 @@ pub struct CompiledNetSecPolicy {
     pub rule_db: CompiledRuleDb,
     pub threat_intel: ThreatIntelDb,
     pub hypervision_allowlist: CidrAllowlist,
+    /// Canonicalized exact `(server_ip, server_port)` endpoints excluded from encrypted
+    /// beacon alerting (`IOA-NET-ENC-01` / `IOA-NET-ENC-02`).
+    pub beacon_exclude_endpoints: HashSet<(IpAddr, u16)>,
 }
 
 impl CompiledNetSecPolicy {
@@ -682,12 +687,35 @@ impl CompiledNetSecPolicy {
         let rule_db = CompiledRuleDb::compile(&policy)?;
         let threat_intel = ThreatIntelDb::compile(&policy.threat_intel)?;
         let hypervision_allowlist = CidrAllowlist::compile(&policy.hypervision_allowlist_cidrs)?;
+        let mut beacon_exclude_endpoints =
+            HashSet::with_capacity(policy.beacon_exclude_endpoints.len());
+        for ep in &policy.beacon_exclude_endpoints {
+            beacon_exclude_endpoints.insert(parse_beacon_exclude_endpoint(ep)?);
+        }
         Ok(Self {
             policy,
             rule_db,
             threat_intel,
             hypervision_allowlist,
+            beacon_exclude_endpoints,
         })
+    }
+
+    /// Returns `true` if `(ip, port)` matches an exact excluded beacon endpoint,
+    /// normalizing IPv4-mapped IPv6 (`::ffff:a.b.c.d`) addresses to IPv4 first.
+    #[must_use]
+    pub fn is_beacon_endpoint_excluded(&self, ip: IpAddr, port: u16) -> bool {
+        self.beacon_exclude_endpoints
+            .contains(&(canonicalize_ip(ip), port))
+    }
+
+    /// Inserts a local runtime `(ip, port)` exclusion (e.g., sensor control/OTLP
+    /// endpoints) after remote policy validation without altering the remote policy cap.
+    pub fn add_beacon_exclude_endpoint(&mut self, ip: IpAddr, port: u16) {
+        if port > 0 {
+            self.beacon_exclude_endpoints
+                .insert((canonicalize_ip(ip), port));
+        }
     }
 }
 
@@ -801,5 +829,64 @@ mod tests {
             db.match_sha256("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn compiled_policy_beacon_exclude_endpoints_normalizes_and_validates() {
+        use crate::policy::MAX_BEACON_EXCLUDE_ENDPOINTS;
+        use std::net::Ipv6Addr;
+
+        let policy = NetSecPolicy {
+            beacon_exclude_endpoints: vec![
+                "10.42.0.1:8444".to_string(),
+                "[::1]:8445".to_string(),
+                "[::ffff:10.42.0.2]:8446".to_string(),
+            ],
+            ..NetSecPolicy::default()
+        };
+        let mut compiled = CompiledNetSecPolicy::compile(policy).expect("compile");
+
+        assert!(
+            compiled.is_beacon_endpoint_excluded(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)), 8444)
+        );
+        assert!(compiled.is_beacon_endpoint_excluded(
+            IpAddr::V6(Ipv4Addr::new(10, 42, 0, 1).to_ipv6_mapped()),
+            8444
+        ));
+        assert!(
+            !compiled.is_beacon_endpoint_excluded(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)), 8443)
+        );
+        assert!(compiled.is_beacon_endpoint_excluded(IpAddr::V6(Ipv6Addr::LOCALHOST), 8445));
+        assert!(
+            compiled.is_beacon_endpoint_excluded(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 2)), 8446)
+        );
+
+        // Runtime sensor merge helper canonicalizes IPv4-mapped IPv6 and ignores port 0.
+        compiled.add_beacon_exclude_endpoint(
+            IpAddr::V6(Ipv4Addr::new(10, 42, 0, 3).to_ipv6_mapped()),
+            4317,
+        );
+        compiled.add_beacon_exclude_endpoint(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 3)), 0);
+        assert!(
+            compiled.is_beacon_endpoint_excluded(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 3)), 4317)
+        );
+        assert!(!compiled.is_beacon_endpoint_excluded(IpAddr::V4(Ipv4Addr::new(10, 42, 0, 3)), 0));
+
+        // Compile rejects > MAX_BEACON_EXCLUDE_ENDPOINTS, port 0, and malformed strings.
+        let over_cap = NetSecPolicy {
+            beacon_exclude_endpoints: (0..=MAX_BEACON_EXCLUDE_ENDPOINTS)
+                .map(|i| format!("10.43.{}.{}:8444", i / 256, i % 256))
+                .collect(),
+            ..NetSecPolicy::default()
+        };
+        assert!(CompiledNetSecPolicy::compile(over_cap).is_err());
+
+        for bad in ["10.42.0.1:0", "not-an-ip:8444", "10.42.0.1"] {
+            let p = NetSecPolicy {
+                beacon_exclude_endpoints: vec![bad.to_string()],
+                ..NetSecPolicy::default()
+            };
+            assert!(CompiledNetSecPolicy::compile(p).is_err());
+        }
     }
 }

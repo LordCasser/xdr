@@ -4,7 +4,7 @@
 //! 1. 标准 `opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest`（兼容 OTel Collector、Vector、ClickHouse 等全部 OTLP 接收端）；
 //! 2. 单行标准 OCSF JSONL（适合离线审计、本机 `static` 模式或第三方日志采集器直读）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prost::Message;
 use serde_json::{Map, Value};
@@ -35,6 +35,65 @@ const RESERVED_CANONICAL_ATTRS: &[&str] = &[
     "xdr.dropped_events",
 ];
 
+/// OTLP `Resource.attributes` 保留的核心身份属性键集合，严禁被 `ResourceMeta.extra_attributes` 覆盖或重复追加。
+pub const RESERVED_RESOURCE_ATTRS: &[&str] = &[
+    "xdr.agent.id",
+    "xdr.agent_id",
+    "host.id",
+    "host.name",
+    "os.type",
+    "host.arch",
+    "xdr.probe_layer",
+    "service.name",
+    "service.version",
+    "xdr.upstream.mode",
+];
+
+/// `ResourceMeta.extra_attributes` 允许的最大扩展属性条目数。
+pub const MAX_EXTRA_RESOURCE_ATTRS: usize = 64;
+/// 单个扩展属性键最大 UTF-8 字节长度。
+pub const MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES: usize = 128;
+/// 单个扩展属性值最大 UTF-8 字节长度。
+pub const MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES: usize = 512;
+
+fn sanitize_bounded_attr_str(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_ascii_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim().to_string()
+}
+
+/// 清洗 `ResourceMeta.extra_attributes`：
+/// - 剥离全部 ASCII 控制字符并修剪首尾空白；
+/// - 跳过空键与全部核心保留键（[`RESERVED_RESOURCE_ATTRS`]）；
+/// - 按键去重（保留首次出现的值）；
+/// - 截断至最多 `64` 项，键 `<= 128` 字节、值 `<= 512` 字节（均对齐 UTF-8 字符边界）。
+pub fn sanitize_extra_attributes(attrs: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(attrs.len().min(MAX_EXTRA_RESOURCE_ATTRS));
+    let mut seen = BTreeSet::new();
+    for (raw_k, raw_v) in attrs {
+        if out.len() >= MAX_EXTRA_RESOURCE_ATTRS {
+            break;
+        }
+        let key = sanitize_bounded_attr_str(raw_k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
+        if key.is_empty() || RESERVED_RESOURCE_ATTRS.contains(&key.as_str()) {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let val = sanitize_bounded_attr_str(raw_v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+        out.push((key, val));
+    }
+    out
+}
+
 /// 探针所属节点与运行实例的 OTLP Resource 元数据
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceMeta {
@@ -46,6 +105,7 @@ pub struct ResourceMeta {
     pub service_version: String,
     pub upstream_mode: String,
     pub probe_layer: String,
+    pub extra_attributes: Vec<(String, String)>,
 }
 
 /// 将一批本地规范 `AgentEvent` 映射为标准 CNCF OTLP `ExportLogsServiceRequest`。
@@ -78,6 +138,9 @@ pub fn events_to_otlp_request(
     );
     if let Some(probe_layer) = resolve_probe_layer(meta, events) {
         push_str_attr(&mut resource_attrs, "xdr.probe_layer", probe_layer);
+    }
+    for (k, v) in sanitize_extra_attributes(&meta.extra_attributes) {
+        push_str_attr(&mut resource_attrs, &k, &v);
     }
 
     let log_records = events
@@ -563,6 +626,7 @@ mod tests {
             service_version: "0.1.0".into(),
             upstream_mode: "direct".into(),
             probe_layer: String::new(),
+            extra_attributes: Vec::new(),
         }
     }
 
@@ -855,6 +919,7 @@ mod tests {
             service_version: "0.1.0".into(),
             upstream_mode: "master".into(),
             probe_layer: "master".into(),
+            extra_attributes: Vec::new(),
         };
 
         let mut attrs = HashMap::new();
@@ -1039,5 +1104,64 @@ mod tests {
                 garbage
             );
         }
+    }
+
+    #[test]
+    fn sanitizes_and_emits_extra_resource_attributes_without_shadowing_reserved_keys() {
+        let mut raw_extra: Vec<(String, String)> = RESERVED_RESOURCE_ATTRS
+            .iter()
+            .map(|k| ((*k).to_string(), "spoofed".to_string()))
+            .collect();
+        raw_extra.push(("  \x07\n  ".into(), "empty-key".into()));
+        raw_extra.push(("k8s.namespace.name\x00".into(), "  prod\r\n ".into()));
+        raw_extra.push(("k8s.namespace.name".into(), "shadow-second".into()));
+        raw_extra.push(("k8s.pod.name".into(), "web-01".into()));
+        raw_extra.push(("long_key_".to_string() + &"键".repeat(60), "你".repeat(200)));
+        for i in 0..80 {
+            raw_extra.push((format!("label.{i:03}"), format!("val-{i}")));
+        }
+
+        let cleaned = sanitize_extra_attributes(&raw_extra);
+        assert_eq!(cleaned.len(), MAX_EXTRA_RESOURCE_ATTRS);
+        for (k, v) in &cleaned {
+            assert!(!k.is_empty());
+            assert!(!RESERVED_RESOURCE_ATTRS.contains(&k.as_str()));
+            assert!(k.len() <= MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
+            assert!(v.len() <= MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+            assert!(!k.chars().any(|c| c.is_ascii_control()));
+            assert!(!v.chars().any(|c| c.is_ascii_control()));
+        }
+        assert_eq!(cleaned[0], ("k8s.namespace.name".into(), "prod".into()));
+        assert_eq!(cleaned[1], ("k8s.pod.name".into(), "web-01".into()));
+
+        let mut m = meta();
+        m.extra_attributes = raw_extra;
+        let req = events_to_otlp_request(&m, &[]);
+        let wire = req.encode_to_vec();
+        let decoded = ExportLogsServiceRequest::decode(wire.as_slice()).unwrap();
+        let res_attrs = &decoded.resource_logs[0]
+            .resource
+            .as_ref()
+            .unwrap()
+            .attributes;
+
+        // Reserved core identity keys keep authoritative values and appear at most once
+        assert_eq!(attr_str(res_attrs, "xdr.agent.id"), Some("agent-001"));
+        assert_eq!(attr_str(res_attrs, "host.name"), Some("prod-web-01"));
+        assert_eq!(attr_str(res_attrs, "service.name"), Some("xdr-agent"));
+        assert_eq!(
+            res_attrs.iter().filter(|kv| kv.key == "host.name").count(),
+            1
+        );
+        assert_eq!(
+            res_attrs
+                .iter()
+                .filter(|kv| kv.key == "xdr.agent_id")
+                .count(),
+            0
+        );
+        // Valid extra attributes are present
+        assert_eq!(attr_str(res_attrs, "k8s.namespace.name"), Some("prod"));
+        assert_eq!(attr_str(res_attrs, "k8s.pod.name"), Some("web-01"));
     }
 }

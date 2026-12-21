@@ -255,9 +255,7 @@ fn identify_detailed(path: &str) -> Option<IdentifiedContainer> {
         }
     }
     // Kubernetes cgroupfs 驱动：/kubepods/burstable/pod<pod_uid>/<64hex>[/...]
-    if is_kubepods
-        && let Some(id) = segments.iter().rev().copied().find(|id| is_hex_id(id))
-    {
+    if is_kubepods && let Some(id) = segments.iter().rev().copied().find(|id| is_hex_id(id)) {
         return Some(IdentifiedContainer {
             runtime: "containerd",
             uid: short(id),
@@ -689,7 +687,9 @@ mod tests {
                 Some(("containerd", "4f1c2a3b5d6e")),
             ),
             (
-                format!("/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podf032b26c_bcd3.slice:cri-containerd:{ID}"),
+                format!(
+                    "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podf032b26c_bcd3.slice:cri-containerd:{ID}"
+                ),
                 Some(("containerd", "4f1c2a3b5d6e")),
             ),
             (
@@ -795,14 +795,17 @@ mod tests {
                 "io.kubernetes.cri.sandbox-name": "halo-5794bbb8d9-vknvv",
                 "io.kubernetes.cri.sandbox-uid": "f032b26c-bcd3-45ef-8888-111122223333",
                 "io.kubernetes.cri.container-name": "halo",
-                "io.kubernetes.cri.image-name": "localhost/skynet/halo:2.20.0\u{0007}\n"
+                "io.kubernetes.cri.image-name": "localhost/xdr/demo:2.20.0\u{0007}\n"
             }
         });
         let meta = parse_cri_config_bytes(app_cfg.to_string().as_bytes()).unwrap();
         assert_eq!(meta.k8s_namespace.as_deref(), Some("edge"));
         assert_eq!(meta.pod_name.as_deref(), Some("halo-5794bbb8d9-vknvv"));
         assert_eq!(meta.container_name.as_deref(), Some("halo"));
-        assert_eq!(meta.container_image.as_deref(), Some("localhost/skynet/halo:2.20.0"));
+        assert_eq!(
+            meta.container_image.as_deref(),
+            Some("localhost/xdr/demo:2.20.0")
+        );
         assert!(!meta.is_pause_sandbox);
 
         let sandbox_cfg = serde_json::json!({
@@ -837,7 +840,8 @@ mod tests {
             Some("f032b26c-bcd3-45ef-8888-111122223333")
         );
 
-        let non_kubepods = identify_detailed(&format!("/app-pod12345678/docker-{ID}.scope")).unwrap();
+        let non_kubepods =
+            identify_detailed(&format!("/app-pod12345678/docker-{ID}.scope")).unwrap();
         assert!(non_kubepods.fallback_pod_uid.is_none());
     }
 }

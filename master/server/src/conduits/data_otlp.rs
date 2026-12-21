@@ -1541,6 +1541,7 @@ mod tests {
             service_version: "0.1.0".into(),
             upstream_mode: "master".into(),
             probe_layer: "host".into(),
+            extra_attributes: Vec::new(),
         };
         let meta_b = ResourceMeta {
             agent_id: id_b.clone(),
@@ -1551,6 +1552,7 @@ mod tests {
             service_version: "0.1.0".into(),
             upstream_mode: "master".into(),
             probe_layer: "host".into(),
+            extra_attributes: Vec::new(),
         };
 
         // 1. Leaf injects xdr.cascade.calibrated_unix_ns = i64::MIN AND spoofs xdr.probe_layer = "network"
@@ -1694,6 +1696,7 @@ mod tests {
             service_version: "0.1.0".into(),
             upstream_mode: "master".into(),
             probe_layer: "host".into(),
+            extra_attributes: Vec::new(),
         };
         let crit_flood: Vec<pb::AgentEvent> = (0..5)
             .map(|i| pb::AgentEvent {
@@ -1946,6 +1949,7 @@ mod tests {
             service_version: "0.1.0".into(),
             upstream_mode: "master".into(),
             probe_layer: "master".into(),
+            extra_attributes: Vec::new(),
         };
         let relay_ev = pb::AgentEvent {
             agent_id: "leaf-behind-b".into(),

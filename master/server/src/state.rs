@@ -1234,6 +1234,61 @@ impl MasterState {
         }
     }
 
+    fn keepalive_jittered_duration(&self) -> Duration {
+        let keepalive_secs = self.config.keepalive_interval_secs.max(1);
+        // Deterministic ±10% jitter derived from master_node_id hash (avoiding thundering herd)
+        let jitter_ms = {
+            let h = self.config.master_node_id.bytes().fold(0u64, |acc, b| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(b))
+            });
+            let span = (keepalive_secs * 200).max(1); // ±10% -> 20% span in ms
+            let offset = (h % span) as i64 - ((keepalive_secs * 100) as i64);
+            ((keepalive_secs as i64) * 1000 + offset).max(200) as u64
+        };
+        Duration::from_millis(jitter_ms)
+    }
+
+    fn build_local_data_keepalive(&self) -> pb::AgentEvent {
+        let subtree_count = {
+            let fleet = self.fleet.lock().unwrap();
+            let cas = self.cascade.lock().unwrap();
+            cas.build_subtree_summary(&fleet).0.len()
+        };
+        build_master_data_keepalive(
+            &self.config.master_node_id,
+            self.config.keepalive_interval_secs.max(1),
+            subtree_count,
+        )
+    }
+
+    /// Top-level `xdr-master` periodic northbound data-plane keepalive loop when `upstream_parent`
+    /// is `None` (direct connection to SOC LM). Emits directly to `northbound` without entering `xdr-spool`.
+    pub async fn run_northbound_data_keepalive_loop(
+        self: Arc<Self>,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut interval = tokio::time::interval(self.keepalive_jittered_duration());
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    let _ = self.send_northbound_data_keepalive().await;
+                }
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Emits a single hop-local keepalive packet directly via `northbound` (`OtlpHttp`/`OtlpGrpc`).
+    pub async fn send_northbound_data_keepalive(&self) -> Result<(), String> {
+        let ev = self.build_local_data_keepalive();
+        self.northbound.send_keepalive_direct(ev).await
+    }
+
     /// Upstream sub-Master client loop (`B -> C`, `C -> D`):
     /// - Registers as `PROBE_LAYER_MASTER = 5`;
     /// - Keeps bidirectional `Commands` stream open to route `D -> C -> B -> A` commands & policies;
@@ -1248,16 +1303,7 @@ impl MasterState {
             return;
         };
         let keepalive_secs = self.config.keepalive_interval_secs.max(1);
-        // Deterministic ±10% jitter derived from master_node_id hash (avoiding thundering herd)
-        let jitter_ms = {
-            let h = self.config.master_node_id.bytes().fold(0u64, |acc, b| {
-                acc.wrapping_mul(31).wrapping_add(u64::from(b))
-            });
-            let span = (keepalive_secs * 200).max(1); // ±10% -> 20% span in ms
-            let offset = (h % span) as i64 - ((keepalive_secs * 100) as i64);
-            ((keepalive_secs as i64) * 1000 + offset).max(200) as u64
-        };
-        let ka_dur = Duration::from_millis(jitter_ms);
+        let ka_dur = self.keepalive_jittered_duration();
 
         loop {
             if *shutdown.borrow() {
@@ -1285,21 +1331,7 @@ impl MasterState {
                 .max_decoding_message_size(16 * 1024 * 1024);
 
             // 1. Register as PROBE_LAYER_MASTER = 5
-            let mut labels = HashMap::new();
-            labels.insert("master_node_id".into(), self.config.master_node_id.clone());
-            labels.insert("keepalive_interval_secs".into(), keepalive_secs.to_string());
-            if !parent_cfg.zone_scope.is_empty() {
-                labels.insert("zone_scope".into(), parent_cfg.zone_scope.clone());
-            }
-            let reg_req = pb::RegisterRequest {
-                hostname: self.config.master_node_id.clone(),
-                os: std::env::consts::OS.into(),
-                arch: std::env::consts::ARCH.into(),
-                agent_version: env!("CARGO_PKG_VERSION").into(),
-                probe_layer: pb::ProbeLayer::Master as i32,
-                labels,
-                ..Default::default()
-            };
+            let reg_req = self.build_parent_register_request(&parent_cfg, keepalive_secs);
             let reg_resp = match client.register(reg_req).await {
                 Ok(r) => r.into_inner(),
                 Err(_) => {
@@ -1427,30 +1459,48 @@ impl MasterState {
         Ok(())
     }
 
-    async fn send_parent_data_keepalive(
+    fn build_parent_register_request(
         &self,
         parent_cfg: &crate::config::UpstreamParentConfig,
-    ) -> Result<(), String> {
-        let subtree_count = {
-            let fleet = self.fleet.lock().unwrap();
-            let cas = self.cascade.lock().unwrap();
-            cas.build_subtree_summary(&fleet).0.len()
-        };
-        let ev = build_master_data_keepalive(
-            &self.config.master_node_id,
-            self.config.keepalive_interval_secs,
-            subtree_count,
-        );
-        let meta = ResourceMeta {
+        keepalive_secs: u64,
+    ) -> pb::RegisterRequest {
+        let mut labels = HashMap::new();
+        labels.insert("master_node_id".into(), self.config.master_node_id.clone());
+        labels.insert("keepalive_interval_secs".into(), keepalive_secs.to_string());
+        if !parent_cfg.zone_scope.is_empty() {
+            labels.insert("zone_scope".into(), parent_cfg.zone_scope.clone());
+        }
+        pb::RegisterRequest {
+            hostname: xdr_proto::resolve_effective_hostname(None),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            agent_version: env!("CARGO_PKG_VERSION").into(),
+            probe_layer: pb::ProbeLayer::Master as i32,
+            labels,
+            ..Default::default()
+        }
+    }
+
+    fn build_parent_keepalive_meta(&self) -> ResourceMeta {
+        ResourceMeta {
             agent_id: self.config.master_node_id.clone(),
-            hostname: self.config.master_node_id.clone(),
+            hostname: xdr_proto::resolve_effective_hostname(None),
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
             service_name: "xdr-master".into(),
             service_version: env!("CARGO_PKG_VERSION").into(),
             upstream_mode: "master".into(),
             probe_layer: "master".into(),
-        };
+            extra_attributes: Vec::new(),
+        }
+    }
+
+    async fn send_parent_data_keepalive(
+        &self,
+        parent_cfg: &crate::config::UpstreamParentConfig,
+    ) -> Result<(), String> {
+        let ev = self.build_local_data_keepalive();
+        let meta = self.build_parent_keepalive_meta();
         let req = events_to_otlp_request(&meta, &[ev]);
         match DataSinkKind::parse(&parent_cfg.data_sink)? {
             DataSinkKind::OtlpGrpc => {
@@ -2214,5 +2264,133 @@ mod tests {
 
         state.detach_command_stream("agent-1", sid2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submaster_parent_reg_keepalive_and_northbound_share_resolved_hostname() {
+        const CHILD_GUARD_ENV: &str = "XDR_TEST_SUBMASTER_HOST_CHILD";
+        const TEST_XDR_HOSTNAME: &str = "edge-master-host-42.zone-b";
+        const TEST_MASTER_NODE_ID: &str = "sub-master-logical-99";
+
+        fn otlp_res_attr(
+            req: &pb::otel::collector::logs::v1::ExportLogsServiceRequest,
+            key: &str,
+        ) -> Option<String> {
+            let res = req.resource_logs.first()?.resource.as_ref()?;
+            res.attributes.iter().find_map(|kv| {
+                if kv.key != key {
+                    return None;
+                }
+                match kv.value.as_ref()?.value.as_ref()? {
+                    pb::otel::common::v1::any_value::Value::StringValue(s) => Some(s.clone()),
+                    _ => None,
+                }
+            })
+        }
+
+        fn verify_state_hostname_consistency(node_id: &str, expected_hostname: &str) {
+            let dir =
+                std::env::temp_dir().join(format!("xdr-submaster-host-{}", uuid::Uuid::new_v4()));
+            let parent_cfg = crate::config::UpstreamParentConfig {
+                control_grpc_endpoint: "http://127.0.0.1:18443".into(),
+                control_http_endpoint: None,
+                data_otlp_endpoint: "http://127.0.0.1:14317".into(),
+                data_sink: "otlp-grpc".into(),
+                ca_pem: None,
+                client_cert_pem: None,
+                client_key_pem: None,
+                zone_scope: "zone-b".into(),
+            };
+            let mut cfg = MasterConfig::ephemeral_loopback(node_id, dir.clone());
+            cfg.upstream_parent = Some(parent_cfg.clone());
+            let state = MasterState::open(cfg).unwrap();
+
+            // 1. Parent gRPC RegisterRequest uses resolved XDR_HOSTNAME while preserving master_node_id label
+            let reg_req = state.build_parent_register_request(&parent_cfg, 30);
+            assert_eq!(reg_req.hostname, expected_hostname);
+            assert_eq!(
+                reg_req.labels.get("master_node_id").map(String::as_str),
+                Some(node_id)
+            );
+            assert_eq!(
+                reg_req.labels.get("zone_scope").map(String::as_str),
+                Some("zone-b")
+            );
+
+            // 2. Parent data keepalive ResourceMeta & OTLP payload use the exact same XDR_HOSTNAME
+            let ka_meta = state.build_parent_keepalive_meta();
+            assert_eq!(ka_meta.hostname, expected_hostname);
+            assert_eq!(ka_meta.agent_id, node_id);
+            let ka_ev = build_master_data_keepalive(node_id, 30, 2);
+            let ka_req = events_to_otlp_request(&ka_meta, std::slice::from_ref(&ka_ev));
+            assert_eq!(
+                otlp_res_attr(&ka_req, "host.name").as_deref(),
+                Some(expected_hostname)
+            );
+            assert_eq!(
+                otlp_res_attr(&ka_req, "xdr.agent.id").as_deref(),
+                Some(node_id)
+            );
+
+            // 3. Northbound OTLP exporter ResourceMeta & OTLP payload match identically
+            let nb_meta = state.northbound.resource_meta();
+            assert_eq!(nb_meta.hostname, expected_hostname);
+            assert_eq!(nb_meta.agent_id, node_id);
+            let nb_req = events_to_otlp_request(nb_meta, std::slice::from_ref(&ka_ev));
+            assert_eq!(
+                otlp_res_attr(&nb_req, "host.name").as_deref(),
+                Some(expected_hostname)
+            );
+            assert_eq!(
+                otlp_res_attr(&nb_req, "xdr.agent.id").as_deref(),
+                Some(node_id)
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        if std::env::var_os(CHILD_GUARD_ENV).is_some() {
+            // Isolated child process with XDR_MASTER_NODE_ID != XDR_HOSTNAME (zero unsafe env mutation)
+            assert_eq!(
+                std::env::var("XDR_MASTER_NODE_ID").as_deref(),
+                Ok(TEST_MASTER_NODE_ID)
+            );
+            assert_eq!(
+                xdr_proto::resolve_effective_hostname(None),
+                TEST_XDR_HOSTNAME
+            );
+            assert_ne!(TEST_MASTER_NODE_ID, TEST_XDR_HOSTNAME);
+            verify_state_hostname_consistency(TEST_MASTER_NODE_ID, TEST_XDR_HOSTNAME);
+            return;
+        }
+
+        // In-process check with distinct logical node_id != current resolved hostname
+        let current_host = xdr_proto::resolve_effective_hostname(None);
+        let distinct_node_id = if current_host == TEST_MASTER_NODE_ID {
+            "sub-master-logical-100"
+        } else {
+            TEST_MASTER_NODE_ID
+        };
+        verify_state_hostname_consistency(distinct_node_id, &current_host);
+
+        // Spawn isolated child process to verify explicit XDR_HOSTNAME != XDR_MASTER_NODE_ID env override
+        let exe = std::env::current_exe().expect("current test binary path");
+        let output = std::process::Command::new(exe)
+            .env(CHILD_GUARD_ENV, "1")
+            .env("XDR_HOSTNAME", TEST_XDR_HOSTNAME)
+            .env("XDR_MASTER_NODE_ID", TEST_MASTER_NODE_ID)
+            .args([
+                "--exact",
+                "state::tests::submaster_parent_reg_keepalive_and_northbound_share_resolved_hostname",
+                "--nocapture",
+            ])
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            output.status.success(),
+            "child env hostname test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

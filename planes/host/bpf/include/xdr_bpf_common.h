@@ -327,6 +327,8 @@ static void *(*const bpf_task_storage_get)(void *map, void *task, void *value, u
     XDR_UNUSED = (void *)156;
 static long (*const bpf_task_storage_delete)(void *map, void *task) XDR_UNUSED = (void *)157;
 static void *(*const bpf_get_current_task_btf)(void) XDR_UNUSED = (void *)158;
+static long (*const bpf_loop)(u32 nr_loops, void *callback_fn, void *callback_ctx, u64 flags)
+    XDR_UNUSED = (void *)181;
 static long (*const bpf_ima_file_hash)(struct file *file, void *dst, u32 size) XDR_UNUSED =
     (void *)193;
 

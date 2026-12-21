@@ -725,12 +725,7 @@ impl MasterConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                gethostname::gethostname()
-                    .to_string_lossy()
-                    .trim()
-                    .to_string()
-            });
+            .unwrap_or_else(|| xdr_proto::resolve_effective_hostname(None));
         let data_dir = std::env::var("XDR_MASTER_DATA_DIR")
             .ok()
             .map(|s| PathBuf::from(s.trim()))

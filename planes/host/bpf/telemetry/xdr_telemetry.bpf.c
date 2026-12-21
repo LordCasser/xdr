@@ -426,7 +426,9 @@ ALWAYS_INLINE int capture_argv(const void *ctx, u32 argv_offset)
             a->truncated = 1;
             break;
         }
-        u32 masked_off = off & (TELEM_ARGV_HALF - 1u);
+        u64 masked_off = (u64)off;
+        asm volatile("" : "+r"(masked_off));
+        masked_off &= (u64)(TELEM_ARGV_HALF - 1u);
         long n = bpf_probe_read_user_str(&a->data[masked_off], TELEM_ARGV_HALF, arg);
         if (n <= 0)
             break;

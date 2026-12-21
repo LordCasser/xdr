@@ -180,7 +180,7 @@ impl NorthboundExporter {
             }
         };
 
-        let hostname = gethostname::gethostname().to_string_lossy().into_owned();
+        let hostname = xdr_proto::resolve_effective_hostname(None);
         let meta = ResourceMeta {
             agent_id: master_node_id.to_string(),
             hostname,
@@ -194,6 +194,7 @@ impl NorthboundExporter {
                 "direct".to_string()
             },
             probe_layer: "master".to_string(),
+            extra_attributes: Vec::new(),
         };
 
         Ok(Arc::new(Self {
@@ -213,6 +214,11 @@ impl NorthboundExporter {
             notify_immediate: Arc::new(Notify::new()),
             metrics: NorthboundMetrics::default(),
         }))
+    }
+
+    /// Returns the OTLP `ResourceMeta` stamped onto northbound exports.
+    pub fn resource_meta(&self) -> &ResourceMeta {
+        &self.meta
     }
 
     /// Enqueues Protected events (Incidents, Critical, promoted subgraphs, 5001/5020, watchdog alerts).
@@ -410,6 +416,17 @@ impl NorthboundExporter {
         }
 
         Ok(exported_total)
+    }
+
+    /// Sends a hop-local data-plane keepalive directly to remote OTLP northbound
+    /// (`otlp-http` / `otlp-grpc`) without touching `protected_mem` or `xdr-spool`.
+    pub async fn send_keepalive_direct(&self, ev: pb::AgentEvent) -> Result<(), String> {
+        match &self.target {
+            ExportTarget::OtlpGrpc { .. } | ExportTarget::OtlpHttp { .. } => {
+                self.send_batch(&[ev]).await
+            }
+            ExportTarget::Jsonl { .. } => Ok(()),
+        }
     }
 
     /// Background exporter loop driven by `flush_interval` OR immediate `Critical`/`watchdog` notifications.
@@ -1008,6 +1025,128 @@ mod tests {
                 "northbound JSONL sink must refuse writing through a symlink"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_keepalive_direct_bypasses_spool_and_ships_otlp_resource_and_interval() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("xdr-nb-ka-{}", uuid::Uuid::new_v4()));
+
+        // 1. Unreachable OTLP HTTP target MUST fail cleanly without writing to xdr-spool.
+        let unreachable = NorthboundExporter::open(
+            "zone-a-01",
+            &dir.join("unreach"),
+            &NorthboundConfig {
+                sink: "otlp-http".into(),
+                endpoint: Some("http://127.0.0.1:1".into()),
+                spool_limit_bytes: 4 * 1024 * 1024,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let ka_err = crate::cascade::build_master_data_keepalive("zone-a-01", 60, 13);
+        assert!(unreachable.send_keepalive_direct(ka_err).await.is_err());
+        let snap = unreachable.metrics_snapshot().await;
+        assert_eq!(snap.spool_batches, 0);
+        assert_eq!(snap.protected_spooled, 0);
+
+        // 2. Reachable OTLP HTTP target receives canonical xdr-master Resource & keepalive attributes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let headers = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len: usize = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap();
+            while buf.len() < header_end + content_len {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            buf[header_end..header_end + content_len].to_vec()
+        });
+
+        let live = NorthboundExporter::open(
+            "zone-a-01",
+            &dir.join("live"),
+            &NorthboundConfig {
+                sink: "otlp-http".into(),
+                endpoint: Some(format!("http://{addr}/api/v1/lm/external/otlp/v1/logs")),
+                spool_limit_bytes: 4 * 1024 * 1024,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let ka_ev = crate::cascade::build_master_data_keepalive("zone-a-01", 60, 13);
+        live.send_keepalive_direct(ka_ev).await.unwrap();
+
+        let body = captured.await.unwrap();
+        let otel_req =
+            xdr_proto::pb::otel::collector::logs::v1::ExportLogsServiceRequest::decode(
+                body.as_slice(),
+            )
+            .expect("valid OTLP protobuf");
+        let rl = &otel_req.resource_logs[0];
+        let res_attrs = &rl.resource.as_ref().unwrap().attributes;
+        let find_attr = |attrs: &[xdr_proto::pb::otel::common::v1::KeyValue],
+                         key: &str|
+         -> Option<String> {
+            attrs.iter().find(|kv| kv.key == key).and_then(|kv| {
+                match kv.value.as_ref()?.value.as_ref()? {
+                    xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => {
+                        Some(s.clone())
+                    }
+                    _ => None,
+                }
+            })
+        };
+        assert_eq!(find_attr(res_attrs, "service.name").as_deref(), Some("xdr-master"));
+        assert_eq!(find_attr(res_attrs, "xdr.agent.id").as_deref(), Some("zone-a-01"));
+        assert_eq!(find_attr(res_attrs, "xdr.probe_layer").as_deref(), Some("master"));
+
+        let lr = &rl.scope_logs[0].log_records[0];
+        assert_eq!(find_attr(&lr.attributes, "xdr.keepalive").as_deref(), Some("true"));
+        assert_eq!(find_attr(&lr.attributes, "xdr.event_kind").as_deref(), Some("keepalive"));
+        assert_eq!(
+            find_attr(&lr.attributes, "xdr.keepalive_interval_secs").as_deref(),
+            Some("60")
+        );
+        assert_eq!(find_attr(&lr.attributes, "xdr.subtree_count").as_deref(), Some("13"));
+        let body_str = match lr.body.as_ref().unwrap().value.as_ref().unwrap() {
+            xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => s.as_str(),
+            _ => panic!("expected string body"),
+        };
+        let body_json: serde_json::Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(body_json["keepalive"], serde_json::json!(true));
+        assert_eq!(body_json["keepalive_interval_secs"], serde_json::json!(60));
+        assert_eq!(body_json["subtree_count"], serde_json::json!(13));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

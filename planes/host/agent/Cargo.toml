@@ -28,7 +28,6 @@ xdr-safepath = { workspace = true }
 xdr-spool = { workspace = true }
 # 纯 Rust 压缩与密码学运行时栈（免外部 OpenSSL / zlib C 依赖）
 flate2 = { workspace = true }
-gethostname = { workspace = true }
 http = { workspace = true }
 if-addrs = { workspace = true }
 libc = { workspace = true }

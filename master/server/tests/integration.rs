@@ -359,6 +359,7 @@ async fn four_tier_cascade_watchdog_dispatch_receipt_reconciliation_and_lifecycl
         service_version: "0.1.0".into(),
         upstream_mode: "master".into(),
         probe_layer: "host".into(),
+        extra_attributes: Vec::new(),
     };
     logs_b
         .export(events_to_otlp_request(&meta_a, &[ka_ev]))
@@ -862,6 +863,7 @@ async fn four_conduits_mtls_bomb_backpressure_and_artifact_race() {
         service_version: "0.1.0".into(),
         upstream_mode: "master".into(),
         probe_layer: "host".into(),
+        extra_attributes: Vec::new(),
     };
     let spoof_otlp = http_a
         .post_bytes(
@@ -965,6 +967,7 @@ async fn four_conduits_mtls_bomb_backpressure_and_artifact_race() {
         service_version: "0.1.0".into(),
         upstream_mode: "master".into(),
         probe_layer: "host".into(),
+        extra_attributes: Vec::new(),
     };
     // Fill normal queue to exactly 8 (80% of 10)
     let low_batch_8: Vec<pb::AgentEvent> = (0..8)
@@ -1414,6 +1417,7 @@ async fn correlator_snat_ndr_rasp_late_spool_noise_folding_and_spool_recovery() 
             service_version: "0.1.0".into(),
             upstream_mode: "master".into(),
             probe_layer: "host".into(),
+            extra_attributes: Vec::new(),
         };
         let events: Vec<pb::AgentEvent> = (0..100)
             .map(|j| pb::AgentEvent {
@@ -1443,6 +1447,7 @@ async fn correlator_snat_ndr_rasp_late_spool_noise_folding_and_spool_recovery() 
         service_version: "0.1.0".into(),
         upstream_mode: "master".into(),
         probe_layer: "host".into(),
+        extra_attributes: Vec::new(),
     };
     let b_events = vec![
         pb::AgentEvent {
@@ -1520,6 +1525,7 @@ async fn correlator_snat_ndr_rasp_late_spool_noise_folding_and_spool_recovery() 
         service_version: "0.1.0".into(),
         upstream_mode: "master".into(),
         probe_layer: "network".into(),
+        extra_attributes: Vec::new(),
     };
     logs.export(events_to_otlp_request(
         &meta_ndr,
@@ -1547,6 +1553,7 @@ async fn correlator_snat_ndr_rasp_late_spool_noise_folding_and_spool_recovery() 
         service_version: "0.1.0".into(),
         upstream_mode: "master".into(),
         probe_layer: "application".into(),
+        extra_attributes: Vec::new(),
     };
     logs.export(events_to_otlp_request(
         &meta_rasp,
@@ -1573,6 +1580,7 @@ async fn correlator_snat_ndr_rasp_late_spool_noise_folding_and_spool_recovery() 
         service_version: "0.1.0".into(),
         upstream_mode: "master".into(),
         probe_layer: "host".into(),
+        extra_attributes: Vec::new(),
     };
     let mut a_attrs = HashMap::new();
     a_attrs.insert("xdr.nat_community_id".into(), wire_cid.clone());

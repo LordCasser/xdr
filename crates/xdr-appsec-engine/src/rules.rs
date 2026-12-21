@@ -123,6 +123,10 @@ impl CompiledAppPolicy {
     }
 
     /// Evaluates enabled entry-point virtual patches (`Path`, `Query`, `Header`, `Param`).
+    ///
+    /// Cheap structural targets (`Path`, then `Query`) are evaluated before potentially large
+    /// `Header` and `Param` collections so benign header/param padding cannot starve structural
+    /// virtual patches, while still preserving deterministic rule priority order.
     pub(crate) fn match_entry_patches(
         &self,
         req: &RequestContext,
@@ -132,61 +136,123 @@ impl CompiledAppPolicy {
             return Ok(None);
         }
 
-        for patch in &self.patches {
+        let mut eligible: Vec<usize> = Vec::with_capacity(self.patches.len());
+        for (idx, patch) in self.patches.iter().enumerate() {
             fuel.consume(2)?;
-            if !scope_matches(&patch.rule, Some(req)) {
-                continue;
+            if scope_matches(&patch.rule, Some(req)) {
+                eligible.push(idx);
             }
+        }
+        if eligible.is_empty() {
+            return Ok(None);
+        }
+
+        // Highest-priority confirmed match found so far: `(position_in_eligible, PatchMatch)`.
+        // Once a match is found at `pos`, only strictly earlier rules (`eligible[..pos]`) can
+        // take precedence, and any subsequent `BudgetExceeded` returns `best` instead of failing open.
+        let mut best: Option<(usize, PatchMatch)> = None;
+
+        // Phase 1: `Path` / `Route` targets across eligible rules.
+        if !req.path.is_empty() || !req.route.is_empty() {
+            for (pos, &idx) in eligible.iter().enumerate() {
+                let patch = &self.patches[idx];
+                if !patch.targets_entry(PatchTarget::Path) {
+                    continue;
+                }
+                if !req.path.is_empty() && patch.matches_text(&req.path, fuel)? {
+                    best = Some((pos, patch.to_match("path", &req.path)));
+                    break;
+                }
+                if !req.route.is_empty()
+                    && req.route != req.path
+                    && patch.matches_text(&req.route, fuel)?
+                {
+                    best = Some((pos, patch.to_match("route", &req.route)));
+                    break;
+                }
+            }
+        }
+        if let Some((0, m)) = best {
+            return Ok(Some(m));
+        }
+
+        // Phase 2: `Query` targets across rules strictly higher priority than `best`.
+        let query_limit = best.as_ref().map_or(eligible.len(), |(pos, _)| *pos);
+        if !req.query.is_empty() && query_limit > 0 {
+            for (pos, &idx) in eligible[..query_limit].iter().enumerate() {
+                let patch = &self.patches[idx];
+                if !patch.targets_entry(PatchTarget::Query) {
+                    continue;
+                }
+                match patch.matches_text(&req.query, fuel) {
+                    Ok(true) => {
+                        best = Some((pos, patch.to_match("query", &req.query)));
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(BudgetExceeded) => {
+                        return match best {
+                            Some((_, m)) => Ok(Some(m)),
+                            None => Err(BudgetExceeded),
+                        };
+                    }
+                }
+            }
+        }
+        if let Some((0, m)) = best {
+            return Ok(Some(m));
+        }
+
+        // Phase 3: `Header` and `Param` collections across rules strictly higher priority than `best`.
+        let body_limit = best.as_ref().map_or(eligible.len(), |(pos, _)| *pos);
+        for &idx in &eligible[..body_limit] {
+            let patch = &self.patches[idx];
             let targets: &[PatchTarget] = if patch.rule.targets.is_empty() {
-                &[
-                    PatchTarget::Path,
-                    PatchTarget::Query,
-                    PatchTarget::Header,
-                    PatchTarget::Param,
-                ]
+                &[PatchTarget::Header, PatchTarget::Param]
             } else {
                 &patch.rule.targets
             };
 
             for &target in targets {
                 match target {
-                    PatchTarget::Path => {
-                        if !req.path.is_empty() && patch.matches_text(&req.path, fuel)? {
-                            return Ok(Some(patch.to_match("path", &req.path)));
-                        }
-                        if !req.route.is_empty()
-                            && req.route != req.path
-                            && patch.matches_text(&req.route, fuel)?
-                        {
-                            return Ok(Some(patch.to_match("route", &req.route)));
-                        }
-                    }
-                    PatchTarget::Query => {
-                        if !req.query.is_empty() && patch.matches_text(&req.query, fuel)? {
-                            return Ok(Some(patch.to_match("query", &req.query)));
-                        }
-                    }
                     PatchTarget::Header => {
                         for (k, v) in &req.headers {
                             let combined = format!("{k}: {v}");
-                            if patch.matches_text(&combined, fuel)? {
-                                return Ok(Some(patch.to_match("header", &combined)));
+                            match patch.matches_text(&combined, fuel) {
+                                Ok(true) => return Ok(Some(patch.to_match("header", &combined))),
+                                Ok(false) => {}
+                                Err(BudgetExceeded) => {
+                                    return match best {
+                                        Some((_, m)) => Ok(Some(m)),
+                                        None => Err(BudgetExceeded),
+                                    };
+                                }
                             }
                         }
                     }
                     PatchTarget::Param => {
                         for p in &req.param_values {
-                            if !p.is_empty() && patch.matches_text(p, fuel)? {
-                                return Ok(Some(patch.to_match("param", p)));
+                            if p.is_empty() {
+                                continue;
+                            }
+                            match patch.matches_text(p, fuel) {
+                                Ok(true) => return Ok(Some(patch.to_match("param", p))),
+                                Ok(false) => {}
+                                Err(BudgetExceeded) => {
+                                    return match best {
+                                        Some((_, m)) => Ok(Some(m)),
+                                        None => Err(BudgetExceeded),
+                                    };
+                                }
                             }
                         }
                     }
-                    PatchTarget::SinkTarget => {}
+                    PatchTarget::Path | PatchTarget::Query | PatchTarget::SinkTarget => {}
                 }
             }
         }
 
-        Ok(None)
+        Ok(best.map(|(_, m)| m))
     }
 
     /// Evaluates enabled sink-target virtual patches (`PatchTarget::SinkTarget`).
@@ -346,6 +412,11 @@ impl CompiledAppPolicy {
 }
 
 impl CompiledPatch {
+    #[inline]
+    fn targets_entry(&self, target: PatchTarget) -> bool {
+        self.rule.targets.is_empty() || self.rule.targets.contains(&target)
+    }
+
     fn matches_text(&self, text: &str, fuel: &mut Fuel) -> Result<bool, BudgetExceeded> {
         fuel.consume_usize(text.len().max(1))?;
 

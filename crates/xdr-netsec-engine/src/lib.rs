@@ -24,12 +24,12 @@ pub use carver::{
 };
 pub use community_id::{
     DEFAULT_COMMUNITY_ID_SEED, IP_PROTO_ICMP, IP_PROTO_ICMPV6, IP_PROTO_SCTP, IP_PROTO_TCP,
-    IP_PROTO_UDP, community_id_v1, community_id_v1_icmp, community_id_v1_ip,
+    IP_PROTO_UDP, canonicalize_ip, community_id_v1, community_id_v1_icmp, community_id_v1_ip,
 };
 pub use encrypted_radar::{
     CROSS_FLOW_WINDOW_NS, CrossFlowBeaconTracker, HYPERVISION_WINDOW_NS, HyperVisionAlert,
     HyperVisionConfig, HyperVisionGraph, MAX_CROSS_FLOW_TUPLES, WHISPER_WINDOW_SIZE,
-    WhisperBeaconAlert, WhisperTracker,
+    WhisperBeaconAlert, WhisperTracker, is_excluded_infra_beacon_port, is_internal_or_special_ip,
 };
 pub use frame::{
     DEFRAG_TTL_NS, DefragOutcome, FrameError, FrameView, IpDefragAlert, IpDefragPool,
@@ -43,9 +43,10 @@ pub use matcher::{
     MAX_RULE_DFA_BYTES, RuleEvalOutcome, RuleMatch, ThreatIntelDb, execute_bytecode,
 };
 pub use policy::{
-    BinOp, DEFAULT_MAX_TOTAL_CARVE_BYTES, DpiRule, FieldMatchOp, FieldPredicate, MAX_POLICY_RULES,
-    MAX_SLICE_EQ_BYTES, MAX_THREAT_INTEL_ENTRIES, NetSecPolicy, PassiveMode, PolicyError,
-    ThreatIntelBundle, parse_ti_csv, parse_ti_stix21_json, parse_ti_text,
+    BinOp, DEFAULT_MAX_TOTAL_CARVE_BYTES, DpiRule, FieldMatchOp, FieldPredicate,
+    MAX_BEACON_EXCLUDE_ENDPOINTS, MAX_POLICY_RULES, MAX_SLICE_EQ_BYTES, MAX_THREAT_INTEL_ENTRIES,
+    NetSecPolicy, PassiveMode, PolicyError, ThreatIntelBundle, parse_beacon_exclude_endpoint,
+    parse_ti_csv, parse_ti_stix21_json, parse_ti_text,
 };
 pub use protocols::discovery::{
     AssetClaim, AssetFact, AssetFactSource, AssetRegistry, SshKexTracker, contains_ssh_newkeys,
@@ -197,8 +198,9 @@ struct L7SessionState {
     sniff_s2c_buf: Vec<u8>,
     sniff_c2s_done: bool,
     sniff_s2c_done: bool,
-    // HyperVision outcome deduplication (R-L4-C11).
+    // HyperVision / CrossFlow outcome deduplication (R-L4-C11).
     hypervision_recorded: bool,
+    cross_flow_beacon_counted: bool,
     // Extracted metadata.
     tls_sni: Option<String>,
     tls_ja4: Option<String>,
@@ -842,7 +844,6 @@ impl NetSecWorker {
         } else {
             dir
         };
-        let is_new_connection = is_new_session || reused_session;
 
         // 1. Threat Intelligence IP / CIDR check (once per session incarnation).
         let need_ti_ip = self
@@ -883,36 +884,6 @@ impl NetSecWorker {
         //    and excludes plaintext/infra ports and plaintext UDP protocols.
         match transport {
             TransportHeader::Tcp(tcp) => {
-                if is_new_connection
-                    && effective_dir == FlowDirection::ClientToServer
-                    && let Some(alert) = self
-                        .cross_flow_beacon
-                        .observe_new_connection_with_allowlist(
-                            frame.src_ip,
-                            frame.dst_ip,
-                            dst_port,
-                            ts_ns,
-                            &self.compiled.hypervision_allowlist,
-                        )
-                {
-                    self.push_finding(
-                        &mut out,
-                        "builtin.encrypted.whisper_cross_flow_beacon",
-                        "Whisper Cross-Flow Periodic Encrypted Beacon Detected",
-                        "IOA-NET-ENC-02",
-                        4,
-                        &cid,
-                        frame.src_ip,
-                        frame.dst_ip,
-                        src_port,
-                        dst_port,
-                        frame.ip_proto,
-                        AppProtocol::Unknown,
-                        alert.detail,
-                        format!("mean_iat_ms={:.1}", alert.mean_iat_ms),
-                        ts_ns,
-                    );
-                }
                 self.process_tcp_packet(
                     flow_key,
                     &cid,
@@ -941,46 +912,6 @@ impl NetSecWorker {
                     ts_ns,
                     &mut out,
                 );
-                if is_new_connection && effective_dir == FlowDirection::ClientToServer {
-                    let proto_now = self
-                        .sessions
-                        .get_mut(&flow_key)
-                        .map_or(AppProtocol::Unknown, |s| s.l7.protocol);
-                    if matches!(
-                        proto_now,
-                        AppProtocol::Quic
-                            | AppProtocol::Tls
-                            | AppProtocol::Ssh
-                            | AppProtocol::Unknown
-                    ) && let Some(alert) = self
-                        .cross_flow_beacon
-                        .observe_new_connection_with_allowlist(
-                            frame.src_ip,
-                            frame.dst_ip,
-                            dst_port,
-                            ts_ns,
-                            &self.compiled.hypervision_allowlist,
-                        )
-                    {
-                        self.push_finding(
-                            &mut out,
-                            "builtin.encrypted.whisper_cross_flow_beacon",
-                            "Whisper Cross-Flow Periodic Encrypted Beacon Detected",
-                            "IOA-NET-ENC-02",
-                            4,
-                            &cid,
-                            frame.src_ip,
-                            frame.dst_ip,
-                            src_port,
-                            dst_port,
-                            frame.ip_proto,
-                            proto_now,
-                            alert.detail,
-                            format!("mean_iat_ms={:.1}", alert.mean_iat_ms),
-                            ts_ns,
-                        );
-                    }
-                }
             }
             TransportHeader::Icmp { .. }
             | TransportHeader::IcmpV6 { .. }
@@ -1430,15 +1361,12 @@ impl NetSecWorker {
             }
         }
 
+        self.maybe_record_cross_flow_beacon(flow_key, cid, IP_PROTO_TCP, ts_ns, out);
         let proto_after = self
             .sessions
             .get_mut(&flow_key)
             .map_or(AppProtocol::Unknown, |s| s.l7.protocol);
-        if matches!(
-            proto_after,
-            AppProtocol::Tls | AppProtocol::Ssh | AppProtocol::Unknown
-        ) && !payload.is_empty()
-        {
+        if matches!(proto_after, AppProtocol::Tls | AppProtocol::Ssh) && !payload.is_empty() {
             self.observe_whisper(
                 flow_key,
                 cid,
@@ -1678,6 +1606,7 @@ impl NetSecWorker {
             );
         }
 
+        self.maybe_record_cross_flow_beacon(flow_key, cid, IP_PROTO_UDP, ts_ns, out);
         let proto_after = self
             .sessions
             .get_mut(&flow_key)
@@ -2463,6 +2392,67 @@ impl NetSecWorker {
         eval.fuel_exhausted
     }
 
+    fn maybe_record_cross_flow_beacon(
+        &mut self,
+        flow_key: FlowKey,
+        cid: &str,
+        ip_proto: u8,
+        ts_ns: u64,
+        out: &mut WorkerOutput,
+    ) {
+        let beacon_conn = if let Some(s) = self.sessions.get_mut(&flow_key) {
+            if matches!(
+                s.l7.protocol,
+                AppProtocol::Tls | AppProtocol::Ssh | AppProtocol::Quic
+            ) && !s.l7.cross_flow_beacon_counted
+            {
+                s.l7.cross_flow_beacon_counted = true;
+                Some((
+                    s.client_ip,
+                    s.server_ip,
+                    s.client_port,
+                    s.server_port,
+                    s.first_seen_ns,
+                    s.l7.protocol,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((c_ip, s_ip, c_port, s_port, first_ts, proto)) = beacon_conn
+            && let Some(alert) = self
+                .cross_flow_beacon
+                .observe_new_connection_with_exclusions(
+                    c_ip,
+                    s_ip,
+                    s_port,
+                    first_ts,
+                    &self.compiled.hypervision_allowlist,
+                    &self.compiled.beacon_exclude_endpoints,
+                )
+        {
+            self.push_finding(
+                out,
+                "builtin.encrypted.whisper_cross_flow_beacon",
+                "Whisper Cross-Flow Periodic Encrypted Beacon Detected",
+                "IOA-NET-ENC-02",
+                4,
+                cid,
+                c_ip,
+                s_ip,
+                c_port,
+                s_port,
+                ip_proto,
+                proto,
+                alert.detail,
+                format!("mean_iat_ms={:.1}", alert.mean_iat_ms),
+                ts_ns,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn observe_whisper(
         &mut self,
@@ -2478,15 +2468,27 @@ impl NetSecWorker {
         ts_ns: u64,
         out: &mut WorkerOutput,
     ) {
+        let Some((client_ip, server_ip, server_port, proto)) = self
+            .sessions
+            .get_mut(&flow_key)
+            .map(|s| (s.client_ip, s.server_ip, s.server_port, s.l7.protocol))
+        else {
+            return;
+        };
+        if self.compiled.hypervision_allowlist.contains(client_ip)
+            || self.compiled.hypervision_allowlist.contains(server_ip)
+            || is_excluded_infra_beacon_port(server_port)
+            || self
+                .compiled
+                .is_beacon_endpoint_excluded(server_ip, server_port)
+        {
+            return;
+        }
         let min_pkts = self.compiled.policy.whisper_min_packets;
         if let Some(alert) = self
             .whisper
             .observe(flow_key, pkt_len, dir, ts_ns, min_pkts)
         {
-            let proto = self
-                .sessions
-                .get_mut(&flow_key)
-                .map_or(AppProtocol::Unknown, |s| s.l7.protocol);
             self.push_finding(
                 out,
                 "builtin.encrypted.whisper_beacon",
@@ -3065,6 +3067,34 @@ mod integration_tests {
     use flate2::write::GzEncoder;
     use sha2::{Digest, Sha256};
     use std::io::Write;
+
+    fn mk_eth_ipv6(
+        src: std::net::Ipv6Addr,
+        dst: std::net::Ipv6Addr,
+        proto: u8,
+        l4: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = vec![0u8; 14 + 40];
+        pkt[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        pkt[14] = 0x60;
+        pkt[18..20].copy_from_slice(&(l4.len() as u16).to_be_bytes());
+        pkt[20] = proto;
+        pkt[21] = 64;
+        pkt[22..38].copy_from_slice(&src.octets());
+        pkt[38..54].copy_from_slice(&dst.octets());
+        let mut l4_buf = l4.to_vec();
+        if proto == IP_PROTO_TCP && l4_buf.len() >= 20 {
+            let csum = compute_l4_checksum(IpAddr::V6(src), IpAddr::V6(dst), IP_PROTO_TCP, &l4_buf);
+            l4_buf[16..18].copy_from_slice(&csum.to_be_bytes());
+        } else if proto == IP_PROTO_UDP && l4_buf.len() >= 8 {
+            let raw_csum =
+                compute_l4_checksum(IpAddr::V6(src), IpAddr::V6(dst), IP_PROTO_UDP, &l4_buf);
+            let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
+            l4_buf[6..8].copy_from_slice(&csum.to_be_bytes());
+        }
+        pkt.extend_from_slice(&l4_buf);
+        pkt
+    }
 
     fn mk_eth_ipv4(
         src: [u8; 4],
@@ -3934,6 +3964,629 @@ mod integration_tests {
             hv_alerted = true;
         }
         assert!(hv_alerted);
+    }
+
+    #[test]
+    fn encrypted_beacons_detect_8443_east_west_src_port_8080_and_honor_exact_endpoint_exclusions() {
+        use std::net::Ipv6Addr;
+
+        let tls_ch = wrap_tls_record(
+            0x16,
+            &build_test_client_hello_handshake(
+                "updates.c2.example",
+                "h2",
+                &[0x1301],
+                &[(0x002b, vec![2, 0x03, 0x04])],
+            ),
+        );
+        let tls_sh = build_server_hello_record(0x1301);
+
+        // 1. Plaintext bare TCP SYN never triggers IOA-NET-ENC-02; external :8443 TLS C2 DOES trigger.
+        {
+            let policy = NetSecPolicy {
+                mode: PassiveMode::Alerting,
+                ..NetSecPolicy::default()
+            };
+            let mut worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(policy).expect("compile"),
+            ));
+            let pod_ip = [10, 42, 0, 9];
+            let ext_c2 = [198, 51, 100, 77];
+
+            let mut ts = 1_000_000_000u64;
+            for i in 0..10u16 {
+                let plain_out = worker.process_packet(
+                    ts,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        pod_ip,
+                        ext_c2,
+                        IP_PROTO_TCP,
+                        10 + i,
+                        0,
+                        &mk_tcp(45000 + i, 9000, 500, 0, 0x02, b""),
+                    ),
+                );
+                assert!(
+                    !plain_out
+                        .findings
+                        .iter()
+                        .any(|f| f.ioa_id == "IOA-NET-ENC-02"),
+                    "plaintext bare SYN must not trigger IOA-NET-ENC-02"
+                );
+                ts += 60_000_000_000;
+            }
+
+            let mut ext_8443_alerted = false;
+            let mut t_8443 = 1_000_000_000_000u64;
+            for i in 0..8u16 {
+                let sport = 52000 + i;
+                let _ = worker.process_packet(
+                    t_8443,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        pod_ip,
+                        ext_c2,
+                        IP_PROTO_TCP,
+                        600 + i,
+                        0,
+                        &mk_tcp(sport, 8443, 1000, 0, 0x02, b""),
+                    ),
+                );
+                let out_ch = worker.process_packet(
+                    t_8443 + 2_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        pod_ip,
+                        ext_c2,
+                        IP_PROTO_TCP,
+                        700 + i,
+                        0,
+                        &mk_tcp(sport, 8443, 1001, 2000, 0x18, &tls_ch),
+                    ),
+                );
+                if out_ch.findings.iter().any(|f| f.ioa_id == "IOA-NET-ENC-02") {
+                    ext_8443_alerted = true;
+                }
+                t_8443 += 60_000_000_000;
+            }
+            assert!(
+                ext_8443_alerted,
+                "external :8443 periodic TLS C2 beacon must trigger IOA-NET-ENC-02"
+            );
+        }
+
+        // 2. East-west RFC1918, CGNAT (100.64.0.0/10), and IPv6 ULA periodic TLS beacons on :9443
+        //    MUST ALL trigger IOA-NET-ENC-02 (no blanket internal-IP blinding).
+        for (src, dst, label) in [
+            ([10, 42, 0, 9], [10, 42, 0, 50], "RFC1918"),
+            ([100, 64, 1, 2], [100, 64, 1, 3], "CGNAT"),
+        ] {
+            let mut worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(NetSecPolicy::default()).expect("compile"),
+            ));
+            let mut alerted = false;
+            let mut t = 1_000_000_000u64;
+            for i in 0..8u16 {
+                let sport = 53000 + i;
+                let _ = worker.process_packet(
+                    t,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        src,
+                        dst,
+                        IP_PROTO_TCP,
+                        1 + i,
+                        0,
+                        &mk_tcp(sport, 9443, 1000, 0, 0x02, b""),
+                    ),
+                );
+                let out_ch = worker.process_packet(
+                    t + 2_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        src,
+                        dst,
+                        IP_PROTO_TCP,
+                        100 + i,
+                        0,
+                        &mk_tcp(sport, 9443, 1001, 2000, 0x18, &tls_ch),
+                    ),
+                );
+                if out_ch.findings.iter().any(|f| f.ioa_id == "IOA-NET-ENC-02") {
+                    alerted = true;
+                }
+                t += 60_000_000_000;
+            }
+            assert!(
+                alerted,
+                "{label} east-west :9443 periodic TLS beacon must trigger IOA-NET-ENC-02"
+            );
+        }
+        {
+            let mut worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(NetSecPolicy::default()).expect("compile"),
+            ));
+            let ula_src: Ipv6Addr = "fd00:42::10".parse().expect("ula src");
+            let ula_dst: Ipv6Addr = "fd00:42::20".parse().expect("ula dst");
+            let mut alerted = false;
+            let mut t = 1_000_000_000u64;
+            for i in 0..8u16 {
+                let sport = 54000 + i;
+                let _ = worker.process_packet(
+                    t,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv6(
+                        ula_src,
+                        ula_dst,
+                        IP_PROTO_TCP,
+                        &mk_tcp(sport, 9443, 1000, 0, 0x02, b""),
+                    ),
+                );
+                let out_ch = worker.process_packet(
+                    t + 2_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv6(
+                        ula_src,
+                        ula_dst,
+                        IP_PROTO_TCP,
+                        &mk_tcp(sport, 9443, 1001, 2000, 0x18, &tls_ch),
+                    ),
+                );
+                if out_ch.findings.iter().any(|f| f.ioa_id == "IOA-NET-ENC-02") {
+                    alerted = true;
+                }
+                t += 60_000_000_000;
+            }
+            assert!(
+                alerted,
+                "IPv6 ULA east-west :9443 periodic TLS beacon must trigger IOA-NET-ENC-02"
+            );
+        }
+
+        // 3. Client binding src_port = 8080 to :9443 C2 MUST trigger BOTH IOA-NET-ENC-02
+        //    (cross-flow) AND IOA-NET-ENC-01 (intra-flow Whisper) — zero src_port bypass!
+        {
+            let policy = NetSecPolicy {
+                whisper_min_packets: 16,
+                ..NetSecPolicy::default()
+            };
+            let mut worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(policy).expect("compile"),
+            ));
+            let cli = [10, 42, 0, 9];
+            let c2 = [198, 51, 100, 99];
+
+            // 3a. Cross-flow repeated TLS callbacks reusing src_port=8080 -> :9443.
+            let mut cf_alerted = false;
+            let mut t = 1_000_000_000u64;
+            for i in 0..8u32 {
+                let isn = 10_000 + i * 50_000;
+                let _ = worker.process_packet(
+                    t,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli,
+                        c2,
+                        IP_PROTO_TCP,
+                        (1 + i * 3) as u16,
+                        0,
+                        &mk_tcp(8080, 9443, isn, 0, 0x02, b""),
+                    ),
+                );
+                let out_ch = worker.process_packet(
+                    t + 2_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli,
+                        c2,
+                        IP_PROTO_TCP,
+                        (2 + i * 3) as u16,
+                        0,
+                        &mk_tcp(8080, 9443, isn + 1, 2000, 0x18, &tls_ch),
+                    ),
+                );
+                if out_ch.findings.iter().any(|f| f.ioa_id == "IOA-NET-ENC-02") {
+                    cf_alerted = true;
+                }
+                let _ = worker.process_packet(
+                    t + 4_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli,
+                        c2,
+                        IP_PROTO_TCP,
+                        (3 + i * 3) as u16,
+                        0,
+                        &mk_tcp(8080, 9443, isn + 1 + tls_ch.len() as u32, 2000, 0x11, b""),
+                    ),
+                );
+                t += 60_000_000_000;
+            }
+            assert!(
+                cf_alerted,
+                "client connecting from src_port=8080 to :9443 must trigger IOA-NET-ENC-02"
+            );
+
+            // 3b. Intra-flow Whisper beacon from src_port=8080 -> :9443.
+            let mut w_worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(NetSecPolicy {
+                    whisper_min_packets: 16,
+                    ..NetSecPolicy::default()
+                })
+                .expect("compile"),
+            ));
+            let mut c_seq = 1000u32;
+            let mut s_seq = 5000u32;
+            let mut wt = 1_000_000_000u64;
+            let _ = w_worker.process_packet(
+                wt,
+                LinkType::Ethernet,
+                &mk_eth_ipv4(
+                    cli,
+                    c2,
+                    IP_PROTO_TCP,
+                    1,
+                    0,
+                    &mk_tcp(8080, 9443, c_seq, 0, 0x18, &tls_ch),
+                ),
+            );
+            c_seq += tls_ch.len() as u32;
+            wt += 1_000_000_000;
+            let mut whisper_alerted = false;
+            for (idx, &jit) in [0i64, 40, -50, 60, -30, 50, -40, 30, -55, 20]
+                .iter()
+                .enumerate()
+            {
+                let req = vec![0x17u8; 120 + (idx % 3) * 8];
+                let o1 = w_worker.process_packet(
+                    wt,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli,
+                        c2,
+                        IP_PROTO_TCP,
+                        10 + idx as u16,
+                        0,
+                        &mk_tcp(8080, 9443, c_seq, s_seq, 0x18, &req),
+                    ),
+                );
+                c_seq += req.len() as u32;
+                wt += 15_000_000;
+                let resp = vec![0x17u8; 240 + (idx % 4) * 12];
+                let o2 = w_worker.process_packet(
+                    wt,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        c2,
+                        cli,
+                        IP_PROTO_TCP,
+                        100 + idx as u16,
+                        0,
+                        &mk_tcp(9443, 8080, s_seq, c_seq, 0x18, &resp),
+                    ),
+                );
+                s_seq += resp.len() as u32;
+                if o1
+                    .findings
+                    .iter()
+                    .chain(o2.findings.iter())
+                    .any(|f| f.ioa_id == "IOA-NET-ENC-01")
+                {
+                    whisper_alerted = true;
+                }
+                wt += (1_000 + jit) as u64 * 1_000_000;
+            }
+            assert!(
+                whisper_alerted,
+                "client using src_port=8080 to :9443 must not bypass Whisper IOA-NET-ENC-01"
+            );
+        }
+
+        // 4. beacon_exclude_endpoints = ["10.42.0.1:8444"] suppresses BOTH C2S and S2C packets
+        //    for 10.42.0.1:8444 (including IPv4-mapped IPv6 ::ffff:10.42.0.1) across Whisper &
+        //    CrossFlowBeaconTracker, while 10.42.0.1:8443 and 10.42.0.1:6443 STILL detect beacons!
+        {
+            let policy = NetSecPolicy {
+                whisper_min_packets: 16,
+                beacon_exclude_endpoints: vec!["10.42.0.1:8444".to_string()],
+                ..NetSecPolicy::default()
+            };
+            let mut worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(policy).expect("compile"),
+            ));
+            let cli_v4 = [10, 42, 0, 9];
+            let srv_v4 = [10, 42, 0, 1];
+            let cli_mapped = Ipv4Addr::from(cli_v4).to_ipv6_mapped();
+            let srv_mapped = Ipv4Addr::from(srv_v4).to_ipv6_mapped();
+
+            // 4a. Bidirectional C2S+S2C periodic TLS flow to 10.42.0.1:8444 (IPv4) & ::ffff:10.42.0.1:8444.
+            let mut c_seq = 1000u32;
+            let mut s_seq = 5000u32;
+            let mut wt = 1_000_000_000u64;
+            let _ = worker.process_packet(
+                wt,
+                LinkType::Ethernet,
+                &mk_eth_ipv4(
+                    cli_v4,
+                    srv_v4,
+                    IP_PROTO_TCP,
+                    1,
+                    0,
+                    &mk_tcp(41100, 8444, c_seq, 0, 0x18, &tls_ch),
+                ),
+            );
+            c_seq += tls_ch.len() as u32;
+            let _ = worker.process_packet(
+                wt + 1_000_000,
+                LinkType::Ethernet,
+                &mk_eth_ipv4(
+                    srv_v4,
+                    cli_v4,
+                    IP_PROTO_TCP,
+                    2,
+                    0,
+                    &mk_tcp(8444, 41100, s_seq, c_seq, 0x18, &tls_sh),
+                ),
+            );
+            s_seq += tls_sh.len() as u32;
+            wt += 1_000_000_000;
+
+            let mut m_c_seq = 1000u32;
+            let mut m_s_seq = 5000u32;
+            let _ = worker.process_packet(
+                wt,
+                LinkType::Ethernet,
+                &mk_eth_ipv6(
+                    cli_mapped,
+                    srv_mapped,
+                    IP_PROTO_TCP,
+                    &mk_tcp(41101, 8444, m_c_seq, 0, 0x18, &tls_ch),
+                ),
+            );
+            m_c_seq += tls_ch.len() as u32;
+            let _ = worker.process_packet(
+                wt + 1_000_000,
+                LinkType::Ethernet,
+                &mk_eth_ipv6(
+                    srv_mapped,
+                    cli_mapped,
+                    IP_PROTO_TCP,
+                    &mk_tcp(8444, 41101, m_s_seq, m_c_seq, 0x18, &tls_sh),
+                ),
+            );
+            m_s_seq += tls_sh.len() as u32;
+            wt += 1_000_000_000;
+
+            for (idx, &jit) in [0i64, 40, -50, 60, -30, 50, -40, 30, -55, 20]
+                .iter()
+                .enumerate()
+            {
+                let req = vec![0x17u8; 128 + (idx % 3) * 8];
+                let resp = vec![0x17u8; 256 + (idx % 4) * 16];
+                let o_v4_c2s = worker.process_packet(
+                    wt,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli_v4,
+                        srv_v4,
+                        IP_PROTO_TCP,
+                        20 + idx as u16,
+                        0,
+                        &mk_tcp(41100, 8444, c_seq, s_seq, 0x18, &req),
+                    ),
+                );
+                c_seq += req.len() as u32;
+                let o_v4_s2c = worker.process_packet(
+                    wt + 15_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        srv_v4,
+                        cli_v4,
+                        IP_PROTO_TCP,
+                        120 + idx as u16,
+                        0,
+                        &mk_tcp(8444, 41100, s_seq, c_seq, 0x18, &resp),
+                    ),
+                );
+                s_seq += resp.len() as u32;
+
+                let o_v6_c2s = worker.process_packet(
+                    wt + 20_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv6(
+                        cli_mapped,
+                        srv_mapped,
+                        IP_PROTO_TCP,
+                        &mk_tcp(41101, 8444, m_c_seq, m_s_seq, 0x18, &req),
+                    ),
+                );
+                m_c_seq += req.len() as u32;
+                let o_v6_s2c = worker.process_packet(
+                    wt + 35_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv6(
+                        srv_mapped,
+                        cli_mapped,
+                        IP_PROTO_TCP,
+                        &mk_tcp(8444, 41101, m_s_seq, m_c_seq, 0x18, &resp),
+                    ),
+                );
+                m_s_seq += resp.len() as u32;
+
+                for o in [&o_v4_c2s, &o_v4_s2c, &o_v6_c2s, &o_v6_s2c] {
+                    assert!(
+                        !o.findings
+                            .iter()
+                            .any(|f| f.ioa_id.starts_with("IOA-NET-ENC-")),
+                        "excluded endpoint 10.42.0.1:8444 (C2S & S2C, IPv4 & v4-mapped) must not alert"
+                    );
+                }
+                wt += (1_000 + jit) as u64 * 1_000_000;
+            }
+            // White-box S2C parity check: neither C2S nor S2C packets ever entered WhisperTracker
+            // or CrossFlowBeaconTracker for the excluded endpoint!
+            assert_eq!(
+                worker.whisper.active_flows(),
+                0,
+                "excluded endpoint C2S & S2C packets must not enter WhisperTracker"
+            );
+            assert_eq!(
+                worker.cross_flow_beacon.active_tuples(),
+                0,
+                "excluded endpoint must not enter CrossFlowBeaconTracker"
+            );
+
+            // 4b. Repeated short flows to 10.42.0.1:8444 stay silent; 10.42.0.1:8443 and :6443 ALERT!
+            let mut t_ep = 100_000_000_000u64;
+            for i in 0..8u16 {
+                let sport = 55000 + i;
+                let _ = worker.process_packet(
+                    t_ep,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli_v4,
+                        srv_v4,
+                        IP_PROTO_TCP,
+                        200 + i,
+                        0,
+                        &mk_tcp(sport, 8444, 100, 0, 0x02, b""),
+                    ),
+                );
+                let out_ch = worker.process_packet(
+                    t_ep + 1_000_000,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli_v4,
+                        srv_v4,
+                        IP_PROTO_TCP,
+                        300 + i,
+                        0,
+                        &mk_tcp(sport, 8444, 101, 200, 0x18, &tls_ch),
+                    ),
+                );
+                assert!(
+                    !out_ch
+                        .findings
+                        .iter()
+                        .any(|f| f.ioa_id.starts_with("IOA-NET-ENC-"))
+                );
+                t_ep += 60_000_000_000;
+            }
+            assert_eq!(worker.cross_flow_beacon.active_tuples(), 0);
+
+            for (port_idx, active_port) in [8443u16, 6443].into_iter().enumerate() {
+                let mut alerted = false;
+                let mut t_p = 1_000_000_000_000u64 + (port_idx as u64) * 1_000_000_000_000;
+                for i in 0..8u16 {
+                    let sport = 56000 + (port_idx as u16) * 100 + i;
+                    let _ = worker.process_packet(
+                        t_p,
+                        LinkType::Ethernet,
+                        &mk_eth_ipv4(
+                            cli_v4,
+                            srv_v4,
+                            IP_PROTO_TCP,
+                            400 + i,
+                            0,
+                            &mk_tcp(sport, active_port, 100, 0, 0x02, b""),
+                        ),
+                    );
+                    let out_ch = worker.process_packet(
+                        t_p + 1_000_000,
+                        LinkType::Ethernet,
+                        &mk_eth_ipv4(
+                            cli_v4,
+                            srv_v4,
+                            IP_PROTO_TCP,
+                            500 + i,
+                            0,
+                            &mk_tcp(sport, active_port, 101, 200, 0x18, &tls_ch),
+                        ),
+                    );
+                    if out_ch.findings.iter().any(|f| f.ioa_id == "IOA-NET-ENC-02") {
+                        alerted = true;
+                    }
+                    t_p += 60_000_000_000;
+                }
+                assert!(
+                    alerted,
+                    "10.42.0.1:{active_port} must still trigger IOA-NET-ENC-02 when only :8444 is excluded"
+                );
+            }
+        }
+
+        // 5. UDP QUIC counts ONCE per flow via cross_flow_beacon_counted latch:
+        //    - 8 periodic QUIC packets on ONE 5-tuple must NOT trigger IOA-NET-ENC-02;
+        //    - 8 distinct periodic QUIC flows to :9443 DO trigger IOA-NET-ENC-02.
+        {
+            let ch_quic = build_test_client_hello_handshake(
+                "quic.c2.example",
+                "h3",
+                &[0x1301],
+                &[(0x002b, vec![2, 0x03, 0x04])],
+            );
+            let cli = [10, 42, 0, 9];
+            let c2 = [198, 51, 100, 88];
+
+            let mut single_flow_worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(NetSecPolicy::default()).expect("compile"),
+            ));
+            let mut ts = 1_000_000_000u64;
+            for i in 0..8u32 {
+                let dcid = [0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x03, 0x04];
+                let quic_pkt =
+                    build_protected_quic_initial_packet(QUIC_V1_VERSION, &dcid, i + 1, &ch_quic);
+                let out = single_flow_worker.process_packet(
+                    ts,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli,
+                        c2,
+                        IP_PROTO_UDP,
+                        (1 + i) as u16,
+                        0,
+                        &mk_udp(57000, 9443, &quic_pkt),
+                    ),
+                );
+                assert!(
+                    !out.findings.iter().any(|f| f.ioa_id == "IOA-NET-ENC-02"),
+                    "multiple QUIC packets on a single flow must count only once in CrossFlowBeaconTracker"
+                );
+                ts += 60_000_000_000;
+            }
+
+            let mut multi_flow_worker = NetSecWorker::new(Arc::new(
+                CompiledNetSecPolicy::compile(NetSecPolicy::default()).expect("compile"),
+            ));
+            let mut quic_cf_alerted = false;
+            let mut t_q = 1_000_000_000u64;
+            for i in 0..8u16 {
+                let dcid = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, (i >> 8) as u8, i as u8];
+                let quic_pkt =
+                    build_protected_quic_initial_packet(QUIC_V1_VERSION, &dcid, 1, &ch_quic);
+                let out = multi_flow_worker.process_packet(
+                    t_q,
+                    LinkType::Ethernet,
+                    &mk_eth_ipv4(
+                        cli,
+                        c2,
+                        IP_PROTO_UDP,
+                        100 + i,
+                        0,
+                        &mk_udp(58000 + i, 9443, &quic_pkt),
+                    ),
+                );
+                if out.findings.iter().any(|f| f.ioa_id == "IOA-NET-ENC-02") {
+                    quic_cf_alerted = true;
+                }
+                t_q += 60_000_000_000;
+            }
+            assert!(
+                quic_cf_alerted,
+                "periodic distinct UDP QUIC flows to :9443 must trigger IOA-NET-ENC-02"
+            );
+        }
     }
 
     #[test]

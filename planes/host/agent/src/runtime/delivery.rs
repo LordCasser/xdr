@@ -58,7 +58,11 @@ pub fn state_root() -> PathBuf {
 
 pub fn open(scope_key: &str, health: Arc<crate::health::Health>) -> io::Result<Queue> {
     let root = state_root();
-    let scope = format!("{}\n{}", scope_key, crate::enroll::hostname());
+    let scope = format!(
+        "{}\n{}",
+        scope_key,
+        xdr_proto::resolve_effective_hostname(None)
+    );
     let key = format!("{:x}", Sha256::digest(scope.as_bytes()));
     let limit = match std::env::var("XDR_SPOOL_MAX_BYTES") {
         Ok(value) => value
@@ -840,6 +844,7 @@ mod tests {
             service_version: "0.1.0".into(),
             upstream_mode: "direct".into(),
             probe_layer: "host".into(),
+            extra_attributes: Vec::new(),
         }
     }
 

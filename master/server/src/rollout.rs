@@ -1372,7 +1372,10 @@ pub fn layer_matches_policy_kind(layer: pb::ProbeLayer, policy_kind: &str) -> bo
         ),
         POLICY_KIND_APP => layer == pb::ProbeLayer::Application,
         POLICY_KIND_NETWORK => layer == pb::ProbeLayer::Network,
-        POLICY_KIND_AGENT_CONFIG => layer != pb::ProbeLayer::Master,
+        POLICY_KIND_AGENT_CONFIG => matches!(
+            layer,
+            pb::ProbeLayer::Host | pb::ProbeLayer::Cloud | pb::ProbeLayer::Unspecified
+        ),
         _ => layer != pb::ProbeLayer::Master,
     }
 }
@@ -2114,5 +2117,33 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_config_only_matches_host_layers() {
+        assert!(layer_matches_policy_kind(
+            pb::ProbeLayer::Host,
+            POLICY_KIND_AGENT_CONFIG
+        ));
+        assert!(layer_matches_policy_kind(
+            pb::ProbeLayer::Cloud,
+            POLICY_KIND_AGENT_CONFIG
+        ));
+        assert!(layer_matches_policy_kind(
+            pb::ProbeLayer::Unspecified,
+            POLICY_KIND_AGENT_CONFIG
+        ));
+        assert!(!layer_matches_policy_kind(
+            pb::ProbeLayer::Application,
+            POLICY_KIND_AGENT_CONFIG
+        ));
+        assert!(!layer_matches_policy_kind(
+            pb::ProbeLayer::Network,
+            POLICY_KIND_AGENT_CONFIG
+        ));
+        assert!(!layer_matches_policy_kind(
+            pb::ProbeLayer::Master,
+            POLICY_KIND_AGENT_CONFIG
+        ));
     }
 }

@@ -3,7 +3,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::{self, OpenOptions};
 #[cfg(not(target_arch = "wasm32"))]
@@ -16,12 +16,14 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use xdr_appsec_engine::{
-    AppSecPolicy, DecodedFrame, Engine, EvalResult, FrameKind, OCSF_CLASS_RASP_DETECTION,
-    RequestContext, SinkKind, VerdictAction, VerdictWire, WIRE_MAGIC, decode_frame,
+    AppProtectionMode, AppSecPolicy, DecodedFrame, Engine, EvalResult, FrameKind,
+    OCSF_CLASS_ENTRY_PATCH, OCSF_CLASS_RASP_DETECTION, RequestContext, SinkKind, VerdictAction,
+    VerdictWire, WIRE_MAGIC, decode_frame,
 };
 use xdr_proto::{
-    ControlMode, DsseDoc, POLICY_KIND_APP, ResourceMeta, TrustRotationSummary, TrustState,
-    UpstreamMode, event_to_ocsf_jsonl, pb,
+    ControlMode, DsseDoc, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,
+    MAX_EXTRA_RESOURCE_ATTRS, POLICY_KIND_APP, ResourceMeta, TrustRotationSummary, TrustState,
+    UpstreamMode, event_to_ocsf_jsonl, pb, resolve_effective_hostname, sanitize_extra_attributes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use xdr_proto::{RoleKey, RootTrust};
@@ -136,6 +138,108 @@ pub struct RaspConfig {
     /// Optional idle keepalive interval in seconds (`0` reads `XDR_KEEPALIVE_INTERVAL_SECS`,
     /// defaulting to `1800`s and failing closed on invalid values).
     pub keepalive_interval_secs: u64,
+    /// Structured workload/deployment labels propagated to control-plane registration and OTLP
+    /// `Resource.attributes` (sanitized, max 64 entries, key <= 128B, value <= 512B).
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Structured security/audit event submitted by the protocol gateway plane (`xdr-gateway-guard`)
+/// through the shared 60-second burst deduplication ring and bounded OTLP/JSONL delivery pipeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GatewaySecurityEvent {
+    pub class_uid: u32,
+    pub severity_id: u8,
+    pub activity_name: String,
+    pub rule_id: String,
+    pub action: String,
+    pub message: String,
+    pub dedup_key: String,
+    pub extra_attrs: Vec<(String, String)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedSession {
+    agent_id: String,
+}
+
+fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_ascii_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim().to_string()
+}
+
+fn sanitize_labels(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if out.len() >= MAX_EXTRA_RESOURCE_ATTRS {
+            break;
+        }
+        let clean_k = sanitize_bounded_text(k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
+        if clean_k.is_empty() || out.contains_key(&clean_k) {
+            continue;
+        }
+        let clean_v = sanitize_bounded_text(v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+        out.insert(clean_k, clean_v);
+    }
+    out
+}
+
+fn labels_to_resource_extra_attrs(labels: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    const CANONICAL_ALIASES: &[(&str, &str)] = &[
+        ("k8s.namespace.name", "namespace"),
+        ("k8s.pod.name", "pod_name"),
+        ("k8s.pod.uid", "pod_uid"),
+        ("workload_name", "workload"),
+    ];
+
+    let mut attrs = Vec::with_capacity(labels.len());
+    for &(canonical, alias) in CANONICAL_ALIASES {
+        if let Some(val) = labels.get(canonical).or_else(|| labels.get(alias)) {
+            attrs.push((canonical.to_string(), val.clone()));
+        }
+    }
+    for (k, v) in labels {
+        let is_alias = CANONICAL_ALIASES
+            .iter()
+            .any(|&(canonical, alias)| k == canonical || k == alias);
+        if is_alias {
+            continue;
+        }
+        attrs.push((k.clone(), v.clone()));
+    }
+    sanitize_extra_attributes(&attrs)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_canonical_uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    let mut any_nonzero = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            if b != b'0' {
+                any_nonzero = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    any_nonzero
 }
 
 impl RaspConfig {
@@ -198,6 +302,11 @@ impl ActiveEngine {
         self.inner.load()
     }
 
+    #[inline]
+    fn load_full(&self) -> Arc<Engine> {
+        self.inner.load_full()
+    }
+
     fn store(&self, engine: Arc<Engine>) {
         self.inner.store(engine);
     }
@@ -219,6 +328,11 @@ impl ActiveEngine {
     #[inline]
     fn load(&self) -> Arc<Engine> {
         Arc::clone(&self.inner.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[inline]
+    fn load_full(&self) -> Arc<Engine> {
+        self.load()
     }
 
     fn store(&self, engine: Arc<Engine>) {
@@ -407,6 +521,7 @@ pub struct RaspRuntime {
     service_version: String,
     hostname: String,
     upstream_mode: UpstreamMode,
+    extra_resource_attrs: Vec<(String, String)>,
     engine: ActiveEngine,
     applied_app_policy_version: AtomicU64,
     workload_isolated: AtomicBool,
@@ -417,11 +532,14 @@ pub struct RaspRuntime {
     policy_tampered: AtomicBool,
     dropped_events: AtomicU64,
     last_data_event_ms: AtomicU64,
+    degraded_reason: Mutex<Option<String>>,
     trust_state: Mutex<Option<TrustState>>,
     policy_apply_lock: Mutex<()>,
     dedup: Mutex<DedupRing>,
     outbox: Mutex<VecDeque<pb::AgentEvent>>,
     dump_store: Mutex<DumpStore>,
+    #[cfg(feature = "transport")]
+    receipts: Mutex<Option<xdr_spool::Receipts>>,
     #[cfg(feature = "transport")]
     transport: Mutex<Option<crate::transport::TransportHandle>>,
 }
@@ -442,7 +560,7 @@ impl RaspRuntime {
 
     /// Constructs a new [`RaspRuntime`], performing strict config validation, boot-time persisted
     /// DSSE re-verification (when `state_dir` is set), and optional background transport startup.
-    pub fn new(cfg: RaspConfig) -> Result<Arc<Self>, String> {
+    pub fn new(mut cfg: RaspConfig) -> Result<Arc<Self>, String> {
         let _data_sink = cfg.resolved_data_sink()?;
         let _control_mode = cfg.resolved_control_mode()?;
         let upstream_mode = cfg.resolved_upstream_mode()?;
@@ -450,9 +568,20 @@ impl RaspRuntime {
         if cfg.keepalive_interval_secs > 0 {
             xdr_proto::parse_keepalive_interval_secs(&cfg.keepalive_interval_secs.to_string())?;
         }
+        cfg.labels = sanitize_labels(&cfg.labels);
+        let extra_resource_attrs = labels_to_resource_extra_attrs(&cfg.labels);
+
+        let trust_state = load_initial_trust_state(&cfg)?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let persisted_agent_id = load_persisted_session_agent_id(&cfg)?;
+        #[cfg(target_arch = "wasm32")]
+        let persisted_agent_id: Option<String> = None;
 
         let agent_id = if !cfg.agent_id.trim().is_empty() {
             cfg.agent_id.trim().to_string()
+        } else if let Some(persisted) = persisted_agent_id {
+            persisted
         } else {
             default_agent_id()
         };
@@ -466,13 +595,20 @@ impl RaspRuntime {
         } else {
             env!("CARGO_PKG_VERSION").to_string()
         };
-        let hostname = if !cfg.hostname.trim().is_empty() {
-            cfg.hostname.trim().to_string()
-        } else {
-            detect_hostname()
-        };
+        let hostname_override = (!cfg.hostname.trim().is_empty()).then_some(cfg.hostname.as_str());
+        let hostname = resolve_effective_hostname(hostname_override);
 
-        let trust_state = load_initial_trust_state(&cfg)?;
+        #[cfg(feature = "transport")]
+        let receipts = if !cfg.state_dir.trim().is_empty() {
+            let state_path = Path::new(cfg.state_dir.trim());
+            crate::dump_store::ensure_dir_0700(state_path)?;
+            let receipts_dir = state_path.join("receipts");
+            let store = xdr_spool::Receipts::open(&receipts_dir)
+                .map_err(|e| format!("打开持久化回执目录 {} 失败：{e}", receipts_dir.display()))?;
+            Some(store)
+        } else {
+            None
+        };
 
         let initial_policy =
             if cfg.allow_unsigned_local_policy && !cfg.initial_policy_json.trim().is_empty() {
@@ -496,6 +632,7 @@ impl RaspRuntime {
             service_version,
             hostname,
             upstream_mode,
+            extra_resource_attrs,
             engine: ActiveEngine::new(engine),
             applied_app_policy_version: AtomicU64::new(0),
             workload_isolated: AtomicBool::new(false),
@@ -506,11 +643,14 @@ impl RaspRuntime {
             policy_tampered: AtomicBool::new(false),
             dropped_events: AtomicU64::new(0),
             last_data_event_ms: AtomicU64::new(now_unix_ms()),
+            degraded_reason: Mutex::new(None),
             trust_state: Mutex::new(trust_state),
             policy_apply_lock: Mutex::new(()),
             dedup: Mutex::new(DedupRing::default()),
             outbox: Mutex::new(VecDeque::with_capacity(64)),
             dump_store: Mutex::new(dump_store),
+            #[cfg(feature = "transport")]
+            receipts: Mutex::new(receipts),
             #[cfg(feature = "transport")]
             transport: Mutex::new(None),
         });
@@ -547,12 +687,207 @@ impl RaspRuntime {
             .clone()
     }
 
-    /// Updates `agent_id` (e.g. after control-plane enrollment).
+    /// Updates `agent_id` (e.g. after control-plane enrollment) and atomically persists canonical
+    /// UUID identities to `<state_dir>/session.json` when `state_dir` is configured.
     pub fn set_agent_id(&self, new_id: &str) {
         let trimmed = new_id.trim();
         if !trimmed.is_empty() {
             *self.agent_id.write().unwrap_or_else(|e| e.into_inner()) = trimmed.to_string();
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.cfg.state_dir.trim().is_empty() && is_canonical_uuid(trimmed) {
+                let _ = self.persist_session_agent_id(trimmed);
+            }
         }
+    }
+
+    /// Sets a sanitized runtime degraded reason reported via `health_json()` (`"healthState":
+    /// "degraded"`, `"degradeReason": "<reason>"`). Empty/whitespace-only input clears the reason.
+    pub fn set_degraded_reason(&self, reason: impl Into<String>) {
+        let clean = sanitize_bounded_text(&reason.into(), MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+        let mut guard = self
+            .degraded_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = (!clean.is_empty()).then_some(clean);
+    }
+
+    /// Clears any custom runtime degraded reason previously set by [`Self::set_degraded_reason`].
+    pub fn clear_degraded_reason(&self) {
+        *self
+            .degraded_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Returns the currently active custom degraded reason, if set.
+    pub fn degraded_reason(&self) -> Option<String> {
+        self.degraded_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Returns a lock-free snapshot of the currently active compiled [`Engine`].
+    pub fn engine_snapshot(&self) -> Arc<Engine> {
+        self.engine.load_full()
+    }
+
+    /// Returns a cloned snapshot of the currently active normalized [`AppSecPolicy`].
+    pub fn policy_snapshot(&self) -> AppSecPolicy {
+        self.engine.load().policy().clone()
+    }
+
+    /// Returns the active [`AppProtectionMode`] enum (`ObserveOnly` / `Compatible` / `Enforcing`).
+    pub fn protection_mode(&self) -> AppProtectionMode {
+        self.engine.load().policy().mode
+    }
+
+    /// Increments the fuel-budget fail-open counter (for direct [`Self::engine_snapshot`] callers).
+    pub fn record_budget_exceeded(&self) {
+        self.budget_exceeded_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a structured gateway security/audit event through the shared 60-second burst
+    /// deduplication ring and bounded OTLP/JSONL delivery pipeline.
+    pub fn record_gateway_event(&self, event: GatewaySecurityEvent) {
+        let rule_id = if event.rule_id.trim().is_empty() {
+            "gateway.event"
+        } else {
+            event.rule_id.trim()
+        };
+        let activity_name = if event.activity_name.trim().is_empty() {
+            "gateway"
+        } else {
+            event.activity_name.trim()
+        };
+        let dedup_key = event.dedup_key.trim();
+
+        let action_lower = event.action.trim().to_ascii_lowercase();
+        let is_block = matches!(
+            action_lower.as_str(),
+            "block" | "blocked" | "block_request" | "circuit_isolated"
+        );
+        if is_block {
+            self.total_blocks.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let dedup_decision = self.dedup.lock().unwrap_or_else(|e| e.into_inner()).record(
+            rule_id,
+            dedup_key,
+            activity_name,
+        );
+        let suppressed_count = match dedup_decision {
+            DedupDecision::Suppress => return,
+            DedupDecision::Emit { suppressed_prior } => suppressed_prior,
+        };
+
+        let class_uid = if event.class_uid == 0 {
+            OCSF_CLASS_ENTRY_PATCH
+        } else {
+            event.class_uid
+        };
+        let activity_id = if class_uid == OCSF_CLASS_RASP_DETECTION {
+            2
+        } else {
+            1
+        };
+        let protection_mode = self.app_protection_mode();
+        let priority = if is_block || event.severity_id >= 3 {
+            pb::EventPriority::Critical as i32
+        } else if event.severity_id >= 2 {
+            pb::EventPriority::Standard as i32
+        } else {
+            pb::EventPriority::Low as i32
+        };
+
+        let mut attributes = HashMap::with_capacity(12 + event.extra_attrs.len());
+        attributes.insert("rule_id".to_string(), rule_id.to_string());
+        attributes.insert("activity_name".to_string(), activity_name.to_string());
+        attributes.insert("protection_mode".to_string(), protection_mode.to_string());
+        attributes.insert("suppressed_count".to_string(), suppressed_count.to_string());
+        attributes.insert("severity_id".to_string(), event.severity_id.to_string());
+        if !event.action.trim().is_empty() {
+            attributes.insert(
+                "enforcement_action".to_string(),
+                event.action.trim().to_string(),
+            );
+        }
+        if !event.message.trim().is_empty() {
+            attributes.insert("detail".to_string(), event.message.trim().to_string());
+        }
+        if !self.cfg.runtime_kind.is_empty() {
+            attributes.insert("runtime_kind".to_string(), self.cfg.runtime_kind.clone());
+        }
+
+        let mut target_path = String::new();
+        let mut trace_id = String::new();
+        let mut span_id = String::new();
+        let mut community_id = String::new();
+        let mut extra_json = BTreeMap::new();
+
+        for (raw_k, raw_v) in event.extra_attrs {
+            let k = sanitize_bounded_text(&raw_k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
+            if k.is_empty() {
+                continue;
+            }
+            let v = sanitize_bounded_text(&raw_v, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES);
+            if k == "http.route" && target_path.is_empty() {
+                target_path = v.clone();
+            } else if (k == "trace_id" || k == "xdr.trace_id") && trace_id.is_empty() {
+                trace_id = v.clone();
+            } else if (k == "span_id" || k == "xdr.span_id") && span_id.is_empty() {
+                span_id = v.clone();
+            } else if k == "xdr.community_id" && community_id.is_empty() {
+                community_id = v.clone();
+            }
+            extra_json.insert(k.clone(), v.clone());
+            attributes.insert(k, v);
+        }
+
+        let status = if is_block { "blocked" } else { "audited" };
+        let raw_json = serde_json::json!({
+            "class_uid": class_uid,
+            "activity_id": activity_id,
+            "activity_name": activity_name,
+            "severity_id": event.severity_id,
+            "status": status,
+            "message": event.message,
+            "finding_info": {
+                "uid": rule_id,
+                "types": [activity_name],
+            },
+            "app": {
+                "service_name": self.service_name,
+                "service_version": self.service_version,
+                "runtime_kind": self.cfg.runtime_kind,
+                "runtime_version": self.cfg.runtime_version,
+            },
+            "xdr_gateway": {
+                "rule_id": rule_id,
+                "action": event.action,
+                "protection_mode": protection_mode,
+                "suppressed_count": suppressed_count,
+                "attributes": extra_json,
+            }
+        })
+        .to_string();
+
+        let ev = pb::AgentEvent {
+            agent_id: self.agent_id(),
+            ts_unix_ns: now_unix_ns(),
+            class_uid,
+            activity_id,
+            priority,
+            target_path,
+            trace_id,
+            span_id,
+            community_id,
+            raw_json,
+            dropped_events: self.dropped_events.load(Ordering::Relaxed),
+            attributes,
+            ..Default::default()
+        };
+        self.push_event(ev);
     }
 
     /// Returns the currently applied signed application policy version.
@@ -1030,6 +1365,7 @@ impl RaspRuntime {
             service_version: self.service_version.clone(),
             upstream_mode: self.upstream_mode.as_str().to_string(),
             probe_layer: "application".to_string(),
+            extra_attributes: self.extra_resource_attrs.clone(),
         }
     }
 
@@ -1038,11 +1374,29 @@ impl RaspRuntime {
         let budget_exceeded = self.budget_exceeded_count.load(Ordering::Relaxed);
         let decode_errors = self.decode_error_count.load(Ordering::Relaxed);
         let tampered = self.policy_tampered.load(Ordering::Acquire);
-        let health_state = if budget_exceeded > 0 || tampered {
-            "degraded"
-        } else {
-            "active"
-        };
+        let custom_degraded = self.degraded_reason();
+
+        #[cfg(feature = "transport")]
+        let receipts_health = self
+            .receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(xdr_spool::Receipts::stats);
+
+        #[cfg(feature = "transport")]
+        let receipts_corrupted = receipts_health
+            .as_ref()
+            .is_some_and(|stats| stats.seen_corrupted);
+        #[cfg(not(feature = "transport"))]
+        let receipts_corrupted = false;
+
+        let health_state =
+            if budget_exceeded > 0 || tampered || custom_degraded.is_some() || receipts_corrupted {
+                "degraded"
+            } else {
+                "active"
+            };
         let (staged_dumps, staged_dump_bytes) = {
             let store = self.dump_store.lock().unwrap_or_else(|e| e.into_inner());
             (store.len(), store.total_bytes())
@@ -1054,7 +1408,7 @@ impl RaspRuntime {
             .as_ref()
             .map(|ts| (ts.command_key_epoch(), ts.root_version()))
             .unwrap_or((0, 0));
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "probeLayer": "application",
             "serviceName": self.service_name,
             "runtimeKind": self.cfg.runtime_kind,
@@ -1072,8 +1426,97 @@ impl RaspRuntime {
             "totalBlocks": self.total_blocks.load(Ordering::Relaxed),
             "stagedDumps": staged_dumps,
             "stagedDumpBytes": staged_dump_bytes,
-        })
-        .to_string()
+        });
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(reason) = custom_degraded {
+                map.insert(
+                    "degradeReason".to_string(),
+                    serde_json::Value::String(reason),
+                );
+            }
+            #[cfg(feature = "transport")]
+            if let Some(stats) = receipts_health
+                && let Ok(val) = serde_json::to_value(stats)
+            {
+                map.insert("receipts".to_string(), val);
+            }
+        }
+        obj.to_string()
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn has_persistent_receipts(&self) -> bool {
+        self.receipts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn reserve_receipt(
+        &self,
+        agent_id: &str,
+        command_id: &str,
+        expires_unix: i64,
+    ) -> Result<bool, String> {
+        let mut guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err("未启用持久化回执存储".to_string());
+        };
+        store
+            .reserve(agent_id, command_id, expires_unix)
+            .map_err(|e| format!("预留持久化回执失败：{e}"))
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn finish_receipt(&self, result: pb::CommandResult) -> Result<(), String> {
+        let mut guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Err("未启用持久化回执存储".to_string());
+        };
+        store
+            .finish(result)
+            .map_err(|e| format!("写入终态持久化回执失败：{e}"))
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn pending_receipts(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<pb::CommandResult>, String> {
+        let mut guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        store
+            .pending(agent_id)
+            .map_err(|e| format!("读取待上报持久化回执失败：{e}"))
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn acknowledge_receipt(
+        &self,
+        agent_id: &str,
+        command_id: &str,
+    ) -> Result<(), String> {
+        let mut guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Ok(());
+        };
+        store
+            .acknowledge(agent_id, command_id)
+            .map_err(|e| format!("确认持久化回执失败：{e}"))
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn reject_receipt(&self, agent_id: &str, command_id: &str) -> Result<(), String> {
+        let mut guard = self.receipts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = guard.as_mut() else {
+            return Ok(());
+        };
+        store
+            .reject(agent_id, command_id)
+            .map_err(|e| format!("隔离拒收持久化回执失败：{e}"))
     }
 
     /// Stops the optional background transport worker (if running) and flushes pending events.
@@ -1108,6 +1551,21 @@ impl RaspRuntime {
         let json = serde_json::to_string_pretty(ts)
             .map_err(|e| format!("TrustState JSON 序列化失败：{e}"))?;
         let path = PathBuf::from(dir).join("trust-state.json");
+        write_file_atomic_0600(&path, json.as_bytes())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn persist_session_agent_id(&self, agent_id: &str) -> Result<(), String> {
+        let dir = self.cfg.state_dir.trim();
+        if dir.is_empty() {
+            return Ok(());
+        }
+        let session = PersistedSession {
+            agent_id: agent_id.to_string(),
+        };
+        let json = serde_json::to_string_pretty(&session)
+            .map_err(|e| format!("session.json 序列化失败：{e}"))?;
+        let path = PathBuf::from(dir).join("session.json");
         write_file_atomic_0600(&path, json.as_bytes())
     }
 
@@ -1686,6 +2144,22 @@ fn load_initial_trust_state(cfg: &RaspConfig) -> Result<Option<TrustState>, Stri
     Ok(from_cfg)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn load_persisted_session_agent_id(cfg: &RaspConfig) -> Result<Option<String>, String> {
+    let dir = cfg.state_dir.trim();
+    if dir.is_empty() {
+        return Ok(None);
+    }
+    let Some(raw) = read_state_file_safe(Path::new(dir), "session.json")? else {
+        return Ok(None);
+    };
+    let Ok(parsed) = serde_json::from_str::<PersistedSession>(&raw) else {
+        return Ok(None);
+    };
+    let trimmed = parsed.agent_id.trim();
+    Ok(is_canonical_uuid(trimmed).then(|| trimmed.to_string()))
+}
+
 fn default_agent_id() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1695,33 +2169,6 @@ fn default_agent_id() -> String {
     {
         "xdr-rasp-wasm".to_string()
     }
-}
-
-fn detect_hostname() -> String {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-        #[cfg(unix)]
-        {
-            let mut buf = [0u8; 256];
-            // SAFETY: `gethostname` writes at most `buf.len()` bytes into valid stack buffer.
-            let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-            if rc == 0 {
-                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                if let Ok(s) = core::str::from_utf8(&buf[..end])
-                    && !s.trim().is_empty()
-                {
-                    return s.trim().to_string();
-                }
-            }
-        }
-    }
-    "unknown".to_string()
 }
 
 pub(crate) fn now_unix_secs() -> i64 {
@@ -2137,6 +2584,240 @@ mod tests {
             assert_eq!(rt_sym_pol.applied_app_policy_version(), 0);
             let evs = rt_sym_pol.pop_events_jsonl(10);
             assert!(evs.contains("policy.dsse_integrity_failed"), "{evs}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn labels_sanitization_k8s_mapping_gateway_events_degraded_health_and_accessors() {
+        let mut labels = BTreeMap::new();
+        labels.insert("namespace".into(), "  prod-ns\x07\n ".into());
+        labels.insert("pod_name".into(), "gw-pod-01".into());
+        labels.insert("pod_uid".into(), "uid-abc-123".into());
+        labels.insert("workload".into(), "checkout-gw".into());
+        labels.insert("team".into(), "secops".into());
+        // Reserved resource key must NOT shadow core identity in ResourceMeta.extra_attributes
+        labels.insert("xdr.agent.id".into(), "spoofed-agent".into());
+        labels.insert("host.name".into(), "spoofed-host".into());
+        // Blank/control-only key is dropped
+        labels.insert("  \x00\n ".into(), "ignored".into());
+
+        let rt = RaspRuntime::new(RaspConfig {
+            agent_id: "gw-unit-1".into(),
+            service_name: "xdr-gateway-guard".into(),
+            runtime_kind: "gateway".into(),
+            hostname: "  edge-node-01\x07\r\n ".into(),
+            labels,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Consistent sanitized hostname & labels
+        let meta = rt.resource_meta();
+        assert_eq!(meta.hostname, "edge-node-01");
+        assert_eq!(
+            rt.config().labels.get("namespace").map(String::as_str),
+            Some("prod-ns")
+        );
+        assert!(!rt.config().labels.contains_key(""));
+
+        let otlp_req = xdr_proto::events_to_otlp_request(&meta, &[]);
+        let res_attrs = &otlp_req.resource_logs[0]
+            .resource
+            .as_ref()
+            .unwrap()
+            .attributes;
+        let find_res = |key: &str| -> Option<&str> {
+            res_attrs.iter().find(|kv| kv.key == key).and_then(|kv| {
+                match kv.value.as_ref()?.value.as_ref()? {
+                    xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => {
+                        Some(s.as_str())
+                    }
+                    _ => None,
+                }
+            })
+        };
+        assert_eq!(find_res("xdr.agent.id"), Some("gw-unit-1"));
+        assert_eq!(find_res("host.name"), Some("edge-node-01"));
+        assert_eq!(find_res("k8s.namespace.name"), Some("prod-ns"));
+        assert_eq!(find_res("k8s.pod.name"), Some("gw-pod-01"));
+        assert_eq!(find_res("k8s.pod.uid"), Some("uid-abc-123"));
+        assert_eq!(find_res("workload_name"), Some("checkout-gw"));
+        assert_eq!(find_res("team"), Some("secops"));
+
+        // Explicit canonical key overrides short alias when both are present
+        let mut both_labels = BTreeMap::new();
+        both_labels.insert("k8s.namespace.name".into(), "canonical-ns".into());
+        both_labels.insert("namespace".into(), "alias-ns".into());
+        let rt_both = RaspRuntime::new(RaspConfig {
+            labels: both_labels,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            rt_both
+                .resource_meta()
+                .extra_attributes
+                .contains(&("k8s.namespace.name".into(), "canonical-ns".into()))
+        );
+        assert!(
+            !rt_both
+                .resource_meta()
+                .extra_attributes
+                .iter()
+                .any(|(k, _)| k == "namespace")
+        );
+
+        // 2. Public engine/policy/mode/isolation accessors
+        assert!(!rt.is_workload_isolated());
+        assert_eq!(rt.protection_mode(), AppProtectionMode::Compatible);
+        assert_eq!(rt.policy_snapshot().mode, AppProtectionMode::Compatible);
+        assert_eq!(
+            rt.engine_snapshot().policy().mode,
+            AppProtectionMode::Compatible
+        );
+
+        // 3. Degraded health reason API aligns with master/server fleet.rs
+        let h_init: serde_json::Value = serde_json::from_str(&rt.health_json()).unwrap();
+        assert_eq!(h_init["healthState"], "active");
+        assert!(h_init.get("degradeReason").is_none());
+
+        rt.set_degraded_reason("  L0_untrusted_proxy: missing XDR_TRUSTED_PROXIES\x07\n ");
+        assert_eq!(
+            rt.degraded_reason().as_deref(),
+            Some("L0_untrusted_proxy: missing XDR_TRUSTED_PROXIES")
+        );
+        let h_deg: serde_json::Value = serde_json::from_str(&rt.health_json()).unwrap();
+        assert_eq!(h_deg["healthState"], "degraded");
+        assert_eq!(
+            h_deg["degradeReason"],
+            "L0_untrusted_proxy: missing XDR_TRUSTED_PROXIES"
+        );
+
+        rt.clear_degraded_reason();
+        assert_eq!(rt.degraded_reason(), None);
+        let h_ok: serde_json::Value = serde_json::from_str(&rt.health_json()).unwrap();
+        assert_eq!(h_ok["healthState"], "active");
+        assert!(h_ok.get("degradeReason").is_none());
+
+        // 4. record_gateway_event shares 60s DedupRing & emits OTLP attributes cleanly
+        let gw_ev = GatewaySecurityEvent {
+            class_uid: OCSF_CLASS_ENTRY_PATCH,
+            severity_id: 4,
+            activity_name: "uri_path_traversal".into(),
+            rule_id: "gateway.uri.traversal".into(),
+            action: "block_request".into(),
+            message: "blocked path traversal /../etc/passwd".into(),
+            dedup_key: "/etc/passwd".into(),
+            extra_attrs: vec![
+                ("xdr.ext.ip_trust".into(), "untrusted_claim".into()),
+                ("xdr.ext.untrusted_xff_claim".into(), "203.0.113.9".into()),
+                ("client.ip".into(), "10.0.0.5".into()),
+                ("http.method".into(), "GET".into()),
+                ("http.route".into(), "/etc/passwd".into()),
+                ("gateway.mode".into(), "http".into()),
+            ],
+        };
+        rt.record_gateway_event(gw_ev.clone());
+        rt.record_gateway_event(gw_ev.clone());
+        rt.record_gateway_event(gw_ev.clone());
+
+        let first_batch = rt.drain_events(10);
+        assert_eq!(first_batch.len(), 1, "burst should dedup within 60s window");
+        let otlp_ev = xdr_proto::events_to_otlp_request(&meta, &first_batch);
+        let rec_attrs = &otlp_ev.resource_logs[0].scope_logs[0].log_records[0].attributes;
+        let find_rec = |key: &str| -> Option<&str> {
+            rec_attrs.iter().find(|kv| kv.key == key).and_then(|kv| {
+                match kv.value.as_ref()?.value.as_ref()? {
+                    xdr_proto::pb::otel::common::v1::any_value::Value::StringValue(s) => {
+                        Some(s.as_str())
+                    }
+                    _ => None,
+                }
+            })
+        };
+        assert_eq!(find_rec("xdr.ext.ip_trust"), Some("untrusted_claim"));
+        assert_eq!(find_rec("xdr.ext.untrusted_xff_claim"), Some("203.0.113.9"));
+        assert_eq!(find_rec("client.ip"), Some("10.0.0.5"));
+        assert_eq!(find_rec("http.method"), Some("GET"));
+        assert_eq!(find_rec("http.route"), Some("/etc/passwd"));
+        assert_eq!(find_rec("gateway.mode"), Some("http"));
+        assert_eq!(find_rec("suppressed_count"), Some("0"));
+
+        // Rewind dedup clock past 60s -> next event emits with suppressed_count = 2
+        rt.rewind_dedup_window_for_test(Duration::from_secs(61));
+        rt.record_gateway_event(gw_ev);
+        let second_batch = rt.drain_events(10);
+        assert_eq!(second_batch.len(), 1);
+        assert_eq!(
+            second_batch[0]
+                .attributes
+                .get("suppressed_count")
+                .map(String::as_str),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn session_json_persists_valid_uuid_reloads_on_restart_and_refuses_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("xdr-runtime-session-{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let state_dir = base.join("state");
+        let rt1 = RaspRuntime::new(RaspConfig {
+            state_dir: state_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Non-UUID agent_id MUST NOT overwrite/create session.json
+        rt1.set_agent_id("not-a-uuid");
+        assert!(!state_dir.join("session.json").exists());
+
+        // Canonical UUID IS persisted atomically to session.json
+        let enrolled_uuid = uuid::Uuid::new_v4().to_string();
+        rt1.set_agent_id(&enrolled_uuid);
+        assert!(state_dir.join("session.json").exists());
+        rt1.shutdown();
+
+        // Restart with empty cfg.agent_id reloads the persisted UUID!
+        let rt2 = RaspRuntime::new(RaspConfig {
+            state_dir: state_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt2.agent_id(), enrolled_uuid);
+        rt2.shutdown();
+
+        // Corrupt/non-UUID session.json falls back cleanly without panicking
+        fs::write(state_dir.join("session.json"), r#"{"agent_id":"invalid"}"#).unwrap();
+        let rt3 = RaspRuntime::new(RaspConfig {
+            state_dir: state_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_ne!(rt3.agent_id(), "invalid");
+        rt3.shutdown();
+
+        // Symlink session.json is rejected fail-closed
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_dir = base.join("sym-state");
+            fs::create_dir_all(&sym_dir).unwrap();
+            let real_file = base.join("real-session.json");
+            fs::write(&real_file, format!(r#"{{"agent_id":"{enrolled_uuid}"}}"#)).unwrap();
+            symlink(&real_file, sym_dir.join("session.json")).unwrap();
+            let err = RaspRuntime::new(RaspConfig {
+                state_dir: sym_dir.to_string_lossy().to_string(),
+                ..Default::default()
+            })
+            .err()
+            .expect("symlink session.json must fail closed");
+            assert!(err.contains("符号链接"), "{err}");
         }
 
         let _ = fs::remove_dir_all(&base);

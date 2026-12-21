@@ -12,6 +12,7 @@ members = [
     "planes/host/agent",
     "planes/host/tray",
     "planes/network/ndr-sensor",
+    "planes/gateway/guard",
     "master/ctl",
     "master/server",
 ]

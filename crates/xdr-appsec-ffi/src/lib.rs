@@ -17,4 +17,6 @@ pub mod transport;
 
 pub use abi::{MAX_FFI_FRAME_BYTES, RASP_ABI_VERSION, RaspHandle};
 pub use dump_store::{DumpEntry, DumpStore, MAX_DUMP_TOTAL_BYTES, MAX_SINGLE_DUMP_BYTES};
-pub use runtime::{MAX_DEDUP_KEYS, MAX_OUTBOX_EVENTS, RaspConfig, RaspDataSink, RaspRuntime};
+pub use runtime::{
+    GatewaySecurityEvent, MAX_DEDUP_KEYS, MAX_OUTBOX_EVENTS, RaspConfig, RaspDataSink, RaspRuntime,
+};

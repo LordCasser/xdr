@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
 use std::net::IpAddr;
 
+use crate::community_id::canonicalize_ip;
 use crate::matcher::CidrAllowlist;
 use crate::reassembly::{FlowDirection, FlowKey};
 
@@ -293,10 +294,41 @@ struct CrossFlowTupleState {
     last_alert_ns: Option<u64>,
 }
 
-/// Well-known plaintext / infrastructure ports excluded from cross-flow beacon
-/// alerts so routine DNS, NTP, SNMP, and HTTP healthchecks do not false-positive (`R-L4-C11`).
+#[must_use]
+pub fn is_internal_or_special_ip(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(mapped) => mapped,
+            None => {
+                let segs = v6.segments();
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                return v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_ula
+                    || is_link_local;
+            }
+        },
+    };
+    let o = v4.octets();
+    let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || is_cgnat
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || v4.is_unspecified()
+}
+
+/// Well-known plaintext infrastructure ports excluded from encrypted beacon
+/// alerts so routine DNS, NTP, SNMP, and HTTP healthchecks do not false-positive
+/// without blinding encrypted C2 / control-plane ports (`:443`, `:6443`, `:8443`, etc.).
+#[must_use]
 #[inline]
-fn is_excluded_infra_beacon_port(port: u16) -> bool {
+pub fn is_excluded_infra_beacon_port(port: u16) -> bool {
     matches!(port, 53 | 80 | 123 | 161 | 8080)
 }
 
@@ -367,9 +399,9 @@ impl CrossFlowBeaconTracker {
         )
     }
 
-    /// Records a newly initiated connection `(src_ip -> dst_ip:dst_port)` at `ts_ns`,
+    /// Records a newly initiated connection `(client_ip -> server_ip:server_port)` at `ts_ns`,
     /// honoring `allowlist` (`hypervision_allowlist_cidrs`) and excluding well-known
-    /// plaintext/infrastructure healthcheck ports (`53`, `80`, `123`, `161`, `8080`).
+    /// plaintext infrastructure ports (`53`, `80`, `123`, `161`, `8080`).
     pub fn observe_new_connection_with_allowlist(
         &mut self,
         src_ip: IpAddr,
@@ -378,11 +410,36 @@ impl CrossFlowBeaconTracker {
         ts_ns: u64,
         allowlist: &CidrAllowlist,
     ) -> Option<WhisperBeaconAlert> {
-        if allowlist.contains(src_ip) || is_excluded_infra_beacon_port(dst_port) {
+        let empty = HashSet::new();
+        self.observe_new_connection_with_exclusions(
+            src_ip, dst_ip, dst_port, ts_ns, allowlist, &empty,
+        )
+    }
+
+    /// Records a newly initiated encrypted connection using the session's canonical
+    /// `(client_ip, server_ip, server_port)`, honoring `allowlist`, plaintext infra
+    /// port exclusions (`53`, `80`, `123`, `161`, `8080`), and exact `(server_ip, server_port)`
+    /// exclusions (normalizing IPv4-mapped IPv6 addresses to IPv4).
+    pub fn observe_new_connection_with_exclusions(
+        &mut self,
+        client_ip: IpAddr,
+        server_ip: IpAddr,
+        server_port: u16,
+        ts_ns: u64,
+        allowlist: &CidrAllowlist,
+        excluded_endpoints: &HashSet<(IpAddr, u16)>,
+    ) -> Option<WhisperBeaconAlert> {
+        let canon_client = canonicalize_ip(client_ip);
+        let canon_server = canonicalize_ip(server_ip);
+        if allowlist.contains(canon_client)
+            || allowlist.contains(canon_server)
+            || is_excluded_infra_beacon_port(server_port)
+            || excluded_endpoints.contains(&(canon_server, server_port))
+        {
             return None;
         }
 
-        let key = (src_ip, dst_ip, dst_port);
+        let key = (canon_client, canon_server, server_port);
         if !self.tuples.contains_key(&key) && self.tuples.len() >= MAX_CROSS_FLOW_TUPLES {
             self.evict_one_lru();
         }
@@ -462,7 +519,7 @@ impl CrossFlowBeaconTracker {
                 spectral_flatness: spec.flatness,
                 mean_iat_ms,
                 detail: format!(
-                    "Whisper cross-flow tracker detected periodic C2 callbacks {src_ip}->{dst_ip}:{dst_port} (count={}, mean_iat={:.1}ms, cv={:.2}, peak_ratio={:.2})",
+                    "Whisper cross-flow tracker detected periodic C2 callbacks {canon_client}->{canon_server}:{server_port} (count={}, mean_iat={:.1}ms, cv={:.2}, peak_ratio={:.2})",
                     st.timestamps.len(),
                     mean_iat_ms,
                     cv_iat,
@@ -801,6 +858,8 @@ impl HyperVisionGraph {
         cfg: HyperVisionConfig,
         allowlist: &CidrAllowlist,
     ) -> Option<HyperVisionAlert> {
+        let src_ip = canonicalize_ip(src_ip);
+        let dst_ip = canonicalize_ip(dst_ip);
         if allowlist.contains(src_ip) {
             return None;
         }
@@ -1061,7 +1120,18 @@ mod tests {
             "periodic short-connection cross-flow HTTPS callbacks should alert"
         );
 
-        // R-L4-C11: Cross-flow tracker excludes infra ports (53, 80, 123, 161, 8080) & allowlist CIDRs.
+        // R-L4-C11 / OWN-C03: Cross-flow tracker excludes ONLY traditional plaintext infra
+        // ports (53, 80, 123, 161, 8080), allowlist CIDRs, and exact excluded endpoints.
+        for port in [53u16, 80, 123, 161, 8080] {
+            assert!(is_excluded_infra_beacon_port(port));
+        }
+        for port in [443u16, 4317, 4318, 6443, 8102, 8443, 8444, 8445, 8446, 9443] {
+            assert!(
+                !is_excluded_infra_beacon_port(port),
+                "port {port} must NOT be hardcoded-excluded in is_excluded_infra_beacon_port"
+            );
+        }
+
         let cf_allow = CidrAllowlist::compile(&["10.0.0.50/32".to_string()]).expect("allowlist");
         let mut cf_filtered = CrossFlowBeaconTracker::new();
         let mut t2 = 1_000_000_000u64;
@@ -1071,17 +1141,143 @@ mod tests {
                     cf_filtered
                         .observe_new_connection(src, c2, port, t2)
                         .is_none(),
-                    "infra port {port} must not false-positive in CrossFlowBeaconTracker"
+                    "plaintext infra port {port} must not false-positive in CrossFlowBeaconTracker"
                 );
                 t2 += 60_000_000_000;
             }
         }
+
+        // External :8443 periodic C2 callbacks MUST alert (not blinded).
+        let mut cf_8443 = CrossFlowBeaconTracker::new();
+        let mut t_8443 = 1_000_000_000u64;
+        let mut alerted_8443 = false;
+        for _ in 0..8 {
+            if cf_8443
+                .observe_new_connection(src, c2, 8443, t_8443)
+                .is_some()
+            {
+                alerted_8443 = true;
+            }
+            t_8443 += 60_000_000_000;
+        }
+        assert!(
+            alerted_8443,
+            "external :8443 periodic C2 beacon must trigger CrossFlowBeaconTracker"
+        );
+
+        // East-west RFC1918 / CGNAT / IPv6 ULA periodic beacons MUST alert when not excluded.
+        let east_west_pairs: [(IpAddr, IpAddr, &str); 3] = [
+            (
+                IpAddr::V4(Ipv4Addr::new(10, 42, 0, 9)),
+                IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)),
+                "RFC1918",
+            ),
+            (
+                IpAddr::V4(Ipv4Addr::new(100, 64, 1, 10)),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 1, 20)),
+                "CGNAT",
+            ),
+            (
+                "fd00:10::1".parse().expect("v6 ula src"),
+                "fd00:10::2".parse().expect("v6 ula dst"),
+                "IPv6 ULA",
+            ),
+        ];
+        for (ew_src, ew_dst, label) in east_west_pairs {
+            let mut cf_ew = CrossFlowBeaconTracker::new();
+            let mut t_ew = 1_000_000_000u64;
+            let mut alerted_ew = false;
+            for _ in 0..8 {
+                if cf_ew
+                    .observe_new_connection(ew_src, ew_dst, 9443, t_ew)
+                    .is_some()
+                {
+                    alerted_ew = true;
+                }
+                t_ew += 60_000_000_000;
+            }
+            assert!(
+                alerted_ew,
+                "{label} east-west :9443 beacon must trigger CrossFlowBeaconTracker"
+            );
+        }
+
+        // Exact endpoint exclusion suppresses 10.42.0.1:8444 (including ::ffff:10.42.0.1)
+        // while keeping 10.42.0.1:8443 and 10.42.0.1:6443 active.
+        let mut excluded = HashSet::new();
+        excluded.insert((IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1)), 8444));
+        let empty_allow = CidrAllowlist::default();
+        let internal_cli = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 9));
+        let internal_gw = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1));
+        let internal_gw_mapped = IpAddr::V6(Ipv4Addr::new(10, 42, 0, 1).to_ipv6_mapped());
+        let mut cf_ep = CrossFlowBeaconTracker::new();
+        let mut t_ep = 1_000_000_000u64;
+        for _ in 0..8 {
+            assert!(
+                cf_ep
+                    .observe_new_connection_with_exclusions(
+                        internal_cli,
+                        internal_gw,
+                        8444,
+                        t_ep,
+                        &empty_allow,
+                        &excluded,
+                    )
+                    .is_none()
+            );
+            assert!(
+                cf_ep
+                    .observe_new_connection_with_exclusions(
+                        internal_cli,
+                        internal_gw_mapped,
+                        8444,
+                        t_ep,
+                        &empty_allow,
+                        &excluded,
+                    )
+                    .is_none()
+            );
+            t_ep += 60_000_000_000;
+        }
+        assert_eq!(cf_ep.active_tuples(), 0);
+        for active_port in [8443u16, 6443] {
+            let mut alerted = false;
+            let mut t_p = 1_000_000_000u64;
+            for _ in 0..8 {
+                if cf_ep
+                    .observe_new_connection_with_exclusions(
+                        internal_cli,
+                        internal_gw,
+                        active_port,
+                        t_p,
+                        &empty_allow,
+                        &excluded,
+                    )
+                    .is_some()
+                {
+                    alerted = true;
+                }
+                t_p += 60_000_000_000;
+            }
+            assert!(
+                alerted,
+                "10.42.0.1:{active_port} must still trigger when only 10.42.0.1:8444 is excluded"
+            );
+        }
+
+        // Allowlisted dst_ip or src_ip MUST NOT alert.
         for _ in 0..8 {
             assert!(
                 cf_filtered
                     .observe_new_connection_with_allowlist(src, c2, 443, t2, &cf_allow)
                     .is_none(),
                 "allowlisted source IP must not alert in CrossFlowBeaconTracker"
+            );
+            assert!(
+                cf_filtered
+                    .observe_new_connection_with_allowlist(c2, src, 443, t2, &cf_allow)
+                    .is_none(),
+                "allowlisted destination IP must not alert in CrossFlowBeaconTracker"
             );
             t2 += 60_000_000_000;
         }
@@ -1157,5 +1353,73 @@ mod tests {
         assert!(hv_stress.active_nodes() <= 4_096);
         assert!(hv_stress.total_edges() <= 8_192);
         assert!(cf_stress.active_tuples() <= MAX_CROSS_FLOW_TUPLES);
+    }
+
+    #[test]
+    fn hypervision_canonicalizes_ipv4_and_ipv4_mapped_ipv6_into_single_source_node() {
+        let mut graph = HyperVisionGraph::new();
+        let cfg = HyperVisionConfig {
+            scan_target_threshold: 8,
+            ..HyperVisionConfig::default()
+        };
+        let empty_allow = CidrAllowlist::default();
+
+        let src_v4 = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+        let src_mapped = IpAddr::V6(Ipv4Addr::new(10, 1, 2, 3).to_ipv6_mapped());
+
+        // First 4 failed probes arrive as plain IPv4 `10.1.2.3`; next 4 arrive as
+        // IPv4-mapped IPv6 `::ffff:10.1.2.3` (including an IPv4-mapped destination IP).
+        let mut triggered = None;
+        for host_octet in 1..=8u8 {
+            let src = if host_octet <= 4 { src_v4 } else { src_mapped };
+            let dst_v4 = Ipv4Addr::new(10, 1, 20, host_octet);
+            let dst = if host_octet % 2 == 0 {
+                IpAddr::V6(dst_v4.to_ipv6_mapped())
+            } else {
+                IpAddr::V4(dst_v4)
+            };
+            let ts = u64::from(host_octet) * 1_000_000_000;
+            if let Some(alert) =
+                graph.observe_flow_outcome(src, dst, 445, true, false, 1, 74, ts, cfg, &empty_allow)
+            {
+                triggered = Some(alert);
+            }
+        }
+
+        assert_eq!(
+            graph.active_nodes(),
+            1,
+            "IPv4 and IPv4-mapped IPv6 flows from 10.1.2.3 must merge into one source node"
+        );
+        let alert = triggered.expect(
+            "mixed IPv4 + IPv4-mapped IPv6 probes across 8 hosts must merge and trigger HyperVision alert",
+        );
+        assert_eq!(alert.src_ip, src_v4);
+        assert_eq!(alert.distinct_short_hosts, 8);
+        assert_eq!(alert.distinct_short_ports, 8);
+
+        // Allowlist compiled from IPv4 CIDR must also suppress IPv4-mapped IPv6 source probes.
+        let allowlist = CidrAllowlist::compile(&["10.1.2.0/24".to_string()]).expect("allowlist");
+        let mut graph_allow = HyperVisionGraph::new();
+        for host_octet in 1..=10u8 {
+            let dst = IpAddr::V4(Ipv4Addr::new(10, 1, 30, host_octet));
+            assert!(
+                graph_allow
+                    .observe_flow_outcome(
+                        src_mapped,
+                        dst,
+                        445,
+                        true,
+                        false,
+                        1,
+                        74,
+                        u64::from(host_octet) * 1_000_000_000,
+                        cfg,
+                        &allowlist,
+                    )
+                    .is_none()
+            );
+        }
+        assert_eq!(graph_allow.active_nodes(), 0);
     }
 }

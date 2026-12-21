@@ -69,15 +69,20 @@ pub use openc2::{
     OpenC2ArtifactSpec, OpenC2CommandEnvelope, OpenC2Receipt, OpenC2ReceiptStatus, OpenC2Target,
 };
 pub use otlp::{
-    ResourceMeta, event_to_ocsf_jsonl, events_to_otlp_request, verify_otlp_http_export_response,
+    MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES, MAX_EXTRA_RESOURCE_ATTRS,
+    RESERVED_RESOURCE_ATTRS, ResourceMeta, event_to_ocsf_jsonl, events_to_otlp_request,
+    sanitize_extra_attributes, verify_otlp_http_export_response,
 };
 pub use topology::{
-    CA_ENV, CERT_ENV, COMMUNITY_ID_SEED_ENV, CONTROL_ENDPOINT_ENV, CONTROL_MODE_ENV, ControlMode,
-    DATA_SINK_ENV, DEFAULT_KEEPALIVE_INTERVAL_SECS, DataSinkKind, JSONL_PATH_ENV,
-    KEEPALIVE_INTERVAL_SECS_ENV, KEY_ENV, OTLP_ENDPOINT_ENV, ROOT_TRUST_JSON_ENV,
+    CA_ENV, CERT_ENV, COMMUNITY_ID_SEED_ENV, CONTROL_ENDPOINT_ENV, CONTROL_MODE_ENV,
+    ClientIpResult, ControlMode, DATA_SINK_ENV, DEFAULT_KEEPALIVE_INTERVAL_SECS, DataSinkKind,
+    HOSTNAME_ENV, IpTrust, JSONL_PATH_ENV, KEEPALIVE_INTERVAL_SECS_ENV, KEY_ENV,
+    MAX_HOSTNAME_BYTES, MAX_XFF_CLAIM_BYTES, MAX_XFF_HOPS, OTLP_ENDPOINT_ENV, ROOT_TRUST_JSON_ENV,
     ROOT_TRUST_PATH_ENV, SERVER_ENV, STATIC_CONFIG_PATH_ENV, STATIC_POLICY_PATH_ENV,
-    UPSTREAM_MODE_ENV, UpstreamMode, community_id_seed_from_env, keepalive_interval_secs_from_env,
-    normalize_otlp_http_url, parse_keepalive_interval_secs,
+    TRUSTED_PROXIES_ENV, TrustedProxyExtractor, UPSTREAM_MODE_ENV, UpstreamMode,
+    community_id_seed_from_env, keepalive_interval_secs_from_env, normalize_otlp_http_url,
+    parse_keepalive_interval_secs, resolve_effective_hostname, sanitize_hostname,
+    sanitize_xff_claim,
 };
 pub use trust::{
     MAX_CLOCK_SKEW_SECS, MAX_ROOT_PUBKEYS, MAX_ROOT_RECOVERY_TTL_SECS, MAX_TTL_SECS,

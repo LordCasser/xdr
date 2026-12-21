@@ -1818,6 +1818,10 @@ pub fn build_master_data_keepalive(
     attrs.insert("xdr.event_kind".into(), "keepalive".into());
     attrs.insert("xdr.probe_layer".into(), "master".into());
     attrs.insert("xdr.subtree_count".into(), subtree_count.to_string());
+    attrs.insert(
+        "xdr.keepalive_interval_secs".into(),
+        keepalive_interval_secs.to_string(),
+    );
     let raw = serde_json::json!({
         "class_uid": 5001,
         "activity_id": 2,

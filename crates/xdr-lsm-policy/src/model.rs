@@ -320,6 +320,8 @@ pub struct ProcessPredicate {
     pub negate_uid: bool,
     #[serde(alias = "in_container")]
     pub in_container: Option<bool>,
+    #[serde(default, rename = "parentInContainer", alias = "parent_in_container")]
+    pub parent_in_container: Option<bool>,
     #[serde(alias = "suid_or_sgid")]
     pub suid_or_sgid: Option<bool>,
     #[serde(alias = "match_state")]
@@ -446,13 +448,13 @@ mod tests {
                 {
                     "id": "m1",
                     "hook": "file_mprotect",
-                    "selectors": [{ "matchProcess": { "inContainer": true } }],
+                    "selectors": [{ "matchProcess": { "inContainer": true, "parentInContainer": true } }],
                     "action": { "kind": "sigkill" }
                 },
                 {
                     "id": "c1",
                     "hook": "task_fix_setuid",
-                    "selectors": [{ "matchProcess": { "inContainer": true } }],
+                    "selectors": [{ "matchProcess": { "inContainer": true, "parent_in_container": false } }],
                     "action": { "kind": "override" }
                 },
                 {
@@ -478,7 +480,21 @@ mod tests {
         }"#;
         let modern: LsmPolicy = serde_json::from_str(modern_json).unwrap();
         assert_eq!(modern.rules[0].hook, HookPoint::MemoryExec);
+        assert_eq!(
+            modern.rules[0].selectors[0]
+                .match_process
+                .as_ref()
+                .and_then(|p| p.parent_in_container),
+            Some(true)
+        );
         assert_eq!(modern.rules[1].hook, HookPoint::CredEscalate);
+        assert_eq!(
+            modern.rules[1].selectors[0]
+                .match_process
+                .as_ref()
+                .and_then(|p| p.parent_in_container),
+            Some(false)
+        );
         assert_eq!(modern.rules[2].hook, HookPoint::SocketSendmsg);
         let args = modern.rules[3].selectors[0].match_args.as_ref().unwrap();
         assert_eq!(args.operator, StringOp::NotContains);

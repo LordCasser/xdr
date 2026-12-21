@@ -34,6 +34,7 @@ pub struct SimCall {
     pub args: String,
     pub access_ops: u32,
     pub in_container: bool,
+    pub parent_in_container: bool,
     pub is_suid: bool,
     pub remote_ip: Option<IpAddr>,
     pub remote_port: u16,
@@ -56,6 +57,7 @@ impl Default for SimCall {
             args: String::new(),
             access_ops: 0,
             in_container: false,
+            parent_in_container: false,
             is_suid: false,
             remote_ip: None,
             remote_port: 0,
@@ -505,7 +507,7 @@ impl PolicySimulator {
             };
         }
 
-        let (cur_state, has_state, _cur_follow, mut cur_bin, parent_bin) =
+        let (mut cur_state, mut has_state, mut cur_follow, mut cur_bin, parent_bin) =
             self.resolve_lineage(call);
         if !call.binary_path.is_empty() {
             cur_bin = call.binary_path.clone();
@@ -558,7 +560,8 @@ impl PolicySimulator {
             if c.hook_id != abi::HOOK_PROCESS_EXEC {
                 continue;
             }
-            if (c.action_flags & abi::ACT_STRICT_ZERO_TOCTOU) == 0 {
+            if (c.action_flags & abi::ACT_STRICT_ZERO_TOCTOU) == 0 || c.args_op == abi::STR_OP_NONE
+            {
                 continue;
             }
             if !clause_matches_host(
@@ -580,12 +583,55 @@ impl PolicySimulator {
 
             let rule_id = abi::c_bytes_to_str(&c.rule_id);
             let act = c.action_flags;
+            let next_state = c.next_state;
             let deny_err = if c.override_errno < 0 {
                 c.override_errno
             } else {
                 abi::DEFAULT_ERRNO_EPERM
             };
             let wants_block = (act & (abi::ACT_OVERRIDE | abi::ACT_SIGKILL)) != 0;
+            let state_mutated = (act
+                & (abi::ACT_STATE_SET | abi::ACT_STATE_DELETE | abi::ACT_FOLLOW_CHILDREN))
+                != 0;
+            let will_sigkill = wants_block && self.cfg.protection_mode == abi::MODE_ENFORCING;
+
+            if state_mutated && !will_sigkill {
+                if (act & abi::ACT_STATE_SET) != 0 {
+                    cur_state = next_state;
+                    has_state = 1;
+                } else if (act & abi::ACT_STATE_DELETE) != 0 {
+                    cur_state = 0;
+                    has_state = 0;
+                }
+                if (act & abi::ACT_FOLLOW_CHILDREN) != 0 {
+                    cur_follow = 1;
+                }
+                let mut next_entry = self
+                    .proc_state
+                    .get(&stage2_call.pid)
+                    .copied()
+                    .unwrap_or_else(|| ProcStateEntry {
+                        ppid: stage2_call.ppid,
+                        base_uid: stage2_call.uid,
+                        binary_len: bin_len,
+                        binary_path: bin_buf,
+                        args_len,
+                        args: args_buf,
+                        ..Default::default()
+                    });
+                next_entry.state_val = cur_state;
+                next_entry.has_state = has_state;
+                next_entry.follow_children = cur_follow;
+                next_entry.ppid = stage2_call.ppid;
+                next_entry.binary_len = bin_len;
+                next_entry.binary_path = bin_buf;
+                next_entry.binary_path[PATH_PATTERN_LEN - 1] = 0;
+                if args_len > 0 {
+                    next_entry.args_len = args_len;
+                    next_entry.args = args_buf;
+                }
+                self.proc_state.insert(stage2_call.pid, next_entry);
+            }
 
             if !wants_block {
                 let audit_event = if (act & abi::ACT_POST) != 0 {
@@ -811,6 +857,12 @@ fn clause_matches_host(
         return false;
     }
     if c.container_filter == abi::FILTER_REQUIRE_FALSE && call.in_container {
+        return false;
+    }
+    if c.parent_container_filter == abi::FILTER_REQUIRE_TRUE && !call.parent_in_container {
+        return false;
+    }
+    if c.parent_container_filter == abi::FILTER_REQUIRE_FALSE && call.parent_in_container {
         return false;
     }
     if c.suid_filter == abi::FILTER_REQUIRE_TRUE && !call.is_suid {
@@ -2854,5 +2906,457 @@ mod tests {
             -13,
             "follow_children=true 时孙进程也必须继承染色状态"
         );
+    }
+
+    #[test]
+    fn parent_in_container_distinguishes_container_pid1_from_container_child() {
+        let policy = LsmPolicy {
+            version: 34,
+            mode: ProtectionMode::Enforcing,
+            rules: vec![PolicyRule {
+                id: "deny-ctr-child-shell".into(),
+                ioa_id: Some("IOA-CTR-SHELL".into()),
+                hook: HookPoint::ProcessExec,
+                selectors: vec![RuleSelector {
+                    match_binaries: Some(BinaryPredicate {
+                        operator: StringOp::In,
+                        values: vec!["/bin/sh".into()],
+                        follow_children: false,
+                    }),
+                    match_process: Some(ProcessPredicate {
+                        in_container: Some(true),
+                        parent_in_container: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                action: RuleAction {
+                    kind: ActionKind::Override,
+                    errno: Some(-1),
+                    update_state: None,
+                },
+            }],
+            ..Default::default()
+        };
+
+        let mut sim = PolicySimulator::new(9999);
+        sim.swap_policy(&compile(&policy).unwrap());
+
+        // 容器 PID 1（由宿主机 containerd-shim 派生：in_container=true, parent_in_container=false）不匹配 -> 放行
+        let ctr_pid1 = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 5001,
+            ppid: 500,
+            binary_path: "/bin/sh".into(),
+            in_container: true,
+            parent_in_container: false,
+            access_ops: abi::ACC_EXEC,
+            ..Default::default()
+        });
+        assert_eq!(ctr_pid1.ret_errno, 0);
+        assert!(ctr_pid1.audit_event.is_none());
+
+        // 容器内业务进程派生的子进程 /bin/sh（in_container=true, parent_in_container=true）精确匹配 -> 拦截
+        let ctr_child = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 5002,
+            ppid: 5001,
+            binary_path: "/bin/sh".into(),
+            in_container: true,
+            parent_in_container: true,
+            access_ops: abi::ACC_EXEC,
+            ..Default::default()
+        });
+        assert_eq!(ctr_child.ret_errno, -1);
+        assert_eq!(
+            abi::c_bytes_to_str(&ctr_child.audit_event.unwrap().rule_id),
+            "deny-ctr-child-shell"
+        );
+
+        // 宿主机进程（in_container=false, parent_in_container=false）不匹配 -> 放行
+        let host_sh = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 5003,
+            ppid: 1,
+            binary_path: "/bin/sh".into(),
+            in_container: false,
+            parent_in_container: false,
+            access_ops: abi::ACC_EXEC,
+            ..Default::default()
+        });
+        assert_eq!(host_sh.ret_errno, 0);
+        assert!(host_sh.audit_event.is_none());
+
+        // 验证 parentInContainer: false 对称语义（仅匹配宿主机父进程派生入容器的入口进程）
+        let entry_only_policy = LsmPolicy {
+            version: 35,
+            mode: ProtectionMode::Enforcing,
+            rules: vec![PolicyRule {
+                id: "audit-ctr-entry".into(),
+                ioa_id: None,
+                hook: HookPoint::ProcessExec,
+                selectors: vec![RuleSelector {
+                    match_process: Some(ProcessPredicate {
+                        in_container: Some(true),
+                        parent_in_container: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                action: RuleAction {
+                    kind: ActionKind::Post,
+                    errno: None,
+                    update_state: None,
+                },
+            }],
+            ..Default::default()
+        };
+        sim.swap_policy(&compile(&entry_only_policy).unwrap());
+        let entry_hit = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 5010,
+            ppid: 500,
+            binary_path: "/usr/sbin/nginx".into(),
+            in_container: true,
+            parent_in_container: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            abi::c_bytes_to_str(&entry_hit.audit_event.unwrap().rule_id),
+            "audit-ctr-entry"
+        );
+        let child_miss = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 5011,
+            ppid: 5010,
+            binary_path: "/usr/sbin/nginx".into(),
+            in_container: true,
+            parent_in_container: true,
+            ..Default::default()
+        });
+        assert!(child_miss.audit_event.is_none());
+    }
+
+    #[test]
+    fn evaluate_committed_creds_skips_leading_non_strict_rule_and_enforces_following_strict_rule() {
+        let policy = LsmPolicy {
+            version: 36,
+            mode: ProtectionMode::Enforcing,
+            rules: vec![
+                // 前置非 strictZeroToctou 规则（同样匹配 /usr/bin/python3，但无 strictZeroToctou）
+                PolicyRule {
+                    id: "leading-audit-python".into(),
+                    ioa_id: None,
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_binaries: Some(BinaryPredicate {
+                            operator: StringOp::In,
+                            values: vec!["/usr/bin/python3".into()],
+                            follow_children: false,
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Post,
+                        errno: None,
+                        update_state: None,
+                    },
+                },
+                // 紧随其后的非 strictZeroToctou matchArgs 规则（也不应在阶段二短路）
+                PolicyRule {
+                    id: "leading-non-strict-args".into(),
+                    ioa_id: None,
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_binaries: Some(BinaryPredicate {
+                            operator: StringOp::In,
+                            values: vec!["/usr/bin/python3".into()],
+                            follow_children: false,
+                        }),
+                        match_args: Some(ArgsPredicate {
+                            operator: StringOp::Contains,
+                            values: vec!["-c".into()],
+                            strict_zero_toctou: false,
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Post,
+                        errno: None,
+                        update_state: None,
+                    },
+                },
+                // 排在后面的 strictZeroToctou 阻断规则：阶段二必须跳过前置非 strict 规则并精确执行本条！
+                PolicyRule {
+                    id: "strict-block-revshell".into(),
+                    ioa_id: Some("IOA-ZERO-TOCTOU-PY".into()),
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_binaries: Some(BinaryPredicate {
+                            operator: StringOp::In,
+                            values: vec!["/usr/bin/python3".into()],
+                            follow_children: false,
+                        }),
+                        match_args: Some(ArgsPredicate {
+                            operator: StringOp::Contains,
+                            values: vec!["socket.connect".into()],
+                            strict_zero_toctou: true,
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Sigkill,
+                        errno: Some(-1),
+                        update_state: None,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut sim = PolicySimulator::new(9999);
+        sim.swap_policy(&compile(&policy).unwrap());
+
+        // 1. 仅命中前置非 strict 规则、不命中 strict 规则：阶段二必须返回无事件（不二次触发前置规则）
+        let benign = sim.evaluate_committed_creds(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 6001,
+            binary_path: "/usr/bin/python3".into(),
+            args: "-c print(1)".into(),
+            ..Default::default()
+        });
+        assert_eq!(benign.ret_errno, 0);
+        assert!(!benign.sigkilled);
+        assert!(
+            benign.audit_event.is_none(),
+            "stage-2 committed_creds must not double-fire leading non-strict rules"
+        );
+
+        // 2. 同时命中前置非 strict 规则与后续 strict 规则：阶段二必须跳过前置规则并强杀后续 strict 规则！
+        let malicious = sim.evaluate_committed_creds(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 6002,
+            binary_path: "/usr/bin/python3".into(),
+            args: "-c import socket; s.socket.connect(('1.2.3.4',4444))".into(),
+            ..Default::default()
+        });
+        assert_eq!(malicious.ret_errno, 0);
+        assert!(
+            malicious.sigkilled,
+            "stage-2 committed_creds must not be short-circuited by leading non-strict rules"
+        );
+        let ev = malicious
+            .audit_event
+            .expect("following strictZeroToctou rule must emit audit event");
+        assert_eq!(abi::c_bytes_to_str(&ev.rule_id), "strict-block-revshell");
+        assert_ne!(ev.action_taken & abi::ACT_STRICT_ZERO_TOCTOU, 0);
+    }
+
+    #[test]
+    fn evaluate_committed_creds_applies_state_mutation_when_not_sigkilled() {
+        let policy = LsmPolicy {
+            version: 37,
+            mode: ProtectionMode::Enforcing,
+            rules: vec![
+                // 阶段二 strictZeroToctou Post + UpdateState(Set=1, followChildren=true) 染色规则
+                PolicyRule {
+                    id: "strict-taint-script".into(),
+                    ioa_id: Some("IOA-STAGE2-TAINT".into()),
+                    hook: HookPoint::ProcessExec,
+                    selectors: vec![RuleSelector {
+                        match_binaries: Some(BinaryPredicate {
+                            operator: StringOp::In,
+                            values: vec!["/usr/bin/python3".into()],
+                            follow_children: true,
+                        }),
+                        match_args: Some(ArgsPredicate {
+                            operator: StringOp::Contains,
+                            values: vec!["payload.py".into()],
+                            strict_zero_toctou: true,
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Post,
+                        errno: None,
+                        update_state: Some(StateMutation::Set(1)),
+                    },
+                },
+                // 后续针对已染色进程及其子进程的 FileOpen 与 SocketConnect 阻断规则
+                PolicyRule {
+                    id: "block-tainted-secret-read".into(),
+                    ioa_id: Some("IOA-TAINTED-SECRET".into()),
+                    hook: HookPoint::FileOpen,
+                    selectors: vec![RuleSelector {
+                        match_paths: Some(PathPredicate {
+                            operator: StringOp::In,
+                            values: vec!["/etc/app/secret.key".into()],
+                            operations: vec![FileOp::Read],
+                        }),
+                        match_process: Some(ProcessPredicate {
+                            match_state: Some(StatePredicate {
+                                operator: StateMatchOp::Equal,
+                                value: 1,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Override,
+                        errno: Some(-13),
+                        update_state: None,
+                    },
+                },
+                PolicyRule {
+                    id: "block-tainted-c2-connect".into(),
+                    ioa_id: Some("IOA-TAINTED-C2".into()),
+                    hook: HookPoint::SocketConnect,
+                    selectors: vec![RuleSelector {
+                        match_network: Some(NetworkPredicate {
+                            cidrs: vec!["198.51.100.0/24".into()],
+                            ports: vec![PortRange {
+                                min: 4444,
+                                max: 4444,
+                            }],
+                            protocol: Some(NetProto::Tcp),
+                            negate_cidrs: false,
+                        }),
+                        match_process: Some(ProcessPredicate {
+                            match_state: Some(StatePredicate {
+                                operator: StateMatchOp::Equal,
+                                value: 1,
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    action: RuleAction {
+                        kind: ActionKind::Override,
+                        errno: Some(-1),
+                        update_state: None,
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut sim = PolicySimulator::new(9999);
+        sim.swap_policy(&compile(&policy).unwrap());
+
+        // 模拟阶段一 execve 仅看到伪装参数（TOCTOU 竞态绕过阶段一），放行提交基础身份
+        let stage1 = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 7001,
+            ppid: 1,
+            binary_path: "/usr/bin/python3".into(),
+            args: "benign.py".into(),
+            access_ops: abi::ACC_EXEC,
+            ..Default::default()
+        });
+        assert_eq!(stage1.ret_errno, 0);
+        assert!(stage1.audit_event.is_none());
+
+        // 阶段二 bprm_committed_creds 读取真实已提交参数 "payload.py"，命中 Post + Set(1, followChildren=true)
+        let stage2 = sim.evaluate_committed_creds(&SimCall {
+            hook_id: abi::HOOK_PROCESS_EXEC,
+            pid: 7001,
+            ppid: 1,
+            binary_path: "/usr/bin/python3".into(),
+            args: "payload.py".into(),
+            ..Default::default()
+        });
+        assert_eq!(stage2.ret_errno, 0);
+        assert!(!stage2.sigkilled);
+        let stage2_ev = stage2
+            .audit_event
+            .expect("stage-2 Post rule must emit audit event");
+        assert_eq!(
+            abi::c_bytes_to_str(&stage2_ev.rule_id),
+            "strict-taint-script"
+        );
+
+        // 1. 当前进程（pid=7001）后续访问敏感文件与外连 C2 必须因 state=1 被精确拦截
+        let file_res = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_OPEN,
+            pid: 7001,
+            ppid: 1,
+            target_path: "/etc/app/secret.key".into(),
+            access_ops: abi::ACC_READ,
+            ..Default::default()
+        });
+        assert_eq!(file_res.ret_errno, -13);
+        assert_eq!(
+            abi::c_bytes_to_str(&file_res.audit_event.unwrap().rule_id),
+            "block-tainted-secret-read"
+        );
+
+        let net_res = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_SOCKET_CONNECT,
+            pid: 7001,
+            ppid: 1,
+            remote_ip: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42))),
+            remote_port: 4444,
+            remote_proto: abi::IPPROTO_TCP_VAL,
+            ..Default::default()
+        });
+        assert_eq!(net_res.ret_errno, -1);
+        assert_eq!(
+            abi::c_bytes_to_str(&net_res.audit_event.unwrap().rule_id),
+            "block-tainted-c2-connect"
+        );
+
+        // 2. 派生子进程（pid=7002, ppid=7001）因 followChildren=true 继承 state=1，同样触发阻断
+        let child_file_res = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_OPEN,
+            pid: 7002,
+            ppid: 7001,
+            target_path: "/etc/app/secret.key".into(),
+            access_ops: abi::ACC_READ,
+            ..Default::default()
+        });
+        assert_eq!(child_file_res.ret_errno, -13);
+
+        // 3. ObserveOnly / Compatible 模式下阻断规则在阶段二不强杀（would_block），但仍应写入染色状态
+        for mode in [ProtectionMode::ObserveOnly, ProtectionMode::Compatible] {
+            let mut mode_policy = policy.clone();
+            mode_policy.mode = mode;
+            mode_policy.rules[0].action.kind = ActionKind::Sigkill;
+            let mut sim2 = PolicySimulator::new(9999);
+            sim2.swap_policy(&compile(&mode_policy).unwrap());
+
+            let s2 = sim2.evaluate_committed_creds(&SimCall {
+                hook_id: abi::HOOK_PROCESS_EXEC,
+                pid: 7101,
+                ppid: 1,
+                binary_path: "/usr/bin/python3".into(),
+                args: "payload.py".into(),
+                ..Default::default()
+            });
+            assert!(!s2.sigkilled);
+            let s2_ev = s2.audit_event.expect("would_block audit event expected");
+            assert_ne!(s2_ev.action_taken & abi::ACT_WOULD_BLOCK, 0);
+
+            let follow_up = sim2.evaluate(&SimCall {
+                hook_id: abi::HOOK_FILE_OPEN,
+                pid: 7101,
+                ppid: 1,
+                target_path: "/etc/app/secret.key".into(),
+                access_ops: abi::ACC_READ,
+                ..Default::default()
+            });
+            let ev = follow_up
+                .audit_event
+                .expect("state tainted in non-killing stage-2 must trigger downstream matchState");
+            assert_eq!(
+                abi::c_bytes_to_str(&ev.rule_id),
+                "block-tainted-secret-read"
+            );
+            if mode == ProtectionMode::Compatible {
+                assert_eq!(follow_up.ret_errno, -13);
+            } else {
+                assert_eq!(follow_up.ret_errno, 0);
+            }
+        }
     }
 }

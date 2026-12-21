@@ -744,6 +744,7 @@ pub(crate) fn missing_hooks_degrade_reason(
             check_hook(&mut required, "sys_enter_execve");
         }
         if c.parent_bin_op != abi::STR_OP_NONE
+            || c.parent_container_filter != abi::FILTER_ANY
             || c.state_op != abi::STATE_OP_NONE
             || (c.action_flags & (abi::ACT_STATE_SET | abi::ACT_FOLLOW_CHILDREN)) != 0
         {
@@ -1926,6 +1927,57 @@ mod tests {
     }
 
     #[test]
+    fn parent_in_container_requires_task_alloc_hook_or_reports_degraded() {
+        for (parent_val, expected_filter) in [
+            (true, abi::FILTER_REQUIRE_TRUE),
+            (false, abi::FILTER_REQUIRE_FALSE),
+        ] {
+            let policy_json = format!(
+                r#"{{
+                    "version": 1,
+                    "mode": "compatible",
+                    "selfDefense": {{ "protectProcess": false, "protectFiles": false, "protectBpf": false, "protectMounts": false }},
+                    "rules": [
+                        {{
+                            "id": "container-child-shell",
+                            "ioaId": "IOA-CONT-SHELL-001",
+                            "hook": "process_exec",
+                            "selectors": [
+                                {{
+                                    "matchProcess": {{
+                                        "inContainer": true,
+                                        "parentInContainer": {parent_val}
+                                    }},
+                                    "matchBinaries": {{ "operator": "in", "values": ["/bin/sh"] }}
+                                }}
+                            ],
+                            "action": {{ "kind": "post" }}
+                        }}
+                    ]
+                }}"#
+            );
+            let policy: LsmPolicy = serde_json::from_str(&policy_json).unwrap();
+            let compiled = compiler::compile(&policy).unwrap();
+            assert_eq!(compiled.clauses[0].parent_container_filter, expected_filter);
+
+            let attached_without_task_alloc: HashSet<&'static str> =
+                ["bprm_check_security"].into_iter().collect();
+            let reason = missing_hooks_degrade_reason(&compiled, &attached_without_task_alloc);
+            assert!(
+                reason.as_deref().is_some_and(|r| r.contains("task_alloc")),
+                "缺少 task_alloc 挂点时 parentInContainer={parent_val} 策略必须上报降级原因，实测：{reason:?}"
+            );
+
+            let attached_full: HashSet<&'static str> =
+                ["bprm_check_security", "task_alloc"].into_iter().collect();
+            assert_eq!(
+                missing_hooks_degrade_reason(&compiled, &attached_full),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn sleepable_task_storage_requires_linux_5_17_or_newer() {
         assert!(check_lsm_kernel_version(5, 11, 0).is_err());
         assert!(check_lsm_kernel_version(5, 15, 160).is_err());
@@ -1935,77 +1987,71 @@ mod tests {
         assert!(check_lsm_kernel_version(6, 12, 0).is_ok());
     }
 
-    #[test]
-    fn compiled_lsm_bpf_isolates_net_sets_from_sleepable_hooks_and_relocates_rcu_kfuncs() {
-        use std::collections::{BTreeMap, BTreeSet, HashMap};
-        use std::process::Command;
+    struct BpfCallGraph {
+        fn_relocs: std::collections::BTreeMap<(String, String), Vec<(String, String)>>,
+        fn_calls: std::collections::BTreeMap<(String, String), BTreeSet<String>>,
+    }
 
-        fn find_tool(preferred: &str, fallback: &str) -> Option<String> {
-            for cand in [preferred, fallback] {
-                if Command::new(cand).arg("--version").output().is_ok() {
-                    return Some(cand.to_string());
+    impl BpfCallGraph {
+        fn collect_reachable(
+            &self,
+            start_sec: &str,
+            start_fn: &str,
+        ) -> (BTreeSet<String>, BTreeSet<String>) {
+            let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut stack = vec![(start_sec.to_string(), start_fn.to_string())];
+            let mut fns = BTreeSet::new();
+            let mut syms = BTreeSet::new();
+            while let Some(node) = stack.pop() {
+                if !visited.insert(node.clone()) {
+                    continue;
+                }
+                if node.0 == ".text" {
+                    fns.insert(node.1.clone());
+                }
+                if let Some(rels) = self.fn_relocs.get(&node) {
+                    for (_, s) in rels {
+                        syms.insert(s.clone());
+                    }
+                }
+                if let Some(callees) = self.fn_calls.get(&node) {
+                    for c in callees {
+                        stack.push((".text".to_string(), c.clone()));
+                    }
                 }
             }
-            None
+            (fns, syms)
+        }
+    }
+
+    fn parse_bpf_call_graph(text: &str) -> BpfCallGraph {
+        use std::collections::{BTreeMap, HashMap};
+
+        #[derive(Clone, Copy)]
+        enum PendingInsn {
+            PseudoCall {
+                insn_idx: i64,
+                imm_i32: i32,
+            },
+            LdImm64 {
+                insn_idx: i64,
+                src_reg: u8,
+                imm_u64: u64,
+                imm_i32: i32,
+            },
         }
 
-        let Some(clang) = find_tool("/opt/homebrew/opt/llvm/bin/clang", "clang") else {
-            return;
-        };
-        let Some(objdump) = find_tool("/opt/homebrew/opt/llvm/bin/llvm-objdump", "llvm-objdump")
-        else {
-            return;
-        };
-
-        let bpf_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bpf");
-        let src = bpf_dir.join("lsm/xdr_lsm.bpf.c");
-        let include = bpf_dir.join("include");
-        let tmp_dir = std::env::temp_dir().join(format!("xdr-lsm-cg-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&tmp_dir).unwrap();
-        let obj_path = tmp_dir.join("xdr_lsm.bpf.o");
-
-        let compile = Command::new(&clang)
-            .args([
-                "-target",
-                "bpfel",
-                "-D__TARGET_ARCH_x86",
-                "-O2",
-                "-g",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-I",
-            ])
-            .arg(&include)
-            .arg("-c")
-            .arg(&src)
-            .arg("-o")
-            .arg(&obj_path)
-            .output()
-            .unwrap();
-        if !compile.status.success() {
-            let stderr = String::from_utf8_lossy(&compile.stderr);
-            if stderr.contains("unable to create target") || stderr.contains("unknown target") {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return;
+        fn parse_text_section_sym(sym: &str) -> Option<u64> {
+            if sym == ".text" {
+                Some(0)
+            } else if let Some(hex) = sym.strip_prefix(".text+0x") {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                None
             }
-            let _ = fs::remove_dir_all(&tmp_dir);
-            panic!("编译 xdr_lsm.bpf.c 失败：{stderr}");
         }
 
-        let dump = Command::new(&objdump)
-            .args(["-d", "-r"])
-            .arg(&obj_path)
-            .output()
-            .unwrap();
-        assert!(
-            dump.status.success(),
-            "llvm-objdump 失败：{}",
-            String::from_utf8_lossy(&dump.stderr)
-        );
-        let text = String::from_utf8_lossy(&dump.stdout);
-
-        // Pass 1：收集 .text 中每个子程序的字节偏移 -> 符号名
+        // Pass 1：收集 .text 中每个子程序的字节偏移 -> 符号名，以及各节全部函数入口
         let mut text_addr_to_fn: HashMap<u64, String> = HashMap::new();
         let mut fn_relocs: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
         let mut fn_calls: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
@@ -2018,7 +2064,9 @@ mod tests {
                 sec = name.to_string();
                 continue;
             }
-            if let Some((hex_addr, rest)) = line.split_once(" <")
+            if !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && let Some((hex_addr, rest)) = line.split_once(" <")
                 && let Some(fn_name) = rest.strip_suffix(">:")
                 && let Ok(addr) = u64::from_str_radix(hex_addr.trim(), 16)
             {
@@ -2033,28 +2081,79 @@ mod tests {
                     .or_default();
             }
         }
+        let text_fn_names: HashSet<String> = text_addr_to_fn.values().cloned().collect();
 
-        // Pass 2：解析每个函数内的调用边（含跨节 R_BPF_64_32 .text 与节内 PC 相对 call）及全部重定位符号
+        let flush_pending =
+            |cur_sec: &str,
+             cur_fn: &Option<String>,
+             pending: &mut Option<(PendingInsn, bool)>,
+             calls: &mut BTreeMap<(String, String), BTreeSet<String>>| {
+                let Some((insn, relocated)) = pending.take() else {
+                    return;
+                };
+                if relocated || cur_sec != ".text" {
+                    return;
+                }
+                let Some(fname) = cur_fn else {
+                    return;
+                };
+                match insn {
+                    PendingInsn::PseudoCall { insn_idx, imm_i32 } => {
+                        let target_off = ((insn_idx + 1 + i64::from(imm_i32)) * 8) as u64;
+                        if let Some(callee) = text_addr_to_fn.get(&target_off) {
+                            calls
+                                .entry((cur_sec.to_string(), fname.clone()))
+                                .or_default()
+                                .insert(callee.clone());
+                        }
+                    }
+                    // 编码 3：.text 节内已预解析的 LD_IMM64（opcode=0x18，src_reg=4 BPF_PSEUDO_FUNC）
+                    PendingInsn::LdImm64 {
+                        insn_idx,
+                        src_reg: 4,
+                        imm_i32,
+                        ..
+                    } => {
+                        let target_off = ((insn_idx + 1 + i64::from(imm_i32)) * 8) as u64;
+                        let callee = text_addr_to_fn
+                        .get(&target_off)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "未在 .text 符号表找到 BPF_PSEUDO_FUNC 目标偏移 {target_off:#x}（insn_idx={insn_idx}, imm={imm_i32}）"
+                            )
+                        })
+                        .clone();
+                        calls
+                            .entry((cur_sec.to_string(), fname.clone()))
+                            .or_default()
+                            .insert(callee);
+                    }
+                    PendingInsn::LdImm64 { .. } => {}
+                }
+            };
+
+        // Pass 2：解析直接子程序调用（R_BPF_64_32 + 节内 PC 相对 call）与全部三种 bpf_loop 回调编码
+        // （1）R_BPF_64_64 <fn_name>、（2）R_BPF_64_64 .text 字节偏移、（3）节内 LD_IMM64 src_reg=4 BPF_PSEUDO_FUNC
         let mut cur_sec = String::new();
         let mut cur_fn: Option<String> = None;
-        let mut last_call_imm: Option<i32> = None;
+        let mut pending: Option<(PendingInsn, bool)> = None;
 
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("Disassembly of section ")
                 && let Some(name) = rest.strip_suffix(':')
             {
+                flush_pending(&cur_sec, &cur_fn, &mut pending, &mut fn_calls);
                 cur_sec = name.to_string();
                 cur_fn = None;
-                last_call_imm = None;
                 continue;
             }
-            if let Some((_, rest)) = line.split_once(" <")
-                && let Some(fn_name) = rest.strip_suffix(">:")
-                && !line.starts_with(' ')
+            if !line.starts_with(' ')
                 && !line.starts_with('\t')
+                && let Some((_, rest)) = line.split_once(" <")
+                && let Some(fn_name) = rest.strip_suffix(">:")
             {
+                flush_pending(&cur_sec, &cur_fn, &mut pending, &mut fn_calls);
                 cur_fn = Some(fn_name.to_string());
-                last_call_imm = None;
                 continue;
             }
             let Some(ref fname) = cur_fn else {
@@ -2062,7 +2161,7 @@ mod tests {
             };
             let trimmed = line.trim();
             if let Some((lhs, rhs)) = trimmed.split_once(':') {
-                // 重定位行：0000000000001348:  R_BPF_64_32\t.text
+                // 重定位行：0000000000001348:  R_BPF_64_32\t.text / R_BPF_64_64\t.text
                 if lhs.len() >= 8 && lhs.bytes().all(|b| b.is_ascii_hexdigit()) {
                     let mut parts = rhs.split_whitespace();
                     if let (Some(rtype), Some(sym)) = (parts.next(), parts.next()) {
@@ -2070,27 +2169,90 @@ mod tests {
                             .entry((cur_sec.clone(), fname.clone()))
                             .or_default()
                             .push((rtype.to_string(), sym.to_string()));
-                        if rtype == "R_BPF_64_32"
-                            && sym == ".text"
-                            && let Some(imm) = last_call_imm
-                        {
-                            let target_off = ((i64::from(imm) + 1) * 8) as u64;
-                            let callee = text_addr_to_fn
-                                .get(&target_off)
-                                .unwrap_or_else(|| {
-                                    panic!("未在 .text 符号表找到偏移 {target_off:#x}")
-                                })
-                                .clone();
-                            fn_calls
-                                .entry((cur_sec.clone(), fname.clone()))
-                                .or_default()
-                                .insert(callee);
+                        match rtype {
+                            "R_BPF_64_32" => {
+                                if let Some(addend) = parse_text_section_sym(sym) {
+                                    if let Some((
+                                        PendingInsn::PseudoCall { imm_i32, .. },
+                                        relocated,
+                                    )) = pending.as_mut()
+                                    {
+                                        *relocated = true;
+                                        let target_off = (((i64::from(*imm_i32) + 1) * 8) as u64)
+                                            .wrapping_add(addend);
+                                        let callee = text_addr_to_fn
+                                            .get(&target_off)
+                                            .unwrap_or_else(|| {
+                                                panic!(
+                                                    "未在 .text 符号表找到 R_BPF_64_32 偏移 {target_off:#x}"
+                                                )
+                                            })
+                                            .clone();
+                                        fn_calls
+                                            .entry((cur_sec.clone(), fname.clone()))
+                                            .or_default()
+                                            .insert(callee);
+                                    }
+                                } else {
+                                    if let Some((_, relocated)) = pending.as_mut() {
+                                        *relocated = true;
+                                    }
+                                    if text_fn_names.contains(sym) {
+                                        fn_calls
+                                            .entry((cur_sec.clone(), fname.clone()))
+                                            .or_default()
+                                            .insert(sym.to_string());
+                                    }
+                                }
+                            }
+                            "R_BPF_64_64" => {
+                                if text_fn_names.contains(sym) {
+                                    if let Some((_, relocated)) = pending.as_mut() {
+                                        *relocated = true;
+                                    }
+                                    fn_calls
+                                        .entry((cur_sec.clone(), fname.clone()))
+                                        .or_default()
+                                        .insert(sym.to_string());
+                                } else if let Some(addend) = parse_text_section_sym(sym) {
+                                    let Some((PendingInsn::LdImm64 { imm_u64, .. }, relocated)) =
+                                        pending.as_mut()
+                                    else {
+                                        panic!(
+                                            "R_BPF_64_64 {sym} 必须紧跟 LD_IMM64 指令（节 [{cur_sec}] 函数 {fname}）"
+                                        );
+                                    };
+                                    *relocated = true;
+                                    let target_off = imm_u64.wrapping_add(addend);
+                                    let callee = text_addr_to_fn
+                                        .get(&target_off)
+                                        .unwrap_or_else(|| {
+                                            panic!(
+                                                "未在 .text 符号表找到 R_BPF_64_64 字节偏移 {target_off:#x}"
+                                            )
+                                        })
+                                        .clone();
+                                    fn_calls
+                                        .entry((cur_sec.clone(), fname.clone()))
+                                        .or_default()
+                                        .insert(callee);
+                                } else if let Some((_, relocated)) = pending.as_mut() {
+                                    *relocated = true;
+                                }
+                            }
+                            _ => {
+                                if let Some((_, relocated)) = pending.as_mut() {
+                                    *relocated = true;
+                                }
+                            }
                         }
                     }
                     continue;
                 }
                 // 指令行：617:\t85 10 00 00 84 01 00 00\tcall 0x184
+                // 或：702:\t18 02 00 00 00 19 00 00 00 00 00 00 00 00 00 00\tr2 = 0x1900 ll
                 if let Ok(insn_idx) = lhs.parse::<i64>() {
+                    flush_pending(&cur_sec, &cur_fn, &mut pending, &mut fn_calls);
                     let tokens: Vec<&str> = rhs.split_whitespace().collect();
                     if tokens.len() >= 8
                         && tokens[0] == "85"
@@ -2104,86 +2266,150 @@ mod tests {
                             u8::from_str_radix(tokens[7], 16),
                         )
                     {
-                        let imm = i32::from_le_bytes([b0, b1, b2, b3]);
-                        last_call_imm = Some(imm);
-                        if cur_sec == ".text" {
-                            let target_off = ((insn_idx + 1 + i64::from(imm)) * 8) as u64;
-                            if let Some(callee) = text_addr_to_fn.get(&target_off) {
-                                fn_calls
-                                    .entry((cur_sec.clone(), fname.clone()))
-                                    .or_default()
-                                    .insert(callee.clone());
-                            }
-                        }
-                        continue;
+                        let imm_i32 = i32::from_le_bytes([b0, b1, b2, b3]);
+                        pending = Some((PendingInsn::PseudoCall { insn_idx, imm_i32 }, false));
+                    } else if tokens.len() >= 8
+                        && tokens[0] == "18"
+                        && let (Ok(b1), Ok(b4), Ok(b5), Ok(b6), Ok(b7)) = (
+                            u8::from_str_radix(tokens[1], 16),
+                            u8::from_str_radix(tokens[4], 16),
+                            u8::from_str_radix(tokens[5], 16),
+                            u8::from_str_radix(tokens[6], 16),
+                            u8::from_str_radix(tokens[7], 16),
+                        )
+                    {
+                        let src_reg = b1 >> 4;
+                        let imm_lo = u32::from_le_bytes([b4, b5, b6, b7]);
+                        let imm_i32 = i32::from_le_bytes([b4, b5, b6, b7]);
+                        let imm_hi = if tokens.len() >= 16
+                            && let (Ok(b12), Ok(b13), Ok(b14), Ok(b15)) = (
+                                u8::from_str_radix(tokens[12], 16),
+                                u8::from_str_radix(tokens[13], 16),
+                                u8::from_str_radix(tokens[14], 16),
+                                u8::from_str_radix(tokens[15], 16),
+                            ) {
+                            u32::from_le_bytes([b12, b13, b14, b15])
+                        } else {
+                            0
+                        };
+                        let imm_u64 = (u64::from(imm_hi) << 32) | u64::from(imm_lo);
+                        pending = Some((
+                            PendingInsn::LdImm64 {
+                                insn_idx,
+                                src_reg,
+                                imm_u64,
+                                imm_i32,
+                            },
+                            false,
+                        ));
                     }
-                }
-            }
-            last_call_imm = None;
-        }
-
-        let collect_reachable_relocs = |start_sec: &str, start_fn: &str| -> BTreeSet<String> {
-            let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut stack = vec![(start_sec.to_string(), start_fn.to_string())];
-            let mut syms = BTreeSet::new();
-            while let Some(node) = stack.pop() {
-                if !visited.insert(node.clone()) {
                     continue;
                 }
-                if let Some(rels) = fn_relocs.get(&node) {
-                    for (_, s) in rels {
-                        syms.insert(s.clone());
-                    }
-                }
-                if let Some(callees) = fn_calls.get(&node) {
-                    for c in callees {
-                        stack.push((".text".to_string(), c.clone()));
-                    }
-                }
             }
-            syms
+            flush_pending(&cur_sec, &cur_fn, &mut pending, &mut fn_calls);
+        }
+        flush_pending(&cur_sec, &cur_fn, &mut pending, &mut fn_calls);
+
+        BpfCallGraph {
+            fn_relocs,
+            fn_calls,
+        }
+    }
+
+    #[test]
+    fn bpf_call_graph_parser_handles_all_three_pseudo_func_encodings() {
+        // 覆盖三种 LLVM BPF_PSEUDO_FUNC 回调编码：
+        // 1) R_BPF_64_64 <named_cb>
+        // 2) R_BPF_64_64 .text（指令 imm 为 .text 字节偏移 0x20，而非 (imm+1)*8）
+        // 3) .text 内已解析 LD_IMM64（opcode=0x18, src_reg=4 BPF_PSEUDO_FUNC, target=(insn_idx+1+imm)*8）
+        let synthetic = "\
+Disassembly of section .text:
+
+0000000000000000 <named_cb>:
+       0:\t18 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00\tr1 = 0x0 ll
+\t\t0000000000000000:  R_BPF_64_64\tMAP_ONE
+       2:\t95 00 00 00 00 00 00 00\texit
+
+0000000000000020 <text_off_cb>:
+       4:\t18 42 00 00 03 00 00 00 00 00 00 00 00 00 00 00\tr2 = 0x3 ll
+       6:\t85 00 00 00 b5 00 00 00\tcall 0xb5
+       7:\t95 00 00 00 00 00 00 00\texit
+
+0000000000000040 <intra_pseudo_cb>:
+       8:\t18 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00\tr1 = 0x0 ll
+\t\t0000000000000040:  R_BPF_64_64\tNET_SETS_A
+      10:\t95 00 00 00 00 00 00 00\texit
+
+Disassembly of section lsm.s/synthetic_hook:
+
+0000000000000000 <hook_entry>:
+       0:\t18 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00\tr2 = 0x0 ll
+\t\t0000000000000000:  R_BPF_64_64\tnamed_cb
+       2:\t18 02 00 00 20 00 00 00 00 00 00 00 00 00 00 00\tr2 = 0x20 ll
+\t\t0000000000000010:  R_BPF_64_64\t.text
+       4:\t95 00 00 00 00 00 00 00\texit
+";
+        let cg = parse_bpf_call_graph(synthetic);
+        let (fns, syms) = cg.collect_reachable("lsm.s/synthetic_hook", "hook_entry");
+        assert!(fns.contains("named_cb"), "未识别 R_BPF_64_64 具名回调");
+        assert!(
+            fns.contains("text_off_cb"),
+            "未识别 R_BPF_64_64 .text 字节偏移回调"
+        );
+        assert!(
+            fns.contains("intra_pseudo_cb"),
+            "未识别节内 LD_IMM64 BPF_PSEUDO_FUNC(src_reg=4) 回调"
+        );
+        assert!(syms.contains("MAP_ONE"));
+        assert!(syms.contains("NET_SETS_A"));
+    }
+
+    #[test]
+    fn compiled_lsm_bpf_isolates_net_sets_from_sleepable_hooks_and_relocates_rcu_kfuncs() {
+        use std::process::Command;
+
+        fn find_bpf_clang() -> Option<String> {
+            let mut cands = Vec::new();
+            if let Ok(env_clang) = std::env::var("BPF_CLANG")
+                && !env_clang.trim().is_empty()
+            {
+                cands.push(env_clang);
+            }
+            cands.push("/opt/homebrew/opt/llvm/bin/clang".to_string());
+            cands.push("clang".to_string());
+            cands
+                .into_iter()
+                .find(|cand| Command::new(cand).arg("--version").output().is_ok())
+        }
+
+        fn find_objdump(clang: &str) -> Option<String> {
+            let mut cands = Vec::new();
+            if let Some(parent) = Path::new(clang).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                cands.push(parent.join("llvm-objdump").to_string_lossy().into_owned());
+            }
+            cands.push("/opt/homebrew/opt/llvm/bin/llvm-objdump".to_string());
+            cands.push("llvm-objdump".to_string());
+            cands
+                .into_iter()
+                .find(|cand| Command::new(cand).arg("--version").output().is_ok())
+        }
+
+        let Some(clang) = find_bpf_clang() else {
+            return;
+        };
+        let Some(objdump) = find_objdump(&clang) else {
+            return;
         };
 
-        let mut sleepable_count = 0usize;
-        let mut net_hook_count = 0usize;
-        for (s, f) in fn_calls.keys() {
-            if s == ".text" {
-                continue;
-            }
-            let syms = collect_reachable_relocs(s, f);
-            if s.starts_with("lsm.s/") {
-                sleepable_count += 1;
-                assert!(
-                    !syms.contains("NET_SETS_A") && !syms.contains("NET_SETS_B"),
-                    "睡眠型程序 [{s}] {f} 及其可达子程序绝不能引用 LPM_TRIE NET_SETS_{{A,B}}，实测：{syms:?}"
-                );
-                if s != "lsm.s/file_ioctl" {
-                    assert!(
-                        syms.contains("bpf_rcu_read_lock") && syms.contains("bpf_rcu_read_unlock"),
-                        "睡眠型程序 [{s}] {f} 访问 group_leader 必须受 bpf_rcu_read_lock/unlock 保护"
-                    );
-                }
-            } else {
-                assert!(
-                    !syms.contains("bpf_rcu_read_lock") && !syms.contains("bpf_rcu_read_unlock"),
-                    "非睡眠程序 [{s}] {f} 绝不能调用 bpf_rcu_read_lock/unlock，实测：{syms:?}"
-                );
-                if matches!(
-                    s.as_str(),
-                    "lsm/socket_connect" | "lsm/socket_bind" | "lsm/socket_sendmsg"
-                ) {
-                    net_hook_count += 1;
-                    assert!(
-                        syms.contains("NET_SETS_A") && syms.contains("NET_SETS_B"),
-                        "网络挂点 [{s}] {f} 必须保持对双槽 NET_SETS_{{A,B}} 的访问"
-                    );
-                }
-            }
-        }
-        assert!(sleepable_count >= 5, "应覆盖全部 5 个睡眠型 lsm.s/* 挂点");
-        assert_eq!(net_hook_count, 3, "应覆盖全部 3 个网络 lsm/socket_* 挂点");
+        let bpf_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bpf");
+        let src = bpf_dir.join("lsm/xdr_lsm.bpf.c");
+        let include = bpf_dir.join("include");
+        let tmp_dir = std::env::temp_dir().join(format!("xdr-lsm-cg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp_dir).unwrap();
 
-        // 同步验证 prepare_lsm_elf_for_aya 在 Linux 6.2+（含 RCU kfunc）与 Linux 5.17-6.1（无 RCU kfunc）的真实重定位与 .BTF 净化
+        // 构造模拟 vmlinux BTF，供双架构预重定位验证复用
         fn build_mock_vmlinux_btf(funcs: &[&str]) -> Vec<u8> {
             let mut strs = vec![0u8];
             let mut types = Vec::new();
@@ -2213,57 +2439,205 @@ mod tests {
             blob
         }
 
-        let raw_elf = fs::read(&obj_path).unwrap();
         let vmlinux_62 = build_mock_vmlinux_btf(&["bpf_rcu_read_lock", "bpf_rcu_read_unlock"]);
         assert_eq!(btf_func_type_id(&vmlinux_62, "bpf_rcu_read_lock"), Some(2));
         assert_eq!(
             btf_func_type_id(&vmlinux_62, "bpf_rcu_read_unlock"),
             Some(3)
         );
-
-        let patched_62 = prepare_lsm_elf_for_aya(&raw_elf, Some(&vmlinux_62)).unwrap();
-        let p62_path = tmp_dir.join("xdr_lsm_62.bpf.o");
-        fs::write(&p62_path, &patched_62).unwrap();
-        let dump_62 = Command::new(&objdump)
-            .args(["-d", "-r"])
-            .arg(&p62_path)
-            .output()
-            .unwrap();
-        assert!(dump_62.status.success());
-        let text_62 = String::from_utf8_lossy(&dump_62.stdout);
-        assert!(
-            !text_62.contains("R_BPF_64_32\tbpf_rcu_read_lock")
-                && !text_62.contains("R_BPF_64_64\tbpf_rcu_read_lock")
-                && !text_62.contains("R_BPF_64_32\tbpf_rcu_read_unlock")
-                && !text_62.contains("R_BPF_64_64\tbpf_rcu_read_unlock"),
-            "预重定位后可执行节不得残留未解析的 bpf_rcu_read_* 重定位"
-        );
-        // src_reg=2 (0x20), imm=2 (bpf_rcu_read_lock) 与 imm=3 (bpf_rcu_read_unlock)
-        assert!(
-            text_62.contains("85 20 00 00 02 00 00 00"),
-            "Linux 6.2+ 预重定位必须生成 BPF_PSEUDO_KFUNC_CALL(bpf_rcu_read_lock=2)"
-        );
-        assert!(
-            text_62.contains("85 20 00 00 03 00 00 00"),
-            "Linux 6.2+ 预重定位必须生成 BPF_PSEUDO_KFUNC_CALL(bpf_rcu_read_unlock=3)"
-        );
-
         let vmlinux_517 = build_mock_vmlinux_btf(&["other_func"]);
-        let patched_517 = prepare_lsm_elf_for_aya(&raw_elf, Some(&vmlinux_517)).unwrap();
-        let p517_path = tmp_dir.join("xdr_lsm_517.bpf.o");
-        fs::write(&p517_path, &patched_517).unwrap();
-        let dump_517 = Command::new(&objdump)
-            .args(["-d", "-r"])
-            .arg(&p517_path)
-            .output()
-            .unwrap();
-        assert!(dump_517.status.success());
-        let text_517 = String::from_utf8_lossy(&dump_517.stdout);
-        assert!(
-            !text_517.contains("R_BPF_64_32\tbpf_rcu_read_lock")
-                && !text_517.contains("85 20 00 00"),
-            "Linux 5.17-6.1 无 RCU kfunc 时必须裁剪为安全空操作且零残留 kfunc 调用"
-        );
+
+        for (arch_name, arch_macro) in [
+            ("x86", "-D__TARGET_ARCH_x86"),
+            ("arm64", "-D__TARGET_ARCH_arm64"),
+        ] {
+            let obj_path = tmp_dir.join(format!("xdr_lsm_{arch_name}.bpf.o"));
+            let compile = Command::new(&clang)
+                .args([
+                    "-target", "bpfel", arch_macro, "-O2", "-g", "-Wall", "-Wextra", "-Werror",
+                    "-I",
+                ])
+                .arg(&include)
+                .arg("-c")
+                .arg(&src)
+                .arg("-o")
+                .arg(&obj_path)
+                .output()
+                .unwrap();
+            if !compile.status.success() {
+                let stderr = String::from_utf8_lossy(&compile.stderr);
+                if stderr.contains("unable to create target") || stderr.contains("unknown target") {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return;
+                }
+                let _ = fs::remove_dir_all(&tmp_dir);
+                panic!("编译 {arch_name} xdr_lsm.bpf.c 失败：{stderr}");
+            }
+
+            let dump = Command::new(&objdump)
+                .args(["-d", "-r"])
+                .arg(&obj_path)
+                .output()
+                .unwrap();
+            assert!(
+                dump.status.success(),
+                "{arch_name} llvm-objdump 失败：{}",
+                String::from_utf8_lossy(&dump.stderr)
+            );
+            let text = String::from_utf8_lossy(&dump.stdout);
+            let cg = parse_bpf_call_graph(&text);
+
+            // 非空洞门禁：确保调用图真实穿透 bpf_loop 回调边发现了全部核心回调子程序
+            let mut all_discovered_callees: BTreeSet<String> = BTreeSet::new();
+            for callees in cg.fn_calls.values() {
+                all_discovered_callees.extend(callees.iter().cloned());
+            }
+            for required_cb in [
+                "eval_net_clause_step",
+                "eval_host_clause_step",
+                "str_cmp_step",
+                "args_contains_step",
+                "stage_exec_args_step",
+                "extract_committed_args_chunk_step",
+                "extract_committed_args_byte_step",
+            ] {
+                assert!(
+                    all_discovered_callees.contains(required_cb),
+                    "[{arch_name}] ELF 调用图未穿透 bpf_loop 发现关键回调 {required_cb}（避免空洞通过），已发现：{all_discovered_callees:?}"
+                );
+            }
+
+            let mut sleepable_count = 0usize;
+            let mut net_hook_count = 0usize;
+            let mut saw_committed_creds = false;
+            let mut exec_stage1_count = 0usize;
+            for (s, f) in cg.fn_calls.keys() {
+                if s == ".text" {
+                    continue;
+                }
+                let (fns, syms) = cg.collect_reachable(s, f);
+                if s.starts_with("lsm.s/") {
+                    sleepable_count += 1;
+                    assert!(
+                        !syms.contains("NET_SETS_A") && !syms.contains("NET_SETS_B"),
+                        "[{arch_name}] 睡眠型程序 [{s}] {f} 及其可达回调绝不能引用 LPM_TRIE NET_SETS_{{A,B}}，可达函数：{fns:?}，重定位：{syms:?}"
+                    );
+                    if s != "lsm.s/file_ioctl" {
+                        assert!(
+                            syms.contains("bpf_rcu_read_lock")
+                                && syms.contains("bpf_rcu_read_unlock"),
+                            "[{arch_name}] 睡眠型程序 [{s}] {f} 访问 group_leader 必须受 bpf_rcu_read_lock/unlock 保护"
+                        );
+                        assert!(
+                            fns.contains("eval_host_clause_step"),
+                            "[{arch_name}] 睡眠型业务挂点 [{s}] {f} 必须经 bpf_loop 触达 eval_host_clause_step，实测：{fns:?}"
+                        );
+                    }
+                    if s == "lsm.s/bprm_committed_creds" {
+                        saw_committed_creds = true;
+                        assert!(
+                            fns.contains("eval_host_clause_step")
+                                && fns.contains("str_cmp_step")
+                                && fns.contains("args_contains_step")
+                                && fns.contains("extract_committed_args_chunk_step")
+                                && fns.contains("extract_committed_args_byte_step"),
+                            "[{arch_name}] lsm.s/bprm_committed_creds 必须经 bpf_loop 触达 eval_host_clause_step/str_cmp_step/args_contains_step/extract_committed_args_{{chunk,byte}}_step，实测：{fns:?}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        !syms.contains("bpf_rcu_read_lock")
+                            && !syms.contains("bpf_rcu_read_unlock"),
+                        "[{arch_name}] 非睡眠程序 [{s}] {f} 绝不能调用 bpf_rcu_read_lock/unlock，实测：{syms:?}"
+                    );
+                    if matches!(
+                        s.as_str(),
+                        "tracepoint/syscalls/sys_enter_execve"
+                            | "tracepoint/syscalls/sys_enter_execveat"
+                    ) {
+                        exec_stage1_count += 1;
+                        assert!(
+                            fns.contains("stage_exec_args_step"),
+                            "[{arch_name}] 阶段一 execve tracepoint [{s}] {f} 必须经 bpf_loop 触达 stage_exec_args_step，实测：{fns:?}"
+                        );
+                    }
+                    if matches!(
+                        s.as_str(),
+                        "lsm/socket_connect" | "lsm/socket_bind" | "lsm/socket_sendmsg"
+                    ) {
+                        net_hook_count += 1;
+                        assert!(
+                            fns.contains("eval_net_clause_step"),
+                            "[{arch_name}] 网络挂点 [{s}] {f} 必须经 bpf_loop 触达 eval_net_clause_step，实测：{fns:?}"
+                        );
+                        assert!(
+                            syms.contains("NET_SETS_A") && syms.contains("NET_SETS_B"),
+                            "[{arch_name}] 网络挂点 [{s}] {f} 必须经回调保持对双槽 NET_SETS_{{A,B}} 的访问，实测：{syms:?}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                sleepable_count >= 5,
+                "[{arch_name}] 应覆盖全部 5 个睡眠型 lsm.s/* 挂点，实测 {sleepable_count}"
+            );
+            assert!(
+                saw_committed_creds,
+                "[{arch_name}] 必须覆盖 lsm.s/bprm_committed_creds 挂点"
+            );
+            assert_eq!(
+                exec_stage1_count, 2,
+                "[{arch_name}] 应覆盖全部 2 个阶段一 execve/execveat tracepoint 挂点"
+            );
+            assert_eq!(
+                net_hook_count, 3,
+                "[{arch_name}] 应覆盖全部 3 个网络 lsm/socket_* 挂点"
+            );
+
+            // 同步验证 prepare_lsm_elf_for_aya 在 Linux 6.2+（含 RCU kfunc）与 Linux 5.17-6.1（无 RCU kfunc）的真实重定位与 .BTF 净化
+            let raw_elf = fs::read(&obj_path).unwrap();
+            let patched_62 = prepare_lsm_elf_for_aya(&raw_elf, Some(&vmlinux_62)).unwrap();
+            let p62_path = tmp_dir.join(format!("xdr_lsm_{arch_name}_62.bpf.o"));
+            fs::write(&p62_path, &patched_62).unwrap();
+            let dump_62 = Command::new(&objdump)
+                .args(["-d", "-r"])
+                .arg(&p62_path)
+                .output()
+                .unwrap();
+            assert!(dump_62.status.success());
+            let text_62 = String::from_utf8_lossy(&dump_62.stdout);
+            assert!(
+                !text_62.contains("R_BPF_64_32\tbpf_rcu_read_lock")
+                    && !text_62.contains("R_BPF_64_64\tbpf_rcu_read_lock")
+                    && !text_62.contains("R_BPF_64_32\tbpf_rcu_read_unlock")
+                    && !text_62.contains("R_BPF_64_64\tbpf_rcu_read_unlock"),
+                "[{arch_name}] 预重定位后可执行节不得残留未解析的 bpf_rcu_read_* 重定位"
+            );
+            assert!(
+                text_62.contains("85 20 00 00 02 00 00 00"),
+                "[{arch_name}] Linux 6.2+ 预重定位必须生成 BPF_PSEUDO_KFUNC_CALL(bpf_rcu_read_lock=2)"
+            );
+            assert!(
+                text_62.contains("85 20 00 00 03 00 00 00"),
+                "[{arch_name}] Linux 6.2+ 预重定位必须生成 BPF_PSEUDO_KFUNC_CALL(bpf_rcu_read_unlock=3)"
+            );
+
+            let patched_517 = prepare_lsm_elf_for_aya(&raw_elf, Some(&vmlinux_517)).unwrap();
+            let p517_path = tmp_dir.join(format!("xdr_lsm_{arch_name}_517.bpf.o"));
+            fs::write(&p517_path, &patched_517).unwrap();
+            let dump_517 = Command::new(&objdump)
+                .args(["-d", "-r"])
+                .arg(&p517_path)
+                .output()
+                .unwrap();
+            assert!(dump_517.status.success());
+            let text_517 = String::from_utf8_lossy(&dump_517.stdout);
+            assert!(
+                !text_517.contains("R_BPF_64_32\tbpf_rcu_read_lock")
+                    && !text_517.contains("85 20 00 00"),
+                "[{arch_name}] Linux 5.17-6.1 无 RCU kfunc 时必须裁剪为安全空操作且零残留 kfunc 调用"
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

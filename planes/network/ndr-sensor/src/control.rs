@@ -4,9 +4,10 @@
 //! three-mode control loops (`grpc` / `https-json` / `static`), and idle
 //! keepalive / self-audit scheduler (`XDR_KEEPALIVE_INTERVAL_SECS`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,9 @@ use tokio::sync::Semaphore;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use xdr_netsec_engine::{CompiledNetSecPolicy, NetSecPolicy, PassiveMode};
+use xdr_netsec_engine::{
+    CompiledNetSecPolicy, NetSecPolicy, PassiveMode, PolicyError, canonicalize_ip,
+};
 use xdr_proto::http_client::HttpClient;
 use xdr_proto::pb::agent_service_client::AgentServiceClient;
 use xdr_proto::pb::command_result::Status;
@@ -51,6 +54,30 @@ fn passive_mode_label(mode: PassiveMode) -> &'static str {
     }
 }
 
+fn normalize_local_beacon_endpoints(endpoints: Vec<(IpAddr, u16)>) -> Vec<(IpAddr, u16)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (ip, port) in endpoints {
+        if port == 0 {
+            continue;
+        }
+        let pair = (canonicalize_ip(ip), port);
+        if seen.insert(pair) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+fn apply_local_beacon_exclusions(
+    compiled: &mut CompiledNetSecPolicy,
+    local_endpoints: &[(IpAddr, u16)],
+) {
+    for &(ip, port) in local_endpoints {
+        compiled.add_beacon_exclude_endpoint(ip, port);
+    }
+}
+
 /// Lock-free compiled network policy manager backed by [`ArcSwap`].
 ///
 /// Packet-processing workers inspect [`PolicyManager::generation`] atomically
@@ -58,6 +85,7 @@ fn passive_mode_label(mode: PassiveMode) -> &'static str {
 pub struct PolicyManager {
     policy_dsse_path: PathBuf,
     default_seed: u16,
+    local_beacon_exclude_endpoints: Vec<(IpAddr, u16)>,
     active: ArcSwap<CompiledNetSecPolicy>,
     applied_version: AtomicU64,
     generation: AtomicU64,
@@ -67,17 +95,43 @@ pub struct PolicyManager {
 impl PolicyManager {
     /// Initializes the manager with the built-in baseline detection policy.
     pub fn new(policy_dsse_path: PathBuf, default_seed: u16) -> Result<Arc<Self>, String> {
+        Self::new_with_beacon_exclusions(policy_dsse_path, default_seed, Vec::new())
+    }
+
+    /// Initializes the manager with built-in baseline rules plus sensor-local
+    /// configured control/OTLP `(server_ip, server_port)` exclusions merged
+    /// onto each compiled policy AFTER remote policy validation (`OWN-H04`).
+    pub fn new_with_beacon_exclusions(
+        policy_dsse_path: PathBuf,
+        default_seed: u16,
+        local_beacon_exclude_endpoints: Vec<(IpAddr, u16)>,
+    ) -> Result<Arc<Self>, String> {
+        let normalized = normalize_local_beacon_endpoints(local_beacon_exclude_endpoints);
         let baseline = default_baseline_policy(default_seed);
-        let compiled = CompiledNetSecPolicy::compile(baseline)
+        let mut compiled = CompiledNetSecPolicy::compile(baseline)
             .map_err(|e| format!("failed compiling baseline NetSecPolicy: {e}"))?;
+        apply_local_beacon_exclusions(&mut compiled, &normalized);
         Ok(Arc::new(Self {
             policy_dsse_path,
             default_seed,
+            local_beacon_exclude_endpoints: normalized,
             active: ArcSwap::from_pointee(compiled),
             applied_version: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             persist_lock: Mutex::new(()),
         }))
+    }
+
+    /// Validates and compiles a remote/persisted `NetSecPolicy` FIRST (enforcing
+    /// the remote `MAX_BEACON_EXCLUDE_ENDPOINTS` cap before local merging), and
+    /// only after compilation succeeds merges sensor-local control/OTLP endpoints.
+    fn compile_with_local_exclusions(
+        &self,
+        policy: NetSecPolicy,
+    ) -> Result<CompiledNetSecPolicy, PolicyError> {
+        let mut compiled = CompiledNetSecPolicy::compile(policy)?;
+        apply_local_beacon_exclusions(&mut compiled, &self.local_beacon_exclude_endpoints);
+        Ok(compiled)
     }
 
     pub fn policy_path(&self) -> &Path {
@@ -153,7 +207,8 @@ impl PolicyManager {
                         policy.community_id_seed =
                             policy.effective_community_id_seed(self.default_seed);
                         let ver = policy.policy_version;
-                        let compiled = CompiledNetSecPolicy::compile(policy)
+                        let compiled = self
+                            .compile_with_local_exclusions(policy)
                             .map_err(|e| format!("failed compiling persisted NetSecPolicy: {e}"))?;
                         Ok((ver, Arc::new(compiled)))
                     })();
@@ -255,7 +310,7 @@ impl PolicyManager {
                         policy.community_id_seed =
                             policy.effective_community_id_seed(self.default_seed);
                         let ver = policy.policy_version;
-                        if let Ok(compiled) = CompiledNetSecPolicy::compile(policy) {
+                        if let Ok(compiled) = self.compile_with_local_exclusions(policy) {
                             self.commit_compiled(ver, Arc::new(compiled), health);
                             health.set_policy_integrity_tampered(false, None);
                             return None;
@@ -299,7 +354,8 @@ impl PolicyManager {
         }
         policy.community_id_seed = policy.effective_community_id_seed(self.default_seed);
         let ver = policy.policy_version;
-        let compiled = CompiledNetSecPolicy::compile(policy)
+        let compiled = self
+            .compile_with_local_exclusions(policy)
             .map_err(|e| format!("NetSecPolicy compilation failed: {e}"))?;
 
         // Atomically persist exact DSSE envelope bytes (0600, O_NOFOLLOW, sync_all + rename).
@@ -349,7 +405,8 @@ impl PolicyManager {
             ));
         }
         policy.community_id_seed = policy.effective_community_id_seed(self.default_seed);
-        let compiled = CompiledNetSecPolicy::compile(policy)
+        let compiled = self
+            .compile_with_local_exclusions(policy)
             .map_err(|e| format!("NetSecPolicy compilation failed: {e}"))?;
 
         self.commit_compiled(expected_version, Arc::new(compiled), health);
@@ -371,9 +428,8 @@ impl PolicyManager {
     }
 
     fn fallback_to_baseline(&self, health: &SensorHealth) {
-        if let Ok(compiled) =
-            CompiledNetSecPolicy::compile(default_baseline_policy(self.default_seed))
-        {
+        let baseline = default_baseline_policy(self.default_seed);
+        if let Ok(compiled) = self.compile_with_local_exclusions(baseline) {
             let mode_label = passive_mode_label(compiled.policy.mode);
             let rules_len = compiled.policy.rules.len();
             self.active.store(Arc::new(compiled));
@@ -1611,7 +1667,7 @@ fn collect_local_ips() -> Vec<String> {
 
 pub fn build_register_request() -> RegisterRequest {
     RegisterRequest {
-        hostname: gethostname::gethostname().to_string_lossy().into_owned(),
+        hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.to_string(),
         ip_addrs: collect_local_ips(),
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1627,7 +1683,7 @@ pub fn build_register_request() -> RegisterRequest {
 
 pub fn build_http_enroll_request() -> HttpEnrollRequest {
     HttpEnrollRequest {
-        hostname: gethostname::gethostname().to_string_lossy().into_owned(),
+        hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.to_string(),
         ip_addrs: collect_local_ips(),
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1770,4 +1826,250 @@ fn extract_static_policy_json(text: &str) -> String {
         return bundle.raw_policy;
     }
     text.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use ed25519_dalek::SigningKey;
+    use xdr_netsec_engine::MAX_BEACON_EXCLUDE_ENDPOINTS;
+    use xdr_proto::{PolicyBundlePayload, RoleKey, dsse};
+
+    fn temp_policy_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("xdr-ndr-ctrl-{tag}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("network-policy.dsse.json");
+        (dir, path)
+    }
+
+    fn make_remote_endpoints(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| {
+                let b2 = ((i / 250) % 250) as u8;
+                let b3 = ((i % 250) + 1) as u8;
+                format!("198.18.{b2}.{b3}:9443")
+            })
+            .collect()
+    }
+
+    fn signed_policy_bundle(key: &SigningKey, policy: &NetSecPolicy) -> DsseEnvelope {
+        let bundle = PolicyBundlePayload {
+            scope: "fleet".to_string(),
+            policy_kind: POLICY_KIND_NETWORK.to_string(),
+            policy_version: policy.policy_version,
+            key_epoch: 1,
+            raw_policy: serde_json::to_string(policy).expect("serialize policy"),
+        };
+        dsse::sign(
+            PAYLOAD_TYPE_POLICY_BUNDLE,
+            serde_json::to_vec(&bundle).expect("serialize bundle"),
+            key,
+        )
+    }
+
+    fn pinned_trust(key: &SigningKey) -> TrustState {
+        TrustState {
+            policy_signer: Some(RoleKey {
+                pubkey: key.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            ..TrustState::default()
+        }
+    }
+
+    #[test]
+    fn policy_manager_rejects_remote_over_cap_before_merging_local_endpoints() {
+        let (dir, path) = temp_policy_path("over-cap");
+        let key = SigningKey::from_bytes(&[0x31u8; 32]);
+        let trust = pinned_trust(&key);
+        let health = SensorHealth::new();
+
+        let ctrl_ip = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1));
+        let otlp_ip = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 2));
+        let mgr = PolicyManager::new_with_beacon_exclusions(
+            path.clone(),
+            0,
+            vec![(ctrl_ip, 8444), (otlp_ip, 4318)],
+        )
+        .expect("init policy manager");
+
+        // Malicious signed remote policy exceeding MAX_BEACON_EXCLUDE_ENDPOINTS (1025 > 1024).
+        let over_cap = NetSecPolicy {
+            policy_version: 2,
+            beacon_exclude_endpoints: make_remote_endpoints(MAX_BEACON_EXCLUDE_ENDPOINTS + 1),
+            ..NetSecPolicy::default()
+        };
+        let env = signed_policy_bundle(&key, &over_cap);
+
+        let err = mgr
+            .apply_dsse_bundle(&trust, "agent-1", &env, &health)
+            .expect_err("1025 remote beacon_exclude_endpoints must be rejected");
+        assert!(
+            err.contains("beacon_exclude_endpoints") || err.contains("exceeds"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(mgr.applied_version(), 0);
+        assert!(
+            !path.exists(),
+            "rejected over-cap policy must not be persisted"
+        );
+
+        // Also verify boot-time cold reload rejects a validly signed 1025-entry file.
+        let doc_json = DsseDoc::from_pb(&env).to_json_string().expect("doc json");
+        fs::write(&path, doc_json.as_bytes()).expect("write over-cap dsse");
+        let alert = mgr.restore_on_boot(&trust, Some("agent-1"), ControlMode::Grpc, None, &health);
+        assert!(
+            alert.is_some(),
+            "boot reload of 1025-entry policy must fail and emit tamper/failure alert"
+        );
+        assert_eq!(mgr.applied_version(), 0);
+        // Baseline fallback still keeps local control/OTLP endpoints and zero hypervision CIDRs.
+        let active = mgr.load();
+        assert!(active.policy.hypervision_allowlist_cidrs.is_empty());
+        assert!(active.is_beacon_endpoint_excluded(ctrl_ip, 8444));
+        assert!(active.is_beacon_endpoint_excluded(otlp_ip, 4318));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn policy_manager_merges_local_endpoints_onto_full_1024_remote_policy_without_allowlist_injection()
+     {
+        let (dir, path) = temp_policy_path("merge-1024");
+        let key = SigningKey::from_bytes(&[0x42u8; 32]);
+        let trust = pinned_trust(&key);
+        let health = SensorHealth::new();
+
+        let ctrl_ip = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1));
+        let otlp_mapped_v6 = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0a2a, 0x0001));
+        let mgr = PolicyManager::new_with_beacon_exclusions(
+            path.clone(),
+            0,
+            vec![
+                (ctrl_ip, 8444),
+                (otlp_mapped_v6, 4318),
+                (ctrl_ip, 0), // invalid port 0 ignored
+            ],
+        )
+        .expect("init policy manager");
+
+        // Baseline has empty hypervision_allowlist_cidrs (no bridge /32 injection)
+        // and only the exact sensor-local endpoints excluded.
+        let baseline = mgr.load();
+        assert!(baseline.policy.hypervision_allowlist_cidrs.is_empty());
+        assert!(baseline.is_beacon_endpoint_excluded(ctrl_ip, 8444));
+        assert!(baseline.is_beacon_endpoint_excluded(ctrl_ip, 4318));
+        assert!(!baseline.is_beacon_endpoint_excluded(ctrl_ip, 6443));
+        assert!(!baseline.is_beacon_endpoint_excluded(ctrl_ip, 8443));
+        assert!(!baseline.is_beacon_endpoint_excluded(ctrl_ip, 0));
+
+        // Remote signed policy already at the exact 1024 cap must STILL succeed
+        // and receive sensor-local endpoints merged post-compile.
+        let at_cap = NetSecPolicy {
+            policy_version: 5,
+            beacon_exclude_endpoints: make_remote_endpoints(MAX_BEACON_EXCLUDE_ENDPOINTS),
+            ..NetSecPolicy::default()
+        };
+        let env = signed_policy_bundle(&key, &at_cap);
+        let applied = mgr
+            .apply_dsse_bundle(&trust, "agent-1", &env, &health)
+            .expect("1024 remote + local merge must succeed");
+        assert_eq!(applied, 5);
+
+        let compiled = mgr.load();
+        assert!(
+            compiled.policy.hypervision_allowlist_cidrs.is_empty(),
+            "PolicyManager must NEVER inject interface /32s into hypervision_allowlist_cidrs"
+        );
+        assert_eq!(
+            compiled.beacon_exclude_endpoints.len(),
+            MAX_BEACON_EXCLUDE_ENDPOINTS + 2
+        );
+        assert!(compiled.is_beacon_endpoint_excluded(ctrl_ip, 8444));
+        assert!(compiled.is_beacon_endpoint_excluded(ctrl_ip, 4318));
+        assert!(
+            compiled.is_beacon_endpoint_excluded(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), 9443)
+        );
+        assert!(!compiled.is_beacon_endpoint_excluded(ctrl_ip, 6443));
+        assert!(!compiled.is_beacon_endpoint_excluded(ctrl_ip, 8443));
+
+        // Cold boot reload of persisted 1024-entry bundle preserves exact same merged state.
+        let mgr_reloaded = PolicyManager::new_with_beacon_exclusions(
+            path,
+            0,
+            vec![(ctrl_ip, 8444), (otlp_mapped_v6, 4318)],
+        )
+        .expect("reinit policy manager");
+        let boot_alert =
+            mgr_reloaded.restore_on_boot(&trust, Some("agent-1"), ControlMode::Grpc, None, &health);
+        assert!(boot_alert.is_none());
+        assert_eq!(mgr_reloaded.applied_version(), 5);
+        let reloaded = mgr_reloaded.load();
+        assert!(reloaded.policy.hypervision_allowlist_cidrs.is_empty());
+        assert_eq!(
+            reloaded.beacon_exclude_endpoints.len(),
+            MAX_BEACON_EXCLUDE_ENDPOINTS + 2
+        );
+        assert!(reloaded.is_beacon_endpoint_excluded(ctrl_ip, 8444));
+        assert!(reloaded.is_beacon_endpoint_excluded(ctrl_ip, 4318));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn policy_manager_inline_policy_enforces_cap_and_merges_local_endpoints() {
+        let (dir, path) = temp_policy_path("inline-cap");
+        let trust = TrustState::default();
+        let health = SensorHealth::new();
+        let ctrl_ip = IpAddr::V4(Ipv4Addr::new(10, 42, 0, 1));
+        let mgr = PolicyManager::new_with_beacon_exclusions(path, 0, vec![(ctrl_ip, 8444)])
+            .expect("init policy manager");
+
+        let over_cap = NetSecPolicy {
+            policy_version: 2,
+            beacon_exclude_endpoints: make_remote_endpoints(MAX_BEACON_EXCLUDE_ENDPOINTS + 1),
+            ..NetSecPolicy::default()
+        };
+        let raw_bad = serde_json::to_string(&over_cap).expect("serialize");
+        assert!(
+            mgr.apply_inline_policy(&trust, &raw_bad, 2, &health)
+                .is_err()
+        );
+
+        let at_cap = NetSecPolicy {
+            policy_version: 2,
+            beacon_exclude_endpoints: make_remote_endpoints(MAX_BEACON_EXCLUDE_ENDPOINTS),
+            ..NetSecPolicy::default()
+        };
+        let raw_ok = serde_json::to_string(&at_cap).expect("serialize");
+        assert_eq!(
+            mgr.apply_inline_policy(&trust, &raw_ok, 2, &health)
+                .expect("inline ok"),
+            2
+        );
+        let compiled = mgr.load();
+        assert!(compiled.policy.hypervision_allowlist_cidrs.is_empty());
+        assert_eq!(
+            compiled.beacon_exclude_endpoints.len(),
+            MAX_BEACON_EXCLUDE_ENDPOINTS + 1
+        );
+        assert!(compiled.is_beacon_endpoint_excluded(ctrl_ip, 8444));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hostname_resolution_is_consistent_across_control_and_resource_meta() {
+        let expected = xdr_proto::resolve_effective_hostname(None);
+        let reg = build_register_request();
+        let enroll = build_http_enroll_request();
+        let meta = crate::delivery::build_resource_meta("agent-1", "direct");
+        assert_eq!(reg.hostname, expected);
+        assert_eq!(enroll.hostname, expected);
+        assert_eq!(meta.hostname, expected);
+        assert!(meta.extra_attributes.is_empty());
+    }
 }

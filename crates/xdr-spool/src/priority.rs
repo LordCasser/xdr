@@ -226,7 +226,11 @@ fn sanitize_attr_value(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn upsert_non_empty_attr(attrs: &mut std::collections::HashMap<String, String>, key: &str, val: String) {
+fn upsert_non_empty_attr(
+    attrs: &mut std::collections::HashMap<String, String>,
+    key: &str,
+    val: String,
+) {
     match attrs.get_mut(key) {
         Some(existing) if !existing.trim().is_empty() => {}
         Some(existing) => *existing = val,
@@ -315,19 +319,40 @@ mod tests {
         // 1b. K8s container 元数据提升与控制字符清洗 + 空串覆盖
         let mut k8s_ev = AgentEvent {
             class_uid: 1001,
-            raw_json: r#"{"activity_id":2,"file":{"path":"/etc/shadow"},"container":{"runtime":"containerd","uid":"4f1c2a3b5d6e","id":"4f1c2a3b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8","k8s_namespace":"edge\u0007","pod_name":"halo-abc","pod_uid":"uid-1","container_name":"halo","container_image":"localhost/skynet/halo:2.20"}}"#.into(),
+            raw_json: r#"{"activity_id":2,"file":{"path":"/etc/shadow"},"container":{"runtime":"containerd","uid":"4f1c2a3b5d6e","id":"4f1c2a3b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8","k8s_namespace":"edge\u0007","pod_name":"halo-abc","pod_uid":"uid-1","container_name":"halo","container_image":"localhost/xdr/halo:2.20"}}"#.into(),
             attributes: [("k8s.namespace.name".into(), "   ".into())].into_iter().collect(),
             ..Default::default()
         };
         assert_eq!(enrich_and_classify(&mut k8s_ev), Priority::Standard);
-        assert_eq!(k8s_ev.attributes.get("k8s.namespace.name").map(String::as_str), Some("edge"));
-        assert_eq!(k8s_ev.attributes.get("k8s.pod.name").map(String::as_str), Some("halo-abc"));
-        assert_eq!(k8s_ev.attributes.get("k8s.container.name").map(String::as_str), Some("halo"));
+        assert_eq!(
+            k8s_ev
+                .attributes
+                .get("k8s.namespace.name")
+                .map(String::as_str),
+            Some("edge")
+        );
+        assert_eq!(
+            k8s_ev.attributes.get("k8s.pod.name").map(String::as_str),
+            Some("halo-abc")
+        );
+        assert_eq!(
+            k8s_ev
+                .attributes
+                .get("k8s.container.name")
+                .map(String::as_str),
+            Some("halo")
+        );
         assert_eq!(
             k8s_ev.attributes.get("container.id").map(String::as_str),
             Some("4f1c2a3b5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7a8")
         );
-        assert_eq!(k8s_ev.attributes.get("container.runtime").map(String::as_str), Some("containerd"));
+        assert_eq!(
+            k8s_ev
+                .attributes
+                .get("container.runtime")
+                .map(String::as_str),
+            Some("containerd")
+        );
 
         // 2. 周期折叠汇总 -> Low
         let mut periodic = AgentEvent {

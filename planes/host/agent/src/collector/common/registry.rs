@@ -62,7 +62,11 @@ impl Container {
         if self.healthcheck {
             v["healthcheck"] = true.into();
         }
-        if let Some(ns) = self.k8s_namespace.as_deref().and_then(sanitize_container_field) {
+        if let Some(ns) = self
+            .k8s_namespace
+            .as_deref()
+            .and_then(sanitize_container_field)
+        {
             v["k8s_namespace"] = ns.into();
         }
         if let Some(pod) = self.pod_name.as_deref().and_then(sanitize_container_field) {
@@ -71,10 +75,18 @@ impl Container {
         if let Some(puid) = self.pod_uid.as_deref().and_then(sanitize_container_field) {
             v["pod_uid"] = puid.into();
         }
-        if let Some(cname) = self.container_name.as_deref().and_then(sanitize_container_field) {
+        if let Some(cname) = self
+            .container_name
+            .as_deref()
+            .and_then(sanitize_container_field)
+        {
             v["container_name"] = cname.into();
         }
-        if let Some(img) = self.container_image.as_deref().and_then(sanitize_container_field) {
+        if let Some(img) = self
+            .container_image
+            .as_deref()
+            .and_then(sanitize_container_field)
+        {
             v["container_image"] = img.into();
         }
         v
@@ -95,7 +107,9 @@ impl Container {
             }
             if t.len() >= 12
                 && t.bytes().all(|b| b.is_ascii_hexdigit())
-                && full.get(..t.len()).is_some_and(|p| p.eq_ignore_ascii_case(t))
+                && full
+                    .get(..t.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(t))
             {
                 return true;
             }

@@ -11,14 +11,10 @@ use std::path::Path;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use serde::Deserialize;
 
-pub fn hostname() -> String {
-    gethostname::gethostname().to_string_lossy().into_owned()
-}
-
 /// 生成私钥（0600）与 CSR，返回接入请求 JSON。
 pub fn request(dir: &Path) -> Result<String, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(dir)?;
-    let host = hostname();
+    let host = xdr_proto::resolve_effective_hostname(None);
     let key = KeyPair::generate()?;
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
@@ -262,7 +258,7 @@ mod tests {
     fn request_then_apply_writes_config() {
         let dir = std::env::temp_dir().join(format!("xdr-enroll-{}", std::process::id()));
         let req: serde_json::Value = serde_json::from_str(&request(&dir).unwrap()).unwrap();
-        assert_eq!(req["hostname"], hostname());
+        assert_eq!(req["hostname"], xdr_proto::resolve_effective_hostname(None));
         assert!(req["csr"].as_str().unwrap().contains("CERTIFICATE REQUEST"));
         assert!(dir.join("agent.key.pending").exists());
         // 被拒绝、无效应答或证书与私钥不匹配都不能损坏已安装身份。

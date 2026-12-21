@@ -248,7 +248,10 @@ mod tests {
     #[test]
     fn os_release_strips_control_chars_and_truncates() {
         let noisy = "PRETTY_NAME=\"Debian\u{001b}[31m 12\u{0007} LTS\"\n";
-        assert_eq!(os_release_display(noisy), Some("Debian[31m 12 LTS".to_string()));
+        assert_eq!(
+            os_release_display(noisy),
+            Some("Debian[31m 12 LTS".to_string())
+        );
     }
 
     #[test]

@@ -231,6 +231,10 @@ impl MasterNode {
             tasks.push(tokio::spawn(
                 state.clone().run_upstream_submaster_loop(shutdown_rx),
             ));
+        } else {
+            tasks.push(tokio::spawn(
+                state.clone().run_northbound_data_keepalive_loop(shutdown_rx),
+            ));
         }
 
         Ok(RunningMaster {
