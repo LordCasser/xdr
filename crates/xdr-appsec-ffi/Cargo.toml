@@ -19,6 +19,7 @@ transport = [
     "dep:tokio",
     "dep:tokio-rustls",
     "dep:tonic",
+    "dep:uuid",
     "dep:xdr-spool",
     "xdr-proto/client",
     "xdr-proto/tls",
@@ -42,6 +43,7 @@ rustls = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 tonic = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

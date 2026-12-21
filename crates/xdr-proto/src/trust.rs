@@ -787,6 +787,8 @@ impl TrustState {
                 envelope.target_agent_id
             )));
         }
+        crate::openc2::validate_command_id(&envelope.command_id)
+            .map_err(OpenCommandError::AuthenticationFailed)?;
         validate_time_window(
             envelope.issued_unix,
             envelope.expires_unix,
@@ -1306,7 +1308,7 @@ mod tests {
         // 攻击者私钥签发的指令立即被拒绝，新合法私钥正常放行
         let make_cmd = |signer: &SigningKey, epoch: u64| {
             let env = OpenC2CommandEnvelope {
-                command_id: "cmd-1".into(),
+                command_id: "00000000-0000-4000-8000-000000000301".into(),
                 target_agent_id: "agent-1".into(),
                 issued_unix: now,
                 expires_unix: now + 600,
@@ -1662,7 +1664,7 @@ mod tests {
 
         // OpenC2 未来纪元 key_epoch = 4 > 3 -> AuthenticationFailed
         let future_cmd = OpenC2CommandEnvelope {
-            command_id: "cmd-future-epoch".into(),
+            command_id: "00000000-0000-4000-8000-000000000302".into(),
             target_agent_id: "agent-1".into(),
             issued_unix: now,
             expires_unix: now + 600,
@@ -1737,7 +1739,7 @@ mod tests {
             },
         ] {
             let cmd = OpenC2CommandEnvelope {
-                command_id: "cmd-inline-bypass".into(),
+                command_id: "00000000-0000-4000-8000-000000000303".into(),
                 target_agent_id: "agent-1".into(),
                 issued_unix: now,
                 expires_unix: now + 600,
@@ -1757,7 +1759,7 @@ mod tests {
         let make_timed = |issued: i64, expires: i64| {
             seal_openc2_command(
                 &OpenC2CommandEnvelope {
-                    command_id: "cmd-time".into(),
+                    command_id: "00000000-0000-4000-8000-000000000304".into(),
                     target_agent_id: "agent-1".into(),
                     issued_unix: issued,
                     expires_unix: expires,
@@ -1974,9 +1976,10 @@ mod tests {
         st.pin_tofu_command_signer(&pk(&k)).unwrap();
         let now = 1_700_000_000i64;
 
-        // 1. 合法签名但缺失 xdr_process_guid -> SafetyRejected
+        // 1. 合法签名但缺失 xdr_process_guid -> SafetyRejected（command_id 为规范 UUID）
+        let unsafe_cid = "00000000-0000-4000-8000-000000000305";
         let unsafe_kill = OpenC2CommandEnvelope {
-            command_id: "cmd-unsafe".into(),
+            command_id: unsafe_cid.into(),
             target_agent_id: "agent-1".into(),
             issued_unix: now,
             expires_unix: now + 600,
@@ -1991,9 +1994,34 @@ mod tests {
         let env = seal_openc2_command(&unsafe_kill, &k).unwrap();
         assert!(matches!(
             st.open_openc2_command_detailed(&env, "agent-1", now),
-            Err(OpenCommandError::SafetyRejected { ref command_id, .. }) if command_id == "cmd-unsafe"
+            Err(OpenCommandError::SafetyRejected { ref command_id, .. }) if command_id == unsafe_cid
         ));
         assert!(st.open_openc2_command(&env, "agent-1", now).is_err());
+
+        // 1b. 合法签名但 command_id 为非规范 UUID / 大写 UUID / 全零 Nil UUID -> AuthenticationFailed（绝不进 SafetyRejected）
+        for bad_cid in [
+            "cmd-non-uuid",
+            "cmd-550e8400-e29b-41d4-a716-446655440000",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            let malformed = OpenC2CommandEnvelope {
+                command_id: bad_cid.into(),
+                target: OpenC2Target::Process {
+                    pid: 99,
+                    xdr_process_guid: String::new(),
+                },
+                ..unsafe_kill.clone()
+            };
+            let malformed_env = seal_openc2_command(&malformed, &k).unwrap();
+            assert!(
+                matches!(
+                    st.open_openc2_command_detailed(&malformed_env, "agent-1", now),
+                    Err(OpenCommandError::AuthenticationFailed(_))
+                ),
+                "非规范 command_id {bad_cid:?} 必须归入 AuthenticationFailed，不得进入 SafetyRejected"
+            );
+        }
 
         // 2. 跨主机重放 -> AuthenticationFailed（绝不回传回执）
         assert!(matches!(

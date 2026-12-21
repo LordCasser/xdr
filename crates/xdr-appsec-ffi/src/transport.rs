@@ -618,8 +618,27 @@ impl HttpsJsonControlState {
         }
         let parsed: HttpEnrollResponse =
             serde_json::from_slice(&resp.body).map_err(|e| format!("enroll 响应解析失败：{e}"))?;
-        if !parsed.agent_id.trim().is_empty() {
-            rt.set_agent_id(&parsed.agent_id);
+        if rt.has_persistent_receipts() {
+            if !xdr_proto::is_canonical_non_nil_uuid(&parsed.agent_id) {
+                let msg = format!(
+                    "enroll 返回的 agent_id {:?} 非标准小写非零 UUID，拒绝在持久化回执模式下准入",
+                    parsed.agent_id
+                );
+                eprintln!("xdr-appsec-ffi https-json {msg}");
+                return Err(msg);
+            }
+            if let Err(err) = rt.try_set_agent_id(&parsed.agent_id) {
+                eprintln!("xdr-appsec-ffi https-json 持久化 agent_id 失败：{err}");
+                return Err(err);
+            }
+        } else {
+            let enrolled_id = parsed.agent_id.trim();
+            if enrolled_id.is_empty() {
+                let msg = "enroll 响应缺少非空 agent_id，拒绝标记为已准入".to_string();
+                eprintln!("xdr-appsec-ffi https-json {msg}");
+                return Err(msg);
+            }
+            rt.try_set_agent_id(enrolled_id)?;
         }
         if let Some(hex_key) = parsed.command_signer_hex.as_deref() {
             let _ = rt.pin_tofu_command_signer_hex(hex_key);
@@ -734,10 +753,18 @@ impl HttpsJsonControlState {
 
         if rt.has_persistent_receipts() {
             for cid in &parsed.acked_command_ids {
-                let _ = rt.acknowledge_receipt(&agent_id, cid);
+                if let Err(err) = rt.acknowledge_receipt(&agent_id, cid) {
+                    eprintln!(
+                        "xdr-appsec-ffi https-json failed acknowledging receipt (command_id={cid}, agent_id={agent_id}): {err}"
+                    );
+                }
             }
             for cid in &parsed.rejected_command_ids {
-                let _ = rt.reject_receipt(&agent_id, cid);
+                if let Err(err) = rt.reject_receipt(&agent_id, cid) {
+                    eprintln!(
+                        "xdr-appsec-ffi https-json failed rejecting receipt (command_id={cid}, agent_id={agent_id}): {err}"
+                    );
+                }
             }
         } else {
             let settled: BTreeSet<&str> = parsed
@@ -769,6 +796,7 @@ struct GrpcControlState {
     endpoint: String,
     health_interval: Duration,
     last_health_report: Option<tokio::time::Instant>,
+    retry_not_before: Option<tokio::time::Instant>,
     client: Option<AgentServiceClient<Channel>>,
     registered: bool,
     executed: ExecutedReceiptCache,
@@ -776,6 +804,8 @@ struct GrpcControlState {
     stream_tx: Option<mpsc::Sender<pb::CommandResult>>,
     stream_rx: Option<tonic::Streaming<pb::DsseEnvelope>>,
 }
+
+const GRPC_REGISTER_BACKOFF: Duration = Duration::from_secs(5);
 
 #[inline]
 fn is_reregister_status(code: tonic::Code) -> bool {
@@ -792,6 +822,7 @@ impl GrpcControlState {
             endpoint,
             health_interval: Duration::from_secs(health_secs),
             last_health_report: None,
+            retry_not_before: None,
             client: None,
             registered: false,
             executed: ExecutedReceiptCache::new(),
@@ -802,6 +833,12 @@ impl GrpcControlState {
     }
 
     async fn step(&mut self, rt: &RaspRuntime, cfg: &RaspConfig) {
+        if let Some(until) = self.retry_not_before {
+            if tokio::time::Instant::now() < until {
+                return;
+            }
+            self.retry_not_before = None;
+        }
         if self.client.is_none() {
             let Ok(ep) = build_grpc_endpoint(cfg, &self.endpoint) else {
                 return;
@@ -842,8 +879,47 @@ impl GrpcControlState {
             match tokio::time::timeout(HTTP_TIMEOUT, cli.register(req)).await {
                 Ok(Ok(resp)) => {
                     let inner = resp.into_inner();
-                    if !inner.agent_id.trim().is_empty() {
-                        rt.set_agent_id(&inner.agent_id);
+                    if rt.has_persistent_receipts() {
+                        if !xdr_proto::is_canonical_non_nil_uuid(&inner.agent_id) {
+                            eprintln!(
+                                "xdr-appsec-ffi gRPC Register returned non-canonical agent_id {:?} while persistent receipts are enabled; refusing registration and retrying after 5s",
+                                inner.agent_id
+                            );
+                            self.client = None;
+                            self.retry_not_before =
+                                Some(tokio::time::Instant::now() + GRPC_REGISTER_BACKOFF);
+                            return;
+                        }
+                        if let Err(err) = rt.try_set_agent_id(&inner.agent_id) {
+                            eprintln!(
+                                "xdr-appsec-ffi gRPC Register failed persisting agent_id {:?}: {err}; retrying after 5s",
+                                inner.agent_id
+                            );
+                            self.client = None;
+                            self.retry_not_before =
+                                Some(tokio::time::Instant::now() + GRPC_REGISTER_BACKOFF);
+                            return;
+                        }
+                    } else {
+                        let registered_id = inner.agent_id.trim();
+                        if registered_id.is_empty() {
+                            eprintln!(
+                                "xdr-appsec-ffi gRPC Register returned empty agent_id; refusing registration and retrying after 5s"
+                            );
+                            self.client = None;
+                            self.retry_not_before =
+                                Some(tokio::time::Instant::now() + GRPC_REGISTER_BACKOFF);
+                            return;
+                        }
+                        if let Err(err) = rt.try_set_agent_id(registered_id) {
+                            eprintln!(
+                                "xdr-appsec-ffi gRPC Register failed setting agent_id: {err}; retrying after 5s"
+                            );
+                            self.client = None;
+                            self.retry_not_before =
+                                Some(tokio::time::Instant::now() + GRPC_REGISTER_BACKOFF);
+                            return;
+                        }
                     }
                     if !inner.command_signer.is_empty() {
                         let _ = rt.pin_tofu_command_signer_bytes(&inner.command_signer);
@@ -855,6 +931,7 @@ impl GrpcControlState {
                         let _ = rt.apply_policy_dsse_envelope(pol, true);
                     }
                     self.registered = true;
+                    self.retry_not_before = None;
                     self.last_health_report = None;
                 }
                 _ => {
@@ -968,7 +1045,12 @@ impl GrpcControlState {
         let pending = if rt.has_persistent_receipts() {
             match rt.pending_receipts(&agent_id) {
                 Ok(list) => list,
-                Err(_) => return,
+                Err(err) => {
+                    eprintln!(
+                        "xdr-appsec-ffi gRPC failed reading pending receipts (agent_id={agent_id}): {err}"
+                    );
+                    return;
+                }
             }
         } else {
             self.pending_receipts.clone()
@@ -984,7 +1066,11 @@ impl GrpcControlState {
             {
                 Ok(Ok(ack)) if ack.get_ref().command_id == cid => {
                     if rt.has_persistent_receipts() {
-                        let _ = rt.acknowledge_receipt(&agent_id, &cid);
+                        if let Err(err) = rt.acknowledge_receipt(&agent_id, &cid) {
+                            eprintln!(
+                                "xdr-appsec-ffi gRPC failed acknowledging receipt (command_id={cid}, agent_id={agent_id}): {err}"
+                            );
+                        }
                     } else {
                         self.pending_receipts.retain(|r| r.command_id != cid);
                     }
@@ -997,7 +1083,11 @@ impl GrpcControlState {
                         && tx.send(pb_res).await.is_ok()
                     {
                         if rt.has_persistent_receipts() {
-                            let _ = rt.acknowledge_receipt(&agent_id, &cid);
+                            if let Err(err) = rt.acknowledge_receipt(&agent_id, &cid) {
+                                eprintln!(
+                                    "xdr-appsec-ffi gRPC failed acknowledging streamed receipt (command_id={cid}, agent_id={agent_id}): {err}"
+                                );
+                            }
                         } else {
                             self.pending_receipts.retain(|r| r.command_id != cid);
                         }
@@ -1013,7 +1103,11 @@ impl GrpcControlState {
                     ) =>
                 {
                     if rt.has_persistent_receipts() {
-                        let _ = rt.reject_receipt(&agent_id, &cid);
+                        if let Err(err) = rt.reject_receipt(&agent_id, &cid) {
+                            eprintln!(
+                                "xdr-appsec-ffi gRPC failed rejecting receipt (command_id={cid}, agent_id={agent_id}): {err}"
+                            );
+                        }
                     } else {
                         self.pending_receipts.retain(|r| r.command_id != cid);
                     }
@@ -1093,7 +1187,12 @@ async fn execute_dsse_command(
 
     let opened = match trust.open_openc2_command_detailed(env, &agent_id, now) {
         Ok(opened) => opened,
-        Err(OpenCommandError::AuthenticationFailed(_)) => return None,
+        Err(OpenCommandError::AuthenticationFailed(reason)) => {
+            eprintln!(
+                "xdr-appsec-ffi rejected unauthenticated command (agent_id={agent_id}, no receipt): {reason}"
+            );
+            return None;
+        }
         Err(OpenCommandError::SafetyRejected {
             command_id,
             expires_unix,
@@ -1110,15 +1209,26 @@ async fn execute_dsse_command(
                         let pb_res = make_pb_result(
                             &agent_id,
                             rt,
-                            command_id,
+                            command_id.clone(),
                             OpenC2ReceiptStatus::Failed,
                             reason,
                             None,
                         );
-                        let _ = rt.finish_receipt(pb_res.clone());
+                        if let Err(err) = rt.finish_receipt(pb_res.clone()) {
+                            eprintln!(
+                                "xdr-appsec-ffi failed persisting safety-rejection receipt (command_id={command_id}, agent_id={agent_id}): {err}"
+                            );
+                            return None;
+                        }
                         return Some(OpenC2Receipt::from_pb_result(&pb_res));
                     }
-                    Ok(false) | Err(_) => return None,
+                    Ok(false) => return None,
+                    Err(err) => {
+                        eprintln!(
+                            "xdr-appsec-ffi failed reserving safety-rejection receipt (command_id={command_id}, agent_id={agent_id}): {err}"
+                        );
+                        return None;
+                    }
                 }
             }
             if let Some(cached) = executed.get(&command_id) {
@@ -1141,7 +1251,14 @@ async fn execute_dsse_command(
     if rt.has_persistent_receipts() {
         match rt.reserve_receipt(&agent_id, &opened.command.id, opened.expires_unix) {
             Ok(true) => {}
-            Ok(false) | Err(_) => return None,
+            Ok(false) => return None,
+            Err(err) => {
+                eprintln!(
+                    "xdr-appsec-ffi failed reserving command receipt, refusing execution (command_id={}, agent_id={agent_id}): {err}",
+                    opened.command.id
+                );
+                return None;
+            }
         }
     } else if let Some(cached) = executed.get(&opened.command.id) {
         return Some(cached.clone());
@@ -1269,7 +1386,13 @@ async fn execute_dsse_command(
     };
 
     if rt.has_persistent_receipts() {
-        let _ = rt.finish_receipt(pb_res.clone());
+        if let Err(err) = rt.finish_receipt(pb_res.clone()) {
+            eprintln!(
+                "xdr-appsec-ffi failed persisting terminal receipt (command_id={}, agent_id={agent_id}), suppressing unpersisted emission: {err}",
+                pb_res.command_id
+            );
+            return None;
+        }
         Some(OpenC2Receipt::from_pb_result(&pb_res))
     } else {
         let receipt = OpenC2Receipt::from_pb_result(&pb_res);
@@ -1488,7 +1611,7 @@ nNqWbreQ3Y84tp2ZMgI6dIOtXBqeUnZZ5uyomeKJP7Ov/c5esKzNzumo
         // 2. Signed OpenC2 ApplyAppPolicy lacking dsse_bundle MUST return Failed receipt and NOT apply.
         let now = now_unix_secs();
         let inline_cmd = OpenC2CommandEnvelope {
-            command_id: "cmd-inline-rejected".into(),
+            command_id: "00000000-0000-4000-8000-000000000401".into(),
             target_agent_id: "rasp-c05-unit".into(),
             issued_unix: now - 5,
             expires_unix: now + 300,
@@ -2200,5 +2323,282 @@ nNqWbreQ3Y84tp2ZMgI6dIOtXBqeUnZZ5uyomeKJP7Ov/c5esKzNzumo
 
         rt.shutdown();
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_non_uuid_command_id_and_persistent_enroll_rejects_non_uuid_agent_id()
+    {
+        let base =
+            std::env::temp_dir().join(format!("xdr-ffi-uuid-contract-{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+
+        let cmd_sk = SigningKey::from_bytes(&[91u8; 32]);
+        let trust = TrustState {
+            root: None,
+            command_signer: Some(RoleKey {
+                pubkey: cmd_sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            policy_signer: None,
+            release_signer: None,
+        };
+        let agent_uuid = uuid::Uuid::new_v4().to_string();
+        let rt = RaspRuntime::new(RaspConfig {
+            state_dir: state_dir.to_string_lossy().to_string(),
+            trust_state_json: serde_json::to_string(&trust).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        rt.set_agent_id(&agent_uuid);
+
+        let now = now_unix_secs();
+        let bad_cmd = OpenC2CommandEnvelope {
+            command_id: format!("cmd-{agent_uuid}"),
+            target_agent_id: agent_uuid.clone(),
+            issued_unix: now - 5,
+            expires_unix: now + 3600,
+            key_epoch: 1,
+            action: OpenC2Action::Contain,
+            target: OpenC2Target::XdrWorkload { isolated: true },
+            args: BTreeMap::new(),
+        };
+        let bad_env = seal_openc2_command(&bad_cmd, &cmd_sk).unwrap();
+        let mut executed = ExecutedReceiptCache::new();
+        assert!(
+            dispatch_dsse_envelope(&rt, &bad_env, &mut executed)
+                .await
+                .is_none(),
+            "non-UUID command_id MUST be rejected without receipt"
+        );
+        assert!(!rt.is_workload_isolated());
+        assert!(rt.pending_receipts(&agent_uuid).unwrap().is_empty());
+
+        // Persistent-receipt HTTPS-JSON enroll MUST reject non-UUID / empty agent_id BEFORE mutating trust/agent_id.
+        let bad_enroll_dir = base.join("bad-enroll-state");
+        let rt_enroll = RaspRuntime::new(RaspConfig {
+            state_dir: bad_enroll_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let orig_id = rt_enroll.agent_id();
+
+        let tofu_pk_bytes = cmd_sk.verifying_key().to_bytes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for bad_aid in [
+                "",
+                "gw-not-a-uuid",
+                "550E8400-E29B-41D4-A716-446655440000",
+                " 550e8400-e29b-41d4-a716-446655440000 ",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let bad_aid = bad_aid.to_string();
+                let tofu_hex = xdr_proto::dsse::encode_hex(&tofu_pk_bytes);
+                let svc = hyper::service::service_fn(move |_req| {
+                    let bad_aid = bad_aid.clone();
+                    let tofu_hex = tofu_hex.clone();
+                    async move {
+                        let body = serde_json::to_vec(&HttpEnrollResponse {
+                            agent_id: bad_aid,
+                            command_signer_hex: Some(tofu_hex),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                        Ok::<_, hyper::Error>(
+                            hyper::Response::builder()
+                                .status(200)
+                                .body(http_body_util::Full::new(hyper::body::Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+
+        let mut ctl = HttpsJsonControlState::new(
+            format!("http://{addr}"),
+            HttpClient::with_pem_bytes(None, None, None).unwrap(),
+        );
+        for _ in 0..4 {
+            ctl.step(&rt_enroll).await;
+            assert!(
+                !ctl.enrolled,
+                "invalid agent_id MUST NOT mark enrolled=true"
+            );
+            assert_eq!(rt_enroll.agent_id(), orig_id);
+            assert!(
+                rt_enroll.trust_state_snapshot().is_none(),
+                "invalid enroll MUST NOT pin TOFU command_signer"
+            );
+            assert!(!bad_enroll_dir.join("session.json").exists());
+        }
+
+        // gRPC Register with invalid/empty/padded agent_id MUST reject BEFORE mutating TOFU/session
+        // and engage retry_not_before backoff so consecutive poll ticks do not hammer Register.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_stream::wrappers::TcpListenerStream;
+        use xdr_proto::pb::agent_service_server::{AgentService, AgentServiceServer};
+
+        struct BadIdGrpcServer {
+            ids: Vec<String>,
+            calls: Arc<AtomicUsize>,
+            tofu_pk: Vec<u8>,
+        }
+        #[tonic::async_trait]
+        impl AgentService for BadIdGrpcServer {
+            async fn register(
+                &self,
+                _request: tonic::Request<pb::RegisterRequest>,
+            ) -> Result<tonic::Response<pb::RegisterResponse>, tonic::Status> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let aid = self.ids.get(idx).cloned().unwrap_or_default();
+                Ok(tonic::Response::new(pb::RegisterResponse {
+                    agent_id: aid,
+                    command_signer: self.tofu_pk.clone(),
+                    ..Default::default()
+                }))
+            }
+            async fn report_health(
+                &self,
+                _request: tonic::Request<pb::HealthRequest>,
+            ) -> Result<tonic::Response<pb::HealthAck>, tonic::Status> {
+                Ok(tonic::Response::new(pb::HealthAck {}))
+            }
+            type CommandsStream =
+                tokio_stream::wrappers::ReceiverStream<Result<pb::DsseEnvelope, tonic::Status>>;
+            async fn commands(
+                &self,
+                _request: tonic::Request<tonic::Streaming<pb::CommandResult>>,
+            ) -> Result<tonic::Response<Self::CommandsStream>, tonic::Status> {
+                let (_tx, rx) = mpsc::channel(1);
+                Ok(tonic::Response::new(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+            }
+            async fn report_command_result(
+                &self,
+                request: tonic::Request<pb::CommandResult>,
+            ) -> Result<tonic::Response<pb::CommandResultAck>, tonic::Status> {
+                Ok(tonic::Response::new(pb::CommandResultAck {
+                    command_id: request.into_inner().command_id,
+                }))
+            }
+            type DownloadAgentStream =
+                tokio_stream::wrappers::ReceiverStream<Result<pb::AgentChunk, tonic::Status>>;
+            async fn download_agent(
+                &self,
+                _request: tonic::Request<pb::DownloadRequest>,
+            ) -> Result<tonic::Response<Self::DownloadAgentStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+
+        let grpc_calls = Arc::new(AtomicUsize::new(0));
+        let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+        let grpc_srv = tokio::spawn(async move {
+            let svc = BadIdGrpcServer {
+                ids: vec![
+                    String::new(),
+                    "gw-bad-grpc".into(),
+                    "550E8400-E29B-41D4-A716-446655440000".into(),
+                    " 550e8400-e29b-41d4-a716-446655440000 ".into(),
+                ],
+                calls: Arc::clone(&grpc_calls),
+                tofu_pk: tofu_pk_bytes.to_vec(),
+            };
+            let _ = tonic::transport::Server::builder()
+                .add_service(AgentServiceServer::new(svc))
+                .serve_with_incoming(TcpListenerStream::new(grpc_listener))
+                .await;
+        });
+
+        let grpc_dir = base.join("bad-grpc-state");
+        let rt_grpc = RaspRuntime::new(RaspConfig {
+            state_dir: grpc_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let orig_grpc_id = rt_grpc.agent_id();
+        let mut grpc_ctl = GrpcControlState::new(format!("http://{grpc_addr}"), 30);
+        for _ in 0..4 {
+            grpc_ctl.retry_not_before = None;
+            grpc_ctl.step(&rt_grpc, rt_grpc.config()).await;
+            assert!(!grpc_ctl.registered);
+            assert!(
+                grpc_ctl.retry_not_before.is_some(),
+                "invalid Register agent_id must set retry_not_before backoff"
+            );
+            assert_eq!(rt_grpc.agent_id(), orig_grpc_id);
+            assert!(rt_grpc.trust_state_snapshot().is_none());
+            assert!(!grpc_dir.join("session.json").exists());
+        }
+        // While retry_not_before is active, immediate step() must not reconnect/spam Register
+        grpc_ctl.step(&rt_grpc, rt_grpc.config()).await;
+        assert!(!grpc_ctl.registered);
+        assert!(grpc_ctl.client.is_none());
+
+        // When finish_receipt fails (e.g., receipts dir removed while running), dispatch_dsse_envelope
+        // MUST suppress returning an unpersisted terminal receipt (R2-HIGH-02).
+        let finish_fail_dir = base.join("finish-fail-state");
+        let rt_finish = RaspRuntime::new(RaspConfig {
+            state_dir: finish_fail_dir.to_string_lossy().to_string(),
+            trust_state_json: serde_json::to_string(&trust).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        rt_finish.set_agent_id(&agent_uuid);
+        let unpersisted_cid = uuid::Uuid::new_v4().to_string();
+        let fail_finish_cmd = OpenC2CommandEnvelope {
+            command_id: unpersisted_cid.clone(),
+            target_agent_id: agent_uuid.clone(),
+            issued_unix: now - 5,
+            expires_unix: now + 3600,
+            key_epoch: 1,
+            action: OpenC2Action::Contain,
+            target: OpenC2Target::XdrWorkload { isolated: true },
+            args: BTreeMap::new(),
+        };
+        let fail_finish_env = seal_openc2_command(&fail_finish_cmd, &cmd_sk).unwrap();
+        // Reserve succeeds only if receipts dir exists; test finish_receipt failure directly by
+        // calling finish_receipt on an unreserved command AND by verifying normal execute path:
+        assert!(
+            rt_finish
+                .finish_receipt(make_pb_result(
+                    &agent_uuid,
+                    &rt_finish,
+                    unpersisted_cid.clone(),
+                    OpenC2ReceiptStatus::Succeeded,
+                    "unreserved".into(),
+                    None
+                ))
+                .is_err()
+        );
+        // Removing receipts dir after creating runtime breaks both reserve & finish cleanly:
+        fs::remove_dir_all(finish_fail_dir.join("receipts")).unwrap();
+        fs::write(finish_fail_dir.join("receipts"), b"blocked").unwrap();
+        assert!(
+            dispatch_dsse_envelope(&rt_finish, &fail_finish_env, &mut executed)
+                .await
+                .is_none(),
+            "receipt persistence failure MUST refuse execution and return None"
+        );
+        assert!(!rt_finish.is_workload_isolated());
+
+        rt.shutdown();
+        rt_enroll.shutdown();
+        rt_grpc.shutdown();
+        rt_finish.shutdown();
+        srv.abort();
+        grpc_srv.abort();
+        let _ = fs::remove_dir_all(&base);
     }
 }

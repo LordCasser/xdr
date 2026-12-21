@@ -1632,7 +1632,13 @@ impl MasterState {
                     .verify_openc2_command_preflight(&doc, now_unix)
                 {
                     Ok(o) => o,
-                    Err(_) => return,
+                    Err(e) => {
+                        eprintln!(
+                            "xdr-master ({}) rejected parent downstream OpenC2 command preflight: {e}",
+                            self.config.master_node_id
+                        );
+                        return;
+                    }
                 };
                 let target = opened.envelope.target_agent_id.clone();
                 if target == self.config.master_node_id {
@@ -1667,13 +1673,20 @@ impl MasterState {
                     cas.resolve_next_hop(&target, &fleet)
                 };
                 if let Some(hop) = next_hop {
-                    let _ = self.rollout.lock().unwrap().record_forwarded_command(
-                        opened.envelope.command_id,
-                        target,
+                    let cid = opened.envelope.command_id.clone();
+                    if let Err(err) = self.rollout.lock().unwrap().record_forwarded_command(
+                        cid.clone(),
+                        target.clone(),
                         hop.clone(),
                         doc,
                         opened.expires_unix,
-                    );
+                    ) {
+                        eprintln!(
+                            "xdr-master ({}) failed recording forwarded OpenC2 command (command_id={cid}, target={target}, hop={hop}): {err}",
+                            self.config.master_node_id
+                        );
+                        return;
+                    }
                     self.push_live_if_connected(&hop);
                 }
             }

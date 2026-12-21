@@ -3074,3 +3074,100 @@ async fn northbound_workload_attrs_preserved_across_jsonl_and_multihop_otlp_with
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[tokio::test]
+async fn admin_commands_endpoint_rejects_non_uuid_command_id_with_400_before_persisting() {
+    let dir = std::env::temp_dir().join(format!("xdr-master-admin-uuid-{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sk = SigningKey::from_bytes(&[73u8; 32]);
+    let trust = TrustState {
+        command_signer: Some(RoleKey {
+            pubkey: sk.verifying_key().to_bytes(),
+            key_epoch: 1,
+            min_valid_key_epoch: 1,
+        }),
+        ..Default::default()
+    };
+
+    let mut cfg = MasterConfig::ephemeral_loopback("master-uuid-test", dir.clone());
+    cfg.initial_trust_state = Some(trust);
+    let node = MasterNode::start(cfg).await.unwrap();
+
+    // Register a target probe via gRPC so routing is valid and only command_id triggers rejection.
+    let mut client = AgentServiceClient::connect(format!(
+        "http://127.0.0.1:{}",
+        node.addrs.control_grpc.port()
+    ))
+    .await
+    .unwrap();
+    let reg = client
+        .register(pb::RegisterRequest {
+            hostname: "leaf-uuid-target".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            agent_version: "0.1.2".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let target_id = reg.agent_id;
+    assert!(xdr_proto::is_canonical_non_nil_uuid(&target_id));
+
+    for bad_cid in [
+        format!("cmd-{target_id}-1700000000"),
+        "550E8400-E29B-41D4-A716-446655440000".to_string(),
+        "00000000-0000-0000-0000-000000000000".to_string(),
+    ] {
+        let bad_doc = sign_openc2_cmd(&sk, &bad_cid, &target_id, 1);
+        let body = serde_json::to_vec(&bad_doc).unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/admin/commands")
+            .header(HOST, node.addrs.admin_api.to_string())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let (st, resp_bytes) = send_raw_http1(node.addrs.admin_api, None, req).await;
+        assert_eq!(
+            st,
+            400,
+            "POST /v1/admin/commands must return 400 for non-canonical command_id {bad_cid:?}; body={}",
+            String::from_utf8_lossy(&resp_bytes)
+        );
+        assert!(
+            node.state
+                .rollout
+                .lock()
+                .unwrap()
+                .get_command(&bad_cid)
+                .is_none(),
+            "rejected command_id {bad_cid:?} must never be stored in rollouts.json"
+        );
+    }
+
+    // Valid canonical lowercase non-nil UUID succeeds with HTTP 200 and is tracked.
+    let ok_cid = uuid::Uuid::new_v4().to_string();
+    let ok_doc = sign_openc2_cmd(&sk, &ok_cid, &target_id, 1);
+    let ok_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/commands")
+        .header(HOST, node.addrs.admin_api.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(serde_json::to_vec(&ok_doc).unwrap())))
+        .unwrap();
+    let (ok_st, _) = send_raw_http1(node.addrs.admin_api, None, ok_req).await;
+    assert_eq!(ok_st, 200);
+    assert!(
+        node.state
+            .rollout
+            .lock()
+            .unwrap()
+            .get_command(&ok_cid)
+            .is_some()
+    );
+
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4246,3 +4246,367 @@ async fn rev_m10_h02_h03_grpc_reconnect_receipt_survival_hb_retry_and_otlp_http_
     let _ = tokio::time::timeout(Duration::from_secs(3), ctrl_task).await;
     srv_handle.abort();
 }
+
+#[tokio::test]
+async fn ndr_dispatcher_rejects_non_uuid_command_id_and_separates_reservation_failure_from_duplicate()
+ {
+    let tmp = TempDir::new("ndr-uuid-contract");
+    let health = SensorHealth::new();
+    health.set_capture_backend("pcap-replay");
+    let queue =
+        SpoolQueue::open(&tmp.0.join("spool"), 4 * 1024 * 1024, Arc::clone(&health)).unwrap();
+    let policy_mgr = PolicyManager::new(tmp.0.join("network-policy.dsse.json"), 0).unwrap();
+    let ring = PcapRing::open(&tmp.0.join("pcap-ring"), 256 * 1024, 64 * 1024).unwrap();
+    let vault = CarvedVault::open(&tmp.0.join("carved"), 256 * 1024).unwrap();
+    let forensics = ForensicsManager::new(
+        ring,
+        vault,
+        tmp.0.join("staging"),
+        UploadSecurityPolicy::local_test_loopback(),
+    )
+    .unwrap();
+
+    let cmd_sk = SigningKey::from_bytes(&[87u8; 32]);
+    let mut trust = TrustState::default();
+    trust
+        .pin_tofu_command_signer(&cmd_sk.verifying_key().to_bytes())
+        .unwrap();
+    let trust = Arc::new(Mutex::new(trust));
+
+    let agent_id = uuid::Uuid::new_v4().to_string();
+    let dispatcher = ControlDispatcher::new(
+        agent_id.clone(),
+        queue.clone(),
+        Arc::clone(&trust),
+        Arc::clone(&policy_mgr),
+        Arc::clone(&forensics),
+        Arc::clone(&health),
+    );
+    let now = 1_700_000_000i64;
+
+    // 1. Signed envelope with non-UUID command_id -> IgnoredUnauthenticated (no receipt persisted)
+    let bad_env = OpenC2CommandEnvelope {
+        command_id: format!("cmd-{agent_id}-1"),
+        target_agent_id: agent_id.clone(),
+        issued_unix: now - 5,
+        expires_unix: now + 3600,
+        key_epoch: 1,
+        action: OpenC2Action::Delete,
+        target: OpenC2Target::XdrAgent {
+            target: String::new(),
+        },
+        args: std::collections::BTreeMap::new(),
+    };
+    let bad_pb = xdr_proto::trust::seal_openc2_command(&bad_env, &cmd_sk).unwrap();
+    assert!(matches!(
+        dispatcher.handle_dsse_envelope(&bad_pb, now).await,
+        DispatchOutcome::IgnoredUnauthenticated(_)
+    ));
+    assert!(
+        queue
+            .with_spool(|s| s.receipts.pending(&agent_id))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. Dispatcher constructed with non-UUID agent_id hitting Receipts::reserve Err ->
+    //    ReservationFailed (NEVER misclassified as DuplicateSkipped or IgnoredUnauthenticated)
+    let bad_agent_dispatcher = ControlDispatcher::new(
+        "ndr-non-uuid".to_string(),
+        queue.clone(),
+        Arc::clone(&trust),
+        Arc::clone(&policy_mgr),
+        Arc::clone(&forensics),
+        Arc::clone(&health),
+    );
+    let ok_cid = uuid::Uuid::new_v4().to_string();
+    let ok_env = OpenC2CommandEnvelope {
+        command_id: ok_cid.clone(),
+        target_agent_id: "ndr-non-uuid".to_string(),
+        issued_unix: now - 5,
+        expires_unix: now + 3600,
+        key_epoch: 1,
+        action: OpenC2Action::Delete,
+        target: OpenC2Target::XdrAgent {
+            target: String::new(),
+        },
+        args: std::collections::BTreeMap::new(),
+    };
+    let ok_pb = xdr_proto::trust::seal_openc2_command(&ok_env, &cmd_sk).unwrap();
+    assert!(matches!(
+        bad_agent_dispatcher.handle_dsse_envelope(&ok_pb, now).await,
+        DispatchOutcome::ReservationFailed(_)
+    ));
+
+    // Same for SafetyRejected branch when reserve fails: MUST return ReservationFailed, not DuplicateSkipped!
+    let unsafe_env = OpenC2CommandEnvelope {
+        command_id: uuid::Uuid::new_v4().to_string(),
+        target_agent_id: "ndr-non-uuid".to_string(),
+        issued_unix: now - 5,
+        expires_unix: now + 3600,
+        key_epoch: 1,
+        action: OpenC2Action::Stop,
+        target: OpenC2Target::Process {
+            pid: 0,
+            xdr_process_guid: String::new(),
+        },
+        args: std::collections::BTreeMap::new(),
+    };
+    let unsafe_pb = xdr_proto::trust::seal_openc2_command(&unsafe_env, &cmd_sk).unwrap();
+    assert!(matches!(
+        bad_agent_dispatcher
+            .handle_dsse_envelope(&unsafe_pb, now)
+            .await,
+        DispatchOutcome::ReservationFailed(_)
+    ));
+}
+
+#[tokio::test]
+async fn ndr_control_loops_reject_empty_and_non_canonical_agent_id_without_exiting_and_recover() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use xdr_ndr_sensor::control::{run_grpc_control_loop, run_https_json_control_loop};
+
+    let tmp_http = TempDir::new("ndr-http-bad-id");
+    let tmp_grpc = TempDir::new("ndr-grpc-bad-id");
+
+    let valid_http_id = uuid::Uuid::new_v4().to_string();
+    let valid_grpc_id = uuid::Uuid::new_v4().to_string();
+
+    // 1. Mock HTTPS-JSON server: first returns 200 with empty agent_id "" (previously caused
+    //    permanent control-loop exit!), then returns canonical UUID on retry.
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_attempts = Arc::new(AtomicU64::new(0));
+    let http_attempts_srv = Arc::clone(&http_attempts);
+    let valid_http_id_srv = valid_http_id.clone();
+    let http_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = http_listener.accept().await else {
+                break;
+            };
+            let attempts = Arc::clone(&http_attempts_srv);
+            let good_id = valid_http_id_srv.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
+                        let cl: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let head = String::from_utf8_lossy(&raw);
+                let path = head
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                let resp_body = match path {
+                    "/v1/xdr/enroll" => {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst);
+                        let aid = if n == 0 { String::new() } else { good_id };
+                        serde_json::to_vec(&HttpEnrollResponse {
+                            agent_id: aid,
+                            poll_interval_secs: Some(1),
+                            command_signer_hex: None,
+                            trust_rotation_dsse: None,
+                            config_bundle_dsse: None,
+                            policy_bundle_dsse: None,
+                            release_manifest_dsse: None,
+                            app_policy_bundle_dsse: None,
+                            network_policy_bundle_dsse: None,
+                            workload_isolated: false,
+                        })
+                        .unwrap()
+                    }
+                    "/v1/xdr/poll" => serde_json::to_vec(&HttpPollResponse {
+                        next_poll_secs: Some(30),
+                        trust_rotation_dsse: None,
+                        config_bundle_dsse: None,
+                        policy_bundle_dsse: None,
+                        release_manifest_dsse: None,
+                        app_policy_bundle_dsse: None,
+                        network_policy_bundle_dsse: None,
+                        workload_isolated: None,
+                        commands: Vec::new(),
+                    })
+                    .unwrap(),
+                    _ => b"{}".to_vec(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&resp_body).await;
+            });
+        }
+    });
+
+    // 2. Mock gRPC server: first returns whitespace-padded UUID (MUST be rejected verbatim
+    //    without mutating shared_agent_id or session), then returns canonical UUID on retry.
+    struct BadThenGoodGrpcServer {
+        attempts: Arc<AtomicU64>,
+        good_id: String,
+    }
+    #[tonic::async_trait]
+    impl AgentService for BadThenGoodGrpcServer {
+        async fn register(
+            &self,
+            _request: tonic::Request<RegisterRequest>,
+        ) -> Result<tonic::Response<RegisterResponse>, tonic::Status> {
+            let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let aid = if n == 0 {
+                format!(" {} ", self.good_id)
+            } else {
+                self.good_id.clone()
+            };
+            Ok(tonic::Response::new(RegisterResponse {
+                agent_id: aid,
+                ..Default::default()
+            }))
+        }
+        async fn report_health(
+            &self,
+            _request: tonic::Request<HealthRequest>,
+        ) -> Result<tonic::Response<HealthAck>, tonic::Status> {
+            Ok(tonic::Response::new(HealthAck::default()))
+        }
+        type CommandsStream =
+            Pin<Box<dyn Stream<Item = Result<DsseEnvelope, tonic::Status>> + Send + 'static>>;
+        async fn commands(
+            &self,
+            _request: tonic::Request<tonic::Streaming<CommandResult>>,
+        ) -> Result<tonic::Response<Self::CommandsStream>, tonic::Status> {
+            let (_tx, rx) = tokio::sync::mpsc::channel(1);
+            Ok(tonic::Response::new(Box::pin(ReceiverStream::new(rx))))
+        }
+        async fn report_command_result(
+            &self,
+            request: tonic::Request<CommandResult>,
+        ) -> Result<tonic::Response<CommandResultAck>, tonic::Status> {
+            Ok(tonic::Response::new(CommandResultAck {
+                command_id: request.into_inner().command_id,
+            }))
+        }
+        type DownloadAgentStream =
+            Pin<Box<dyn Stream<Item = Result<AgentChunk, tonic::Status>> + Send + 'static>>;
+        async fn download_agent(
+            &self,
+            _request: tonic::Request<DownloadRequest>,
+        ) -> Result<tonic::Response<Self::DownloadAgentStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unused"))
+        }
+    }
+
+    let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_addr = grpc_listener.local_addr().unwrap();
+    let grpc_attempts = Arc::new(AtomicU64::new(0));
+    let grpc_srv = tokio::spawn({
+        let attempts = Arc::clone(&grpc_attempts);
+        let good_id = valid_grpc_id.clone();
+        async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(AgentServiceServer::new(BadThenGoodGrpcServer {
+                    attempts,
+                    good_id,
+                }))
+                .serve_with_incoming(TcpListenerStream::new(grpc_listener))
+                .await;
+        }
+    });
+
+    let mk_ctx = |tmp: &TempDir, endpoint: String| {
+        let health = SensorHealth::new();
+        let queue =
+            SpoolQueue::open(&tmp.0.join("spool"), 4 * 1024 * 1024, Arc::clone(&health)).unwrap();
+        let policy_mgr = PolicyManager::new(tmp.0.join("network-policy.dsse.json"), 0).unwrap();
+        let ring = PcapRing::open(&tmp.0.join("pcap-ring"), 256 * 1024, 64 * 1024).unwrap();
+        let vault = CarvedVault::open(&tmp.0.join("carved"), 256 * 1024).unwrap();
+        let forensics = ForensicsManager::new(
+            ring,
+            vault,
+            tmp.0.join("staging"),
+            UploadSecurityPolicy::local_test_loopback(),
+        )
+        .unwrap();
+        let shared = Arc::new(ArcSwap::from_pointee("unregistered".to_string()));
+        let ctx = ControlLoopContext {
+            endpoint,
+            agent_id: Arc::clone(&shared),
+            queue: queue.clone(),
+            trust: Arc::new(Mutex::new(TrustState::default())),
+            policy_mgr,
+            forensics,
+            health,
+            keepalive_interval_secs: 30,
+        };
+        (ctx, shared, queue)
+    };
+
+    let (http_ctx, http_shared, http_queue) = mk_ctx(&tmp_http, format!("http://{http_addr}"));
+    let (grpc_ctx, grpc_shared, grpc_queue) = mk_ctx(&tmp_grpc, format!("http://{grpc_addr}"));
+
+    let (stop_tx, stop_rx_http) = tokio::sync::watch::channel(false);
+    let stop_rx_grpc = stop_tx.subscribe();
+    let http_task = tokio::spawn(run_https_json_control_loop(http_ctx, stop_rx_http));
+    let grpc_task = tokio::spawn(run_grpc_control_loop(grpc_ctx, stop_rx_grpc));
+
+    // After first attempt (~300ms), BOTH loops must still be unregistered and session unset!
+    let first_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < first_deadline {
+        if http_attempts.load(Ordering::SeqCst) >= 1 && grpc_attempts.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(http_shared.load().as_str(), "unregistered");
+    assert_eq!(grpc_shared.load().as_str(), "unregistered");
+    assert!(http_queue.with_spool(|s| s.session()).unwrap().is_none());
+    assert!(grpc_queue.with_spool(|s| s.session()).unwrap().is_none());
+    assert!(
+        !http_task.is_finished(),
+        "HTTPS-JSON loop MUST NOT exit permanently when /v1/xdr/enroll returns empty agent_id"
+    );
+
+    // After the 5s retry sleep, BOTH loops recover cleanly onto canonical UUIDs!
+    let recover_deadline = Instant::now() + Duration::from_secs(9);
+    while Instant::now() < recover_deadline {
+        if http_shared.load().as_str() == valid_http_id
+            && grpc_shared.load().as_str() == valid_grpc_id
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(http_shared.load().as_str(), valid_http_id);
+    assert_eq!(grpc_shared.load().as_str(), valid_grpc_id);
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), http_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), grpc_task).await;
+    http_srv.abort();
+    grpc_srv.abort();
+}

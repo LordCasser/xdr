@@ -669,19 +669,22 @@ fn command_sign_enforces_ttl_and_safety_and_verifies_with_trust_state() {
     let now_ms = now_unix * 1_000;
 
     // Safe OpenC2 command template (omitting issued_unix/expires_unix/key_epoch/target_agent_id).
+    let kill_cmd_id = "00000000-0000-4000-8000-000000000601";
     let safe_cmd_path = dir.join("kill-proc.json");
     fs::write(
         &safe_cmd_path,
-        r#"{
-            "command_id": "cmd-kill-42",
+        format!(
+            r#"{{
+            "command_id": "{kill_cmd_id}",
             "action": "stop",
-            "target": {
-                "process": {
+            "target": {{
+                "process": {{
                     "pid": 4242,
                     "xdr_process_guid": "host1-boot1-4242-999"
-                }
-            }
-        }"#,
+                }}
+            }}
+        }}"#
+        ),
     )
     .unwrap();
 
@@ -743,7 +746,7 @@ fn command_sign_enforces_ttl_and_safety_and_verifies_with_trust_state() {
         out: cmd_out.clone(),
     })
     .expect("sign valid command");
-    assert_eq!(res.command_id, "cmd-kill-42");
+    assert_eq!(res.command_id, kill_cmd_id);
     assert_eq!(res.target_agent_id, "agent-1");
     assert_eq!(res.issued_unix, now_unix);
     assert_eq!(res.expires_unix, now_unix + 3_600);
@@ -753,9 +756,80 @@ fn command_sign_enforces_ttl_and_safety_and_verifies_with_trust_state() {
     let opened = trust
         .open_openc2_command(&cmd_doc.to_pb().unwrap(), "agent-1", now_unix + 10)
         .expect("TrustState opens signed OpenC2 command");
-    assert_eq!(opened.command.id, "cmd-kill-42");
+    assert_eq!(opened.command.id, kill_cmd_id);
     assert_eq!(opened.command.pid, 4242);
     assert_eq!(opened.command.process_guid, "host1-boot1-4242-999");
+
+    // Omitting `command_id` MUST mint a canonical lowercase non-nil UUID v4 (no "cmd-" prefix).
+    let auto_id_in = dir.join("auto-id.json");
+    fs::write(
+        &auto_id_in,
+        r#"{
+            "action": "contain",
+            "target": { "xdr_workload": { "isolated": true } }
+        }"#,
+    )
+    .unwrap();
+    let auto_id_out = dir.join("auto-id.dsse.json");
+    let auto_res = command_sign(&CommandSignRequest {
+        input: auto_id_in,
+        epoch: 1,
+        ttl_secs: 600,
+        key: cmd_priv.clone(),
+        agent_id: Some("agent-1".to_string()),
+        now_ms: Some(now_ms),
+        allow_long_ttl: false,
+        out: auto_id_out.clone(),
+    })
+    .expect("omitted command_id must default to canonical UUID v4");
+    assert!(
+        xdr_proto::is_canonical_non_nil_uuid(&auto_res.command_id),
+        "default command_id must be canonical lowercase non-nil UUID, got {:?}",
+        auto_res.command_id
+    );
+    let auto_opened = trust
+        .open_openc2_command(
+            &load_dsse_doc(&auto_id_out).to_pb().unwrap(),
+            "agent-1",
+            now_unix + 10,
+        )
+        .expect("auto-minted command_id must verify through TrustState");
+    assert_eq!(auto_opened.command.id, auto_res.command_id);
+
+    // Explicit non-UUID, prefixed, uppercase, or nil UUID `command_id` MUST be rejected BEFORE signing.
+    for bad_cid in [
+        "cmd-manual-1",
+        "cmd-550e8400-e29b-41d4-a716-446655440000",
+        "550E8400-E29B-41D4-A716-446655440000",
+        "00000000-0000-0000-0000-000000000000",
+    ] {
+        let bad_cid_in = dir.join("bad-cid.json");
+        fs::write(
+            &bad_cid_in,
+            serde_json::json!({
+                "command_id": bad_cid,
+                "target_agent_id": "agent-1",
+                "action": "contain",
+                "target": { "xdr_workload": { "isolated": true } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            command_sign(&CommandSignRequest {
+                input: bad_cid_in,
+                epoch: 1,
+                ttl_secs: 600,
+                key: cmd_priv.clone(),
+                agent_id: None,
+                now_ms: Some(now_ms),
+                allow_long_ttl: false,
+                out: dir.join("bad-cid.dsse.json"),
+            })
+            .is_err(),
+            "command_sign must reject invalid command_id {bad_cid:?}"
+        );
+    }
 
     // Wrong target agent is rejected by TrustState.
     assert!(
@@ -770,7 +844,7 @@ fn command_sign_enforces_ttl_and_safety_and_verifies_with_trust_state() {
     fs::write(
         &unsafe_kill,
         r#"{
-            "command_id": "cmd-bad-1",
+            "command_id": "00000000-0000-4000-8000-000000000602",
             "target_agent_id": "agent-1",
             "action": "stop",
             "target": { "process": { "pid": 4242 } }
@@ -796,7 +870,7 @@ fn command_sign_enforces_ttl_and_safety_and_verifies_with_trust_state() {
     fs::write(
         &unsafe_isolate,
         r#"{
-            "command_id": "cmd-bad-2",
+            "command_id": "00000000-0000-4000-8000-000000000603",
             "target_agent_id": "agent-1",
             "action": "contain",
             "target": { "device": { "xdr_allow_endpoints": [] } }
@@ -1132,7 +1206,7 @@ fn root_recover_and_cosign_defeat_u64_max_hostage_and_support_root_set_replaceme
     fs::write(
         &cmd_in,
         r#"{
-            "command_id": "cmd-post-recover",
+            "command_id": "00000000-0000-4000-8000-000000000604",
             "target_agent_id": "agent-1",
             "action": "delete",
             "target": { "xdr_agent": { "target": "agent-1" } }
@@ -1515,7 +1589,7 @@ fn end_to_end_binary_cli_ceremony_exercises_all_seven_subcommands() {
     fs::write(
         dir.join("cmd.json"),
         r#"{
-            "command_id": "cli-cmd-1",
+            "command_id": "00000000-0000-4000-8000-000000000605",
             "action": "contain",
             "target": { "device": { "xdr_allow_endpoints": ["10.0.0.1:443"] } }
         }"#,
@@ -1846,7 +1920,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     fs::write(
         &bad_lsm_cmd,
         serde_json::json!({
-            "command_id": "cmd-inline-lsm-bad",
+            "command_id": "00000000-0000-4000-8000-000000000606",
             "target_agent_id": "agent-1",
             "action": "update",
             "target": {
@@ -1888,7 +1962,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     fs::write(
         &drift_lsm_cmd,
         serde_json::json!({
-            "command_id": "cmd-inline-lsm-drift",
+            "command_id": "00000000-0000-4000-8000-000000000607",
             "target_agent_id": "agent-1",
             "action": "update",
             "target": {
@@ -1921,7 +1995,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     fs::write(
         &bad_app_cmd,
         serde_json::json!({
-            "command_id": "cmd-inline-app-bad",
+            "command_id": "00000000-0000-4000-8000-000000000608",
             "target_agent_id": "rasp-1",
             "action": "update",
             "target": {
@@ -1963,7 +2037,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     fs::write(
         &bad_net_cmd,
         serde_json::json!({
-            "command_id": "cmd-inline-net-bad",
+            "command_id": "00000000-0000-4000-8000-000000000609",
             "target_agent_id": "ndr-1",
             "action": "update",
             "target": {
@@ -2016,7 +2090,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     fs::write(
         &conflict_cmd,
         serde_json::json!({
-            "command_id": "cmd-conflict",
+            "command_id": "00000000-0000-4000-8000-000000000610",
             "target_agent_id": "agent-1",
             "action": "update",
             "target": {
@@ -2046,7 +2120,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     );
 
     // 6. Valid inline XdrPolicy, XdrAppPolicy, and XdrNetworkPolicy all sign & verify cleanly!
-    for (name, target_id, target_val) in [
+    for (idx, (name, target_id, target_val)) in [
         (
             "ok-lsm",
             "host-1",
@@ -2077,13 +2151,16 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
                 }
             }),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let in_path = dir.join(&format!("{name}.json"));
         let out_path = dir.join(&format!("{name}.dsse.json"));
         fs::write(
             &in_path,
             serde_json::json!({
-                "command_id": format!("cmd-{name}"),
+                "command_id": format!("00000000-0000-4000-8000-{:012}", 611 + idx),
                 "target_agent_id": target_id,
                 "action": "update",
                 "target": target_val,
@@ -2115,7 +2192,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     fs::write(
         &delegated_cmd_in,
         serde_json::json!({
-            "command_id": "cmd-delegated-bundle",
+            "command_id": "00000000-0000-4000-8000-000000000620",
             "target_agent_id": "agent-1",
             "action": "update",
             "target": {

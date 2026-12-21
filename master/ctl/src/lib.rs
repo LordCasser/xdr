@@ -554,7 +554,7 @@ pub fn command_sign(req: &CommandSignRequest) -> Result<CommandSignResult, Strin
 
     let command_id = match input.command_id {
         Some(id) => id,
-        None => format!("cmd-{}", Uuid::new_v4()),
+        None => Uuid::new_v4().to_string(),
     };
 
     let envelope = OpenC2CommandEnvelope {

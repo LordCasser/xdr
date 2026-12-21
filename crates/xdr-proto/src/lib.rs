@@ -67,6 +67,7 @@ pub use openc2::{
     HttpEnrollRequest, HttpEnrollResponse, HttpPollRequest, HttpPollResponse, HttpReceiptsRequest,
     HttpReceiptsResponse, OpenC2Action, OpenC2ArtifactReceipt, OpenC2ArtifactSourceKind,
     OpenC2ArtifactSpec, OpenC2CommandEnvelope, OpenC2Receipt, OpenC2ReceiptStatus, OpenC2Target,
+    is_canonical_non_nil_uuid, validate_command_id,
 };
 pub use otlp::{
     CanonicalWorkloadMap, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,

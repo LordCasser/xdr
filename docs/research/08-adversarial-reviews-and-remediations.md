@@ -1,6 +1,6 @@
 # XDR Monorepo 全仓独立对抗性审查与闭环修复台账（Gate R1 + Gate R2 + 全仓 6 路复审）
 
-本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 11 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
+本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 12 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
 
 ## 1. 双门禁独立只读对抗审查治理方法
 
@@ -9,7 +9,7 @@
 1. **Gate R1（立项/规格补盲门禁）**：每份 OpenSpec 变更提案完稿后、正式编码前，必须派遣独立只读审计子代理（`adversarial-reviewer`，禁用写工具）从攻击者与运维故障视角逐条挑刺边界竞态、密码学逃逸、资源耗尽与架构耦合，并合入规格修订通过 `openspec validate --all`。
 2. **Gate R2（实现后代码对抗审计门禁）**：全部实现代码与单元测试就绪后、OpenSpec 归档前，必须派遣全新的独立只读审计子代理逐行审计源码与测试覆盖，所有确认有效的 `CRITICAL` / `HIGH` / `MEDIUM` 发现均须落盘修复、补充针对性对抗回归测试并复验通过，方可归档。
 
-## 2. 全仓 11 轮独立对抗审查总览
+## 2. 全仓 12 轮独立对抗审查总览
 
 | 轮次 | 门禁阶段 | 覆盖范围 | 发现分级统计 | 闭环状态 |
 | --- | --- | --- | --- | --- |
@@ -24,8 +24,9 @@
 | **`Round 9`** | 全仓 6 路独立深度复审 | 全仓 285 个文件（13 个 Rust Crate、双组 CO-RE BPF C、Python/Go/Java/Node 四语言 RASP、Proto、7 大 OpenSpec 规格与文档） | 5C / 23H / 17M / 7L（52 项） | 52/52 按 Tier 1 权威归属单源根治并补齐跨层端到端回归测试 |
 | **`Round 10`** | Owner 架构审查 + Gate R1 规格审计 + Gate R2 双路代码审计 | `refactor-gateway-plane-and-owner-remediations`（新增 Tier 2 `planes/gateway/guard` / `xdr-gateway-guard`、`xdr-proto`、`xdr-appsec-ffi`、`xdr-lsm-policy`、`xdr-netsec-engine`、`planes/host/{bpf,agent}`、`planes/network/ndr-sensor`、`master/server`、8 大权威规格与文档） | Owner 12 项（4C/6H/2M）+ Gate R1 12 项（2C/5H/4M/1L）+ Gate R2 双路 18 项（`GW` 1C/5H/4M/2L + `R2-HNM-01..06` 6 项），合计 42 项 | 42/42 闭环修复并补齐跨层/双架构对抗回归测试 |
 | **`Round 11`** | Gate R1 规格审计 + Owner 架构审查 + Gate R2 双路代码审计 | `preserve-master-northbound-workload-attrs`（`crates/xdr-proto/src/{otlp,lib}.rs`、`master/server/src/conduits/data_otlp.rs`、`crates/xdr-appsec-ffi/src/runtime.rs`、`planes/gateway/guard/src/proxy_{http,fastcgi,mysql}.rs`、规范契约与文档） | Gate R1 8 项（2C/3H/2M/1L）+ Owner 架构审查 4 项 + Gate R2 7 项（`R2-HIGH-01..02`、`R2-MED-01..02`、`R2-LOW-01..02`、`R2-WL-LOW-02`，即 2H/2M/3L），合计 19 项 | 19/19 闭环修复并补齐跨平面/多跳/抗放大对抗回归测试 |
+| **`Round 12`** | Gate R1 规格审计 + Gate R2 代码审计 | `unify-openc2-command-id-uuid-contract`（`crates/xdr-proto`、`crates/xdr-spool`、`crates/xdr-appsec-ffi`、`planes/network/ndr-sensor`、`planes/host/agent`、`master/{ctl,server}`、`docs/protocol.md` 与跨层 OpenSpec 规格） | Gate R1 6 项（3H/2M/1L）+ Gate R2 9 项（2H/4M/3L），合计 15 项 | 15/15 闭环修复并补齐跨 Tier 1/2/3 与 `--no-default-features` 对抗回归测试 |
 
-合计：**11 轮独立对抗审查，捕获并闭环修复 263 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项；第 11 轮 19 项含 Gate R1 2C/3H/2M/1L、Owner 架构审查 4 项、Gate R2 2H/2M/3L）。
+合计：**12 轮独立对抗审查，捕获并闭环修复 278 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项；第 11 轮 19 项含 Gate R1 2C/3H/2M/1L、Owner 架构审查 4 项、Gate R2 2H/2M/3L；第 12 轮 15 项含 Gate R1 3H/2M/1L、Gate R2 2H/4M/3L）。
 
 ## 3. 各层代表性高危缺陷与根治方案
 
@@ -202,3 +203,33 @@
 | **`R2-WL-LOW-02`（LOW）** | `crates/xdr-appsec-ffi/src/runtime.rs` | 修复 `sanitize_labels` 保留空值导致空白规范键（如 `"k8s.namespace.name": "   "`）在 `labels_to_resource_extra_attrs` 中遮蔽非空短别名（如 `"namespace": "prod"` / `"NAMESPACE": "prod"`）及未做大小写不敏感短别名解析的缺陷；改为在 `sanitize_labels` 丢弃清洗后空值，并在 `labels_to_resource_extra_attrs` 对 4 组 `(canonical, alias)` 实施大小写不敏感非空优先解析与回退空值过滤，补齐单元测试 |
 | **`R2-LOW-02`（LOW）** | `crates/xdr-appsec-ffi/src/runtime.rs` | 修复 `maybe_enqueue_event` 写入 OTel SemConv 属性前仅做 `.trim()` 而未剥离控制字符/限制 `<= 512`B 的缺口（允许含 NUL 的 `"MY\x00SQL"` 绕过哨兵检测或注入超长/含控制字节的 `url.path`）；对 `client.address`、`http.request.method`（先清洗再校验 `is_valid_http_request_method`）与剥离 `?`/`#` 后的 `url.path`/回退 `route` 统一应用 `sanitize_bounded_text(..., MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES)`，补齐对抗单元测试 |
 | **`R2-MED-02`（MEDIUM）** | `planes/gateway/guard/src/proxy_fastcgi.rs`、`planes/gateway/guard/tests/e2e_gateway.rs` | 修复 FastCGI 超大 `FCGI_STDIN` 阻断路径在 `FCGI_PARAMS` 缺失或畸形时将方法硬编码回退为 `"POST"`、导致 `gateway.fastcgi.body_too_large` 错误输出伪造 `http.request.method = "POST"` 的契约偏离；改为回退 `"FASTCGI"` 哨兵（与 `params_too_large` / `malformed_params` 及 `gateway-wire-protection/spec.md` 一致），补齐缺失与畸形 `FCGI_PARAMS` 超限 E2E 回归测试验证 `blocked: true`、`sink_category: "protocol_guard"` 且省略 `http.request.method` |
+
+---
+
+## 7. 第 12 轮审查（OpenC2 `command_id` 规范 UUID 统一契约与持久化回执可观测性 — `unify-openc2-command-id-uuid-contract`）
+
+### 7.1 联调缺陷发现与 Gate R1 独立只读规格/设计审查（`R1-H01..H03`、`R1-M01..M02`、`R1-L01` — 6/6 合入）
+
+| 编号与分级 | 权威归属（Canonical Owner） | 缺陷机理与设计补盲 |
+| --- | --- | --- |
+| **联调缺陷（ROOT）** | `crates/xdr-proto`、`crates/xdr-spool`、`crates/xdr-appsec-ffi`、`master/ctl`、`master/server` | `xdr-spool::Receipts::valid_id` 要求规范小写非零 UUID，而 `xdr-proto::openc2::validate_command_id` 仅做路径字符过滤、`xdr-ctl command-sign` 缺省生成 `"cmd-<uuid>"`、`xdr-master` 预检放行非 UUID 写入 `rollouts.json`，且 `xdr-appsec-ffi` 将 `reserve` 失败静默丢弃；重构为 Tier 1 零依赖单源 `is_canonical_non_nil_uuid`（`--no-default-features` + `wasm32` 兼容），并在 `TrustState::open_openc2_command_detailed` 信封头门控将非法 `command_id` 归为 `AuthenticationFailed`（绝不进 `SafetyRejected` 回执落盘） |
+| **`R1-H01`（HIGH）** | `crates/xdr-spool/src/spool.rs`、`planes/host/agent/src/main.rs`、`planes/network/ndr-sensor/src/{control,pipeline}.rs` | `Spool::session()` 与 `Spool::save_session()` 仍使用宽松 `uuid::Uuid::parse_str`（放行大写/无连字符/全零 Nil UUID），导致旧版非规范 `session` 文件绕过启动隔离并在 `xdr-agent` `404`/`405` 缓存回退与 `ndr-sensor` `https-json` 循环中永久毒化 `Receipts::reserve`；统一委派 `xdr_proto::is_canonical_non_nil_uuid` 并在调用方补齐纵深过滤 |
+| **`R1-H02`（HIGH）** | `crates/xdr-appsec-ffi/{Cargo.toml,src/runtime.rs,src/transport.rs}` | `HttpsJsonControlState::enroll` 与 `GrpcControlState::step` 原先放行空 `agent_id` 且在校验前可能触发 TOFU/策略写盘，`set_agent_id` 会改写内存却跳过 `session.json` 致内存-磁盘分裂，且活跃 `ControlMode::Static` + `state_dir` 网关使用 PID 临时身份在重启后耗尽 `max_agents_per_cert`；改为先验非空规范 UUID 再落信任/状态、`set_agent_id` 拒写分裂身份、远程模式 `state_dir` 非 UUID `cfg.agent_id` 启动 fail-closed，并在 `transport` 特性启用 `dep:uuid` 为活跃 `static` 守护进程签发持久化 UUID v4（零 `wasm32` 依赖增量） |
+| **`R1-H03`（HIGH）** | `planes/network/ndr-sensor/src/control.rs`、`planes/host/agent/src/main.rs` | `ndr-sensor` `run_https_json_control_loop` 收到空 `agent_id` 时 `break` 落入 `return` 永久终止控制任务、`run_grpc_control_loop` 未校验 `agent_id` 即写会话与信任；同时 `ndr-sensor` 与 `xdr-agent` 在 `SafetyRejected` `Receipts::finish` 失败时仍向外发送未持久化回执；统一前置校验规范 UUID 并休眠重试，并在 `reserve`/`finish` 失败时抑制未持久化回执发送且新增 `DispatchOutcome::ReservationFailed` |
+| **`R1-M01`（MEDIUM）** | `master/server/src/{rollout.rs,state.rs}` | 升级前历史 `rollouts.json` 若滞留非 UUID `workload_isolation_commands`，重连时继续重推且误报 `workload_isolated = true` 而新版探针一律拒收造成静默假隔离；新增 `has_valid_isolation_command_id` 告警清理并置 `false`，补齐 `record_forwarded_command` 纵深校验与 `handle_parent_downstream_envelope` 拒收诊断日志 |
+| **`R1-M02`（MEDIUM）** | `planes/host/agent/src/main.rs`、`crates/xdr-appsec-ffi/src/transport.rs` | 补齐 `xdr-agent` `run_command`/`record_safety_rejection` 日志中的 `command_id` 与 `agent_id`，`https_json_poll_once` 遇 `dispatch_dsse_envelope == false` 即中止批循环防满盘撞击；`xdr-appsec-ffi` 对 `finish_receipt`/`pending_receipts`/`acknowledge_receipt`/`reject_receipt` 失败全部输出明确诊断日志 |
+| **`R1-L01`（LOW）** | `docs/protocol.md`、`openspec/specs/` | 精准表述 `docs/protocol.md` §4 从示例提升为强制规范，并全量更新跨仓合成测试夹具与对抗回归用例 |
+
+### 7.2 Gate R2 独立只读代码与测试审计（`R2-HIGH-01..02`、`R2-MED-01..04`、`R2-LOW-01..03` — 9/9 闭环）
+
+| 编号与分级 | 权威归属（Canonical Owner） | 代码漏洞机理与回归验证闭环 |
+| --- | --- | --- |
+| **`R2-HIGH-01`（HIGH）** | `crates/xdr-appsec-ffi/src/runtime.rs` | `session_json_persists_valid_uuid_reloads_on_restart_and_refuses_symlinks` 在 `cargo test -p xdr-appsec-ffi --no-default-features`（关闭 `transport`）下断言 `static` 模式自动生成 `session.json` 会确定性失败；按 `#[cfg(feature = "transport")]` / `#[cfg(not(feature = "transport"))]` 精确分流测试并用 `--no-default-features` 实测通过 |
+| **`R2-HIGH-02`（HIGH）** | `planes/network/ndr-sensor/src/control.rs`、`crates/xdr-appsec-ffi/src/transport.rs` | `ndr-sensor` `finish_prepared_command`、饱和 `FETCH_ARTIFACT` 分支及 `xdr-appsec-ffi` `dispatch_dsse_envelope` 正常执行分支在 `Receipts::finish` 返回 `Err` 后仍向外发送未持久化终态回执（导致重启后占位被报成 `INTERRUPTED` 产生矛盾回执）；统一改为 `finish` 失败时抑制回执返回（`finish_prepared_command` 改返回 `Option<CommandResult>`、`handle_dsse_envelope` 映射为 `ReservationFailed`、`xdr-appsec-ffi` 返回 `None`） |
+| **`R2-MED-01`（MEDIUM）** | `planes/network/ndr-sensor/src/control.rs`、`crates/xdr-appsec-ffi/src/{runtime,transport}.rs` | `ndr-sensor` 与 `xdr-appsec-ffi` 对持久化 `agent_id` 先 `.trim()` 再校验 UUID，与 `xdr-agent`/`xdr-spool` 拒绝首尾空白的严格口径分裂（若外部控制面返回含空格 `agent_id` 并按原值签发指令，探针篡改 `agent_id` 会导致所有下行指令永久失配）；统一改为对原始 `agent_id` 不经 `.trim()` 直接校验 `is_canonical_non_nil_uuid` 并补齐带空格对抗用例 |
+| **`R2-MED-02`（MEDIUM）** | `crates/xdr-appsec-ffi/src/{runtime,transport}.rs` | `load_persisted_session_agent_id` 遇到损坏/非规范 `session.json` 时未重命名隔离；`set_agent_id` 先改内存再写 `session.json` 且吞掉写盘失败，导致 `enroll`/`register` 在写盘失败时仍置 `enrolled=true`；改为启动时隔离重命名为 `session.json.corrupt.<unix_ms>`，并新增先写盘后改内存的 `try_set_agent_id` 接入 `enroll`/`register` |
+| **`R2-MED-03`（MEDIUM）** | `master/server/src/{rollout,state}.rs` | `RolloutManager::record_forwarded_command` 未强制核对内层 DSSE 载荷 `command_id`/`target_agent_id` 与外层参数一致，且 `handle_parent_downstream_envelope` 丢弃其 `Result` 并继续调用 `push_live_if_connected`；改为 fail-closed 解码核验内外一致，失败时记录诊断并中止推送 |
+| **`R2-MED-04`（MEDIUM）** | `planes/host/agent/src/main.rs`、`planes/network/ndr-sensor/tests/integration_e2e.rs`、`crates/xdr-appsec-ffi/src/{runtime,transport}.rs` | 补齐缺失的真实桩服务端对抗回归测试：覆盖 `xdr-agent` `https_json_enroll`（含 `404` 缓存回退）与 `https_json_poll_once` 满盘短路、`ndr-sensor` HTTPS-JSON/gRPC 双控制循环拒收空/带空格 `agent_id` 不退出且重试自愈、`xdr-appsec-ffi` gRPC `Register` 前置拦截与 `session.json` 隔离/先写盘后改内存测试 |
+| **`R2-LOW-01`（LOW）** | `crates/xdr-appsec-ffi/src/transport.rs` | `GrpcControlState` 遇非法 `agent_id` 无退避高频重连，新增 `retry_not_before`（5 秒冷却）与回归测试 |
+| **`R2-LOW-02`（LOW）** | `planes/host/agent/src/main.rs` | `xdr-agent` gRPC 遇非法 `agent_id` 的 5 秒退避改为 `tokio::select!` 响应 `&mut stopping` 停机信号 |
+| **`R2-LOW-03`（LOW）** | `docs/research/08-adversarial-reviews-and-remediations.md`、`tasks.md` | 同步第 12 轮总览轮次/合计项数与任务勾选清单 |

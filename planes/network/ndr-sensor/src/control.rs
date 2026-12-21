@@ -459,6 +459,8 @@ pub enum DispatchOutcome {
     BundleApplied(String),
     /// Duplicate already-seen command ID (idempotently skipped).
     DuplicateSkipped(String),
+    /// Persistent receipt reservation or terminal persistence failed (command refused / unpersisted receipt suppressed).
+    ReservationFailed(String),
     /// Executed or safety-rejected OpenC2 command yielding a terminal receipt.
     Receipt(Box<CommandResult>),
 }
@@ -515,8 +517,13 @@ impl ControlDispatcher {
         match self.prepare_dsse_envelope(env, now_unix).await {
             PreparedDispatch::Immediate(outcome) => outcome,
             PreparedDispatch::Ready { command, now_unix } => {
-                let res = self.finish_prepared_command(&command, now_unix).await;
-                DispatchOutcome::Receipt(Box::new(res))
+                match self.finish_prepared_command(&command, now_unix).await {
+                    Some(res) => DispatchOutcome::Receipt(Box::new(res)),
+                    None => DispatchOutcome::ReservationFailed(format!(
+                        "failed persisting terminal command receipt (command_id={}, agent_id={})",
+                        command.id, self.agent_id
+                    )),
+                }
             }
         }
     }
@@ -558,12 +565,13 @@ impl ControlDispatcher {
     }
 
     /// Executes an already-authenticated & receipt-reserved command and persists
-    /// its terminal [`CommandResult`] in `Spool.receipts`.
+    /// its terminal [`CommandResult`] in `Spool.receipts`. Returns `None` if
+    /// durable `finish()` fails so callers never emit an unpersisted receipt.
     pub async fn finish_prepared_command(
         self: &Arc<Self>,
         cmd: &Command,
         now_unix: i64,
-    ) -> CommandResult {
+    ) -> Option<CommandResult> {
         let result = self.execute_command(cmd, now_unix).await;
         let res_save = result.clone();
         if let Err(e) = self
@@ -572,11 +580,12 @@ impl ControlDispatcher {
             .await
         {
             eprintln!(
-                "xdr-ndr-sensor failed persisting command receipt {}: {e}",
-                cmd.id
+                "xdr-ndr-sensor failed persisting command receipt (command_id={}, agent_id={}), suppressing unpersisted emission: {e}",
+                cmd.id, self.agent_id
             );
+            return None;
         }
-        result
+        Some(result)
     }
 
     async fn prepare_openc2_command(
@@ -600,27 +609,48 @@ impl ControlDispatcher {
             }) => {
                 let agent = self.agent_id.clone();
                 let cid = command_id.clone();
-                let reserved = self
+                match self
                     .queue
                     .access(move |spool| spool.receipts.reserve(&agent, &cid, expires_unix))
-                    .await;
-                let Ok(true) = reserved else {
-                    return PreparedDispatch::Immediate(DispatchOutcome::DuplicateSkipped(
-                        command_id,
-                    ));
-                };
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return PreparedDispatch::Immediate(DispatchOutcome::DuplicateSkipped(
+                            command_id,
+                        ));
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "xdr-ndr-sensor failed reserving safety-rejection receipt (command_id={command_id}, agent_id={}): {e}",
+                            self.agent_id
+                        );
+                        return PreparedDispatch::Immediate(DispatchOutcome::ReservationFailed(
+                            format!("failed reserving safety-rejection receipt: {e}"),
+                        ));
+                    }
+                }
                 let res = CommandResult {
                     agent_id: self.agent_id.clone(),
-                    command_id,
+                    command_id: command_id.clone(),
                     status: Status::Failed as i32,
                     detail: reason,
                     ..Default::default()
                 };
                 let res_save = res.clone();
-                let _ = self
+                if let Err(e) = self
                     .queue
                     .access(move |spool| spool.receipts.finish(res_save))
-                    .await;
+                    .await
+                {
+                    eprintln!(
+                        "xdr-ndr-sensor failed persisting safety-rejection receipt (command_id={command_id}, agent_id={}): {e}",
+                        self.agent_id
+                    );
+                    return PreparedDispatch::Immediate(DispatchOutcome::ReservationFailed(
+                        format!("failed persisting safety-rejection receipt: {e}"),
+                    ));
+                }
                 return PreparedDispatch::Immediate(DispatchOutcome::Receipt(Box::new(res)));
             }
         };
@@ -640,9 +670,15 @@ impl ControlDispatcher {
                 now_unix,
             },
             Ok(false) => PreparedDispatch::Immediate(DispatchOutcome::DuplicateSkipped(cmd_id)),
-            Err(e) => PreparedDispatch::Immediate(DispatchOutcome::IgnoredUnauthenticated(
-                format!("failed reserving command receipt: {e}"),
-            )),
+            Err(e) => {
+                eprintln!(
+                    "xdr-ndr-sensor failed reserving command receipt, refusing execution (command_id={cmd_id}, agent_id={}): {e}",
+                    self.agent_id
+                );
+                PreparedDispatch::Immediate(DispatchOutcome::ReservationFailed(format!(
+                    "failed reserving command receipt: {e}"
+                )))
+            }
         }
     }
 
@@ -777,7 +813,10 @@ pub fn load_and_bootstrap_trust_state(queue: &SpoolQueue) -> Result<TrustState, 
 
 /// Loads or creates a persistent UUID `agent_id` in `Spool`'s `session` record for `static` mode.
 pub fn load_or_create_static_agent_id(queue: &SpoolQueue) -> io::Result<String> {
-    if let Some(sess) = queue.with_spool(|s| s.session())? {
+    if let Some(sess) = queue
+        .with_spool(|s| s.session())?
+        .filter(|s| xdr_proto::is_canonical_non_nil_uuid(&s.agent_id))
+    {
         return Ok(sess.agent_id);
     }
     let agent_id = uuid::Uuid::new_v4().to_string();
@@ -949,9 +988,18 @@ pub async fn run_grpc_control_loop(
         };
 
         let agent_id = reg_resp.agent_id.clone();
-        if !agent_id.is_empty() {
-            shared_agent_id.store(Arc::new(agent_id.clone()));
+        if !xdr_proto::is_canonical_non_nil_uuid(&agent_id) {
+            eprintln!(
+                "xdr-ndr-sensor gRPC Register returned non-canonical agent_id {:?}; retrying in 5s",
+                reg_resp.agent_id
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = stop.changed() => {}
+            }
+            continue;
         }
+        shared_agent_id.store(Arc::new(agent_id.clone()));
         if let Err(e) =
             persist_session_and_bootstrap_bundles(&queue, &trust, &policy_mgr, &health, &reg_resp)
                 .await
@@ -1130,6 +1178,7 @@ pub async fn run_https_json_control_loop(
         .ok()
         .flatten()
         .map(|s| s.agent_id)
+        .filter(|id| xdr_proto::is_canonical_non_nil_uuid(id))
         .unwrap_or_default();
 
     if !agent_id.is_empty() {
@@ -1152,17 +1201,33 @@ pub async fn run_https_json_control_loop(
             .await
         {
             Ok(resp) if (200..300).contains(&resp.status) => {
-                if let Ok(parsed) = serde_json::from_slice::<HttpEnrollResponse>(&resp.body) {
-                    agent_id = parsed.agent_id.clone();
-                    if !agent_id.is_empty() {
-                        shared_agent_id.store(Arc::new(agent_id.clone()));
+                match serde_json::from_slice::<HttpEnrollResponse>(&resp.body) {
+                    Ok(parsed) => {
+                        if !xdr_proto::is_canonical_non_nil_uuid(&parsed.agent_id) {
+                            eprintln!(
+                                "xdr-ndr-sensor /v1/xdr/enroll returned non-canonical agent_id {:?}; retrying in 5s",
+                                parsed.agent_id
+                            );
+                        } else {
+                            agent_id = parsed.agent_id.clone();
+                            shared_agent_id.store(Arc::new(agent_id.clone()));
+                            if let Some(p) = parsed.poll_interval_secs {
+                                poll_secs = p.clamp(1, keepalive_interval_secs.max(1));
+                            }
+                            apply_http_enroll_bootstrap(
+                                &queue,
+                                &trust,
+                                &policy_mgr,
+                                &health,
+                                &parsed,
+                            )
+                            .await;
+                            break;
+                        }
                     }
-                    if let Some(p) = parsed.poll_interval_secs {
-                        poll_secs = p.clamp(1, keepalive_interval_secs.max(1));
+                    Err(e) => {
+                        eprintln!("xdr-ndr-sensor /v1/xdr/enroll JSON decode failed: {e}");
                     }
-                    apply_http_enroll_bootstrap(&queue, &trust, &policy_mgr, &health, &parsed)
-                        .await;
-                    break;
                 }
             }
             Ok(resp) => {
@@ -1318,8 +1383,9 @@ async fn dispatch_envelope_non_blocking(
                         let tx = done_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let res = d.finish_prepared_command(&command, now_unix).await;
-                            let _ = tx.send(res).await;
+                            if let Some(res) = d.finish_prepared_command(&command, now_unix).await {
+                                let _ = tx.send(res).await;
+                            }
                         });
                         None
                     }
@@ -1341,9 +1407,10 @@ async fn dispatch_envelope_non_blocking(
                             .await
                         {
                             eprintln!(
-                                "xdr-ndr-sensor warning: failed saving saturated FETCH_ARTIFACT receipt {}: {e}",
-                                command.id
+                                "xdr-ndr-sensor warning: failed saving saturated FETCH_ARTIFACT receipt (command_id={}, agent_id={}), suppressing unpersisted emission: {e}",
+                                command.id, dispatcher.agent_id
                             );
+                            return None;
                         }
                         Some(busy)
                     }
@@ -1352,7 +1419,7 @@ async fn dispatch_envelope_non_blocking(
                 // Fast local command (`APPLY_NETWORK_POLICY`, `ROTATE_TRUST`, `Unsupported`):
                 // preserves ordering when a policy update follows a trust rotation while
                 // never blocking on slow in-flight `FETCH_ARTIFACT` uploads.
-                Some(dispatcher.finish_prepared_command(&command, now_unix).await)
+                dispatcher.finish_prepared_command(&command, now_unix).await
             }
         }
     }

@@ -1077,8 +1077,13 @@ mod transport_tests {
         let v5_doc = DsseDoc::from_json_str(&v5_dsse_str).unwrap();
 
         // 1. Unauthenticated (wrong signer) command -> MUST be silently dropped, ZERO receipt!
+        let bad_cmd_id = "00000000-0000-4000-8000-000000000501";
+        let pol_cmd_id = "00000000-0000-4000-8000-000000000502";
+        let iso_cmd_id = "00000000-0000-4000-8000-000000000503";
+        let dump_cmd_id = "00000000-0000-4000-8000-000000000504";
+
         let bad_cmd = OpenC2CommandEnvelope {
-            command_id: "cmd-forged".into(),
+            command_id: bad_cmd_id.into(),
             target_agent_id: "rasp-ctrl-1".into(),
             issued_unix: now - 5,
             expires_unix: now + 300,
@@ -1091,7 +1096,7 @@ mod transport_tests {
 
         // 2. Valid APPLY_APP_POLICY v5
         let pol_cmd = OpenC2CommandEnvelope {
-            command_id: "cmd-pol-5".into(),
+            command_id: pol_cmd_id.into(),
             target_agent_id: "rasp-ctrl-1".into(),
             issued_unix: now - 5,
             expires_unix: now + 300,
@@ -1108,7 +1113,7 @@ mod transport_tests {
 
         // 3. Valid SET_WORKLOAD_ISOLATION true
         let iso_cmd = OpenC2CommandEnvelope {
-            command_id: "cmd-iso-1".into(),
+            command_id: iso_cmd_id.into(),
             target_agent_id: "rasp-ctrl-1".into(),
             issued_unix: now - 5,
             expires_unix: now + 300,
@@ -1121,7 +1126,7 @@ mod transport_tests {
 
         // 4. Valid FETCH_ARTIFACT (RUNTIME_CLASS_DUMP) uploading to /s3/dump
         let dump_cmd = OpenC2CommandEnvelope {
-            command_id: "cmd-dump-1".into(),
+            command_id: dump_cmd_id.into(),
             target_agent_id: "rasp-ctrl-1".into(),
             issued_unix: now - 5,
             expires_unix: now + 300,
@@ -1318,20 +1323,20 @@ mod transport_tests {
             3,
             "forged command MUST NOT produce a receipt; got: {receipts:?}"
         );
-        assert!(!receipts.iter().any(|r| r.command_id == "cmd-forged"));
+        assert!(!receipts.iter().any(|r| r.command_id == bad_cmd_id));
         assert!(
             receipts
                 .iter()
-                .any(|r| r.command_id == "cmd-pol-5" && r.applied_app_policy_version == 5)
+                .any(|r| r.command_id == pol_cmd_id && r.applied_app_policy_version == 5)
         );
         assert!(
             receipts
                 .iter()
-                .any(|r| r.command_id == "cmd-iso-1" && r.workload_isolated)
+                .any(|r| r.command_id == iso_cmd_id && r.workload_isolated)
         );
         let dump_receipt = receipts
             .iter()
-            .find(|r| r.command_id == "cmd-dump-1")
+            .find(|r| r.command_id == dump_cmd_id)
             .expect("dump receipt missing");
         let art = dump_receipt.artifact.as_ref().unwrap();
         assert_eq!(art.sha256, dump_sha);
@@ -1565,8 +1570,9 @@ mod transport_tests {
         let inline_pol_json = serde_json::to_string(&inline_pol).unwrap();
 
         // Unsigned inline ApplyAppPolicy (no dsse_bundle) while policy_signer is pinned -> MUST fail!
+        let inline_cmd_id = "00000000-0000-4000-8000-000000000505";
         let inline_cmd = OpenC2CommandEnvelope {
-            command_id: "cmd-unsigned-inline".into(),
+            command_id: inline_cmd_id.into(),
             target_agent_id: "rasp-c05-e2e".into(),
             issued_unix: now - 5,
             expires_unix: now + 300,
@@ -1755,7 +1761,7 @@ mod transport_tests {
         let receipts = receipts_recv.lock().unwrap().clone();
         let inline_rcpt = receipts
             .iter()
-            .find(|r| r.command_id == "cmd-unsigned-inline")
+            .find(|r| r.command_id == inline_cmd_id)
             .expect("expected Failed receipt for unsigned inline ApplyAppPolicy");
         assert_eq!(
             inline_rcpt.status,

@@ -1008,6 +1008,7 @@ pub async fn run_daemon(cfg: SensorConfig, pcap_loop_path: Option<PathBuf>) -> R
             .ok()
             .flatten()
             .map(|s| s.agent_id)
+            .filter(|id| xdr_proto::is_canonical_non_nil_uuid(id))
             .unwrap_or_else(|| "unregistered".to_string()),
     };
     let shared_agent_id = Arc::new(ArcSwap::from_pointee(cached_agent_id.clone()));

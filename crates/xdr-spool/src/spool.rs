@@ -172,7 +172,7 @@ impl Spool {
         let session = (bytes.len() <= 1024 * 1024)
             .then(|| RegisterResponse::decode(bytes.as_slice()).ok())
             .flatten()
-            .filter(|s| uuid::Uuid::parse_str(&s.agent_id).is_ok());
+            .filter(|s| xdr_proto::is_canonical_non_nil_uuid(&s.agent_id));
         // 注册配置读不通就隔离掉重新注册，不能卡在启动上
         if session.is_none() {
             quarantine(&self.dir, &self.dir.join("session"))?;
@@ -242,7 +242,8 @@ impl Spool {
     }
 
     pub fn save_session(&self, session: &RegisterResponse) -> io::Result<()> {
-        if uuid::Uuid::parse_str(&session.agent_id).is_err() || session.encoded_len() > 1024 * 1024
+        if !xdr_proto::is_canonical_non_nil_uuid(&session.agent_id)
+            || session.encoded_len() > 1024 * 1024
         {
             return Err(invalid("注册配置无效或过大"));
         }
@@ -1385,5 +1386,50 @@ mod tests {
         let spool = Spool::open(&dir.0, 8 << 20).unwrap();
         assert_eq!(spool.batches(), 0);
         assert_eq!(fs::read_dir(dir.0.join(QUARANTINE)).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn session_enforces_canonical_non_nil_uuid_and_quarantines_legacy_non_canonical_files() {
+        let dir = Temp::new();
+        let spool = Spool::open(&dir.0, 8 << 20).unwrap();
+
+        // Reject uppercase, nil, unhyphenated, and prefixed non-UUID agent_id on save_session
+        for bad_id in [
+            "550E8400-E29B-41D4-A716-446655440000",
+            "00000000-0000-0000-0000-000000000000",
+            "550e8400e29b41d4a716446655440000",
+            "agent-legacy-1",
+            "",
+        ] {
+            let bad = RegisterResponse {
+                agent_id: bad_id.into(),
+                ..Default::default()
+            };
+            assert!(
+                spool.save_session(&bad).is_err(),
+                "save_session must reject non-canonical agent_id {bad_id:?}"
+            );
+        }
+
+        // Write a raw legacy session file containing an uppercase UUID directly to disk ->
+        // Spool::session() MUST return None and quarantine it for clean re-enrollment.
+        let legacy = RegisterResponse {
+            agent_id: "550E8400-E29B-41D4-A716-446655440000".into(),
+            ..Default::default()
+        };
+        fs::write(dir.0.join("session"), legacy.encode_to_vec()).unwrap();
+        assert!(spool.session().unwrap().is_none());
+        assert!(!dir.0.join("session").exists());
+        assert_eq!(fs::read_dir(dir.0.join(QUARANTINE)).unwrap().count(), 1);
+
+        // Canonical lowercase non-nil UUID persists and reloads cleanly.
+        let good_id = uuid::Uuid::new_v4().to_string();
+        let good = RegisterResponse {
+            agent_id: good_id.clone(),
+            ..Default::default()
+        };
+        spool.save_session(&good).unwrap();
+        let loaded = spool.session().unwrap().expect("canonical session reloads");
+        assert_eq!(loaded.agent_id, good_id);
     }
 }

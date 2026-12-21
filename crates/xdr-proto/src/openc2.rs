@@ -1038,15 +1038,40 @@ fn require_non_empty(s: &str, msg: &'static str) -> Result<(), String> {
     }
 }
 
-fn validate_command_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.contains("..") {
-        return Err("OpenC2 指令缺少 command_id 或包含非法路径序列".into());
+/// 判定标识符是否为标准小写非零 UUID（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）。
+///
+/// 纯 ASCII 字节实现，零外部依赖（兼容 `--no-default-features` 与 `wasm32-unknown-unknown`），
+/// 严格等价于 `uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)`：
+/// 要求 36 字节、第 `8/13/18/23` 字节为 `'-'`、其余 32 字节全为小写十六进制 `[0-9a-f]` 且至少含一位非 `'0'`。
+pub fn is_canonical_non_nil_uuid(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 {
+        return false;
     }
-    if id
-        .chars()
-        .any(|c| c == '/' || c == '\\' || c.is_control() || c.is_whitespace())
-    {
-        return Err("OpenC2 command_id 禁止包含路径分隔符、控制字符或空白字符".into());
+    let mut any_nonzero = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            if b != b'0' {
+                any_nonzero = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    any_nonzero
+}
+
+/// 校验 OpenC2 `command_id` 必须满足 Tier 1 唯一权威规范小写非零 UUID 格式。
+pub fn validate_command_id(id: &str) -> Result<(), String> {
+    if !is_canonical_non_nil_uuid(id) {
+        return Err(
+            "OpenC2 command_id 必须为标准小写非零 UUID（xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1249,7 +1274,7 @@ mod tests {
         let mut headers = HashMap::new();
         headers.insert("x-amz-acl".into(), "private".into());
 
-        let cases = vec![
+        let mut cases = vec![
             pb::Command {
                 id: "c-kill".into(),
                 kind: pb::CommandKind::KillProcess as i32,
@@ -1447,22 +1472,22 @@ mod tests {
             },
         ];
 
-        for orig in cases {
-            let oc2 =
-                OpenC2CommandEnvelope::from_pb_command(&orig, "agent-1", 100, 200, 1).unwrap();
+        for (idx, orig) in cases.iter_mut().enumerate() {
+            orig.id = format!("00000000-0000-4000-8000-{:012}", idx + 1);
+            let oc2 = OpenC2CommandEnvelope::from_pb_command(orig, "agent-1", 100, 200, 1).unwrap();
             oc2.validate_safety().unwrap();
             let json = serde_json::to_string(&oc2).unwrap();
             let decoded: OpenC2CommandEnvelope = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, oc2);
             let back = decoded.to_pb_command().unwrap();
-            assert_eq!(back, orig);
+            assert_eq!(back, *orig);
         }
     }
 
     #[test]
     fn enforces_safety_gates_on_stop_process_and_contain_device() {
         let missing_guid = OpenC2CommandEnvelope {
-            command_id: "cmd-1".into(),
+            command_id: "00000000-0000-4000-8000-000000000101".into(),
             target_agent_id: "agent-1".into(),
             issued_unix: 10,
             expires_unix: 100,
@@ -1571,7 +1596,7 @@ mod tests {
     #[test]
     fn validates_app_policy_workload_isolation_and_runtime_class_dump() {
         let base = |action: OpenC2Action, target: OpenC2Target| OpenC2CommandEnvelope {
-            command_id: "cmd-app".into(),
+            command_id: "00000000-0000-4000-8000-000000000102".into(),
             target_agent_id: "app-1".into(),
             issued_unix: 100,
             expires_unix: 200,
@@ -1801,7 +1826,7 @@ mod tests {
     #[test]
     fn validates_network_policy_and_network_artifact_sources() {
         let base = |action: OpenC2Action, target: OpenC2Target| OpenC2CommandEnvelope {
-            command_id: "cmd-net".into(),
+            command_id: "00000000-0000-4000-8000-000000000103".into(),
             target_agent_id: "net-1".into(),
             issued_unix: 100,
             expires_unix: 200,
@@ -1988,7 +2013,7 @@ mod tests {
                     bundle_dsse: Some(valid_bundle.clone()),
                 },
             ] {
-                let env = base("cmd-ok", action, target);
+                let env = base("00000000-0000-4000-8000-000000000201", action, target);
                 env.validate_safety().unwrap();
                 assert!(env.to_pb_command().is_ok());
             }
@@ -1997,7 +2022,7 @@ mod tests {
         // 内联配置/策略缺少 bundle_dsse 且 version == 0 拒绝
         assert!(
             base(
-                "cmd-cfg0",
+                "00000000-0000-4000-8000-000000000202",
                 OpenC2Action::Set,
                 OpenC2Target::XdrConfig {
                     config_json: "{}".into(),
@@ -2010,7 +2035,7 @@ mod tests {
         );
         assert!(
             base(
-                "cmd-pol0",
+                "00000000-0000-4000-8000-000000000203",
                 OpenC2Action::Update,
                 OpenC2Target::XdrPolicy {
                     policy_json: "{}".into(),
@@ -2026,7 +2051,7 @@ mod tests {
         let wrong_type_bundle = DsseDoc::from_pb(&dummy_dsse(dsse::PAYLOAD_TYPE_OPENC2_COMMAND));
         assert!(
             base(
-                "cmd-bad-type",
+                "00000000-0000-4000-8000-000000000204",
                 OpenC2Action::Update,
                 OpenC2Target::XdrPolicy {
                     policy_json: String::new(),
@@ -2044,7 +2069,7 @@ mod tests {
         };
         assert!(
             base(
-                "cmd-nosig",
+                "00000000-0000-4000-8000-000000000205",
                 OpenC2Action::Set,
                 OpenC2Target::XdrConfig {
                     config_json: String::new(),
@@ -2056,8 +2081,30 @@ mod tests {
             .is_err()
         );
 
-        // L1-MED-02：command_id 安全字符集校验
-        for bad_cid in ["", "../evil", "a/b", "a\\b", "cmd 1", "cmd\n1", "cmd\0id"] {
+        // L1-MED-02 & 统一规范小写非零 UUID command_id 校验
+        for bad_cid in [
+            "",
+            "../evil",
+            "a/b",
+            "a\\b",
+            "cmd 1",
+            "cmd\n1",
+            "cmd\0id",
+            "cmd-1",
+            "cmd-550e8400-e29b-41d4-a716-446655440000",
+            "00000000-0000-0000-0000-000000000000",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400e29b41d4a716446655440000",
+            "{550e8400-e29b-41d4-a716-446655440000}",
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000",
+            " 550e8400-e29b-41d4-a716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000 ",
+            "550e8400-e29b-41d4-a716-44665544000g",
+        ] {
+            assert!(
+                !is_canonical_non_nil_uuid(bad_cid),
+                "must reject {bad_cid:?}"
+            );
             assert!(
                 base(
                     bad_cid,
@@ -2071,12 +2118,18 @@ mod tests {
                 "非法 command_id 必须被拒绝：{bad_cid:?}"
             );
         }
+        assert!(is_canonical_non_nil_uuid(
+            "550e8400-e29b-41d4-a716-446655440000"
+        ));
+        assert!(is_canonical_non_nil_uuid(
+            "00000000-0000-0000-0000-000000000001"
+        ));
 
         // L1-MED-02：xdr_allow_endpoints 拒绝空白与控制字符
         for bad_ep in ["10.0.0.1:443\nDROP", "10.0.0.1 443", "10.0.0.1\t:443"] {
             assert!(
                 base(
-                    "cmd-iso",
+                    "00000000-0000-4000-8000-000000000206",
                     OpenC2Action::Contain,
                     OpenC2Target::Device {
                         xdr_allow_endpoints: vec![bad_ep.into()],
@@ -2105,7 +2158,7 @@ mod tests {
             };
             f(&mut spec);
             base(
-                "cmd-art",
+                "00000000-0000-4000-8000-000000000207",
                 OpenC2Action::Copy,
                 OpenC2Target::XdrArtifact(spec),
             )

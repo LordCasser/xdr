@@ -97,7 +97,7 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::other(message)
 }
 fn valid_id(id: &str) -> bool {
-    uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id)
+    xdr_proto::is_canonical_non_nil_uuid(id)
 }
 
 /// 读出一条回执；损坏、身份或状态不合法时返回 None
@@ -757,5 +757,31 @@ mod tests {
             "seen 损坏修复后既有记录在 ACK 删除后仍必须防重放"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn valid_id_matches_canonical_non_nil_uuid_reference_bijectively() {
+        let reference =
+            |id: &str| uuid::Uuid::parse_str(id).is_ok_and(|v| !v.is_nil() && v.to_string() == id);
+        let samples = [
+            uuid::Uuid::new_v4().to_string(),
+            "550e8400-e29b-41d4-a716-446655440000".to_string(),
+            "00000000-0000-0000-0000-000000000001".to_string(),
+            "00000000-0000-0000-0000-000000000000".to_string(),
+            "550E8400-E29B-41D4-A716-446655440000".to_string(),
+            "550e8400e29b41d4a716446655440000".to_string(),
+            "{550e8400-e29b-41d4-a716-446655440000}".to_string(),
+            "urn:uuid:550e8400-e29b-41d4-a716-446655440000".to_string(),
+            "cmd-550e8400-e29b-41d4-a716-446655440000".to_string(),
+            "../evil".to_string(),
+            String::new(),
+        ];
+        for s in &samples {
+            assert_eq!(
+                valid_id(s),
+                reference(s),
+                "xdr_proto::is_canonical_non_nil_uuid must match uuid reference on {s:?}"
+            );
+        }
     }
 }

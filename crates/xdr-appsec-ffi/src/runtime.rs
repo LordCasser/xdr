@@ -266,25 +266,7 @@ fn labels_to_resource_extra_attrs(labels: &BTreeMap<String, String>) -> Vec<(Str
 
 #[cfg(not(target_arch = "wasm32"))]
 fn is_canonical_uuid(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    let mut any_nonzero = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if matches!(idx, 8 | 13 | 18 | 23) {
-            if b != b'-' {
-                return false;
-            }
-        } else if matches!(b, b'0'..=b'9' | b'a'..=b'f') {
-            if b != b'0' {
-                any_nonzero = true;
-            }
-        } else {
-            return false;
-        }
-    }
-    any_nonzero
+    xdr_proto::is_canonical_non_nil_uuid(id)
 }
 
 impl RaspConfig {
@@ -607,7 +589,8 @@ impl RaspRuntime {
     /// DSSE re-verification (when `state_dir` is set), and optional background transport startup.
     pub fn new(mut cfg: RaspConfig) -> Result<Arc<Self>, String> {
         let _data_sink = cfg.resolved_data_sink()?;
-        let _control_mode = cfg.resolved_control_mode()?;
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+        let control_mode = cfg.resolved_control_mode()?;
         let upstream_mode = cfg.resolved_upstream_mode()?;
         cfg.validate_tls_triple()?;
         if cfg.keepalive_interval_secs > 0 {
@@ -616,6 +599,21 @@ impl RaspRuntime {
         cfg.labels = sanitize_labels(&cfg.labels);
         let extra_resource_attrs = labels_to_resource_extra_attrs(&cfg.labels);
 
+        #[cfg(feature = "transport")]
+        let spawn_transport = crate::transport::should_spawn(&cfg)?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if !cfg.state_dir.trim().is_empty()
+            && matches!(control_mode, ControlMode::Grpc | ControlMode::HttpsJson)
+            && !cfg.agent_id.is_empty()
+            && !is_canonical_uuid(&cfg.agent_id)
+        {
+            return Err(
+                "启用 state_dir 持久化回执且运行于远程控制模式时，显式配置的 agent_id 必须为标准小写非零 UUID"
+                    .to_string(),
+            );
+        }
+
         let trust_state = load_initial_trust_state(&cfg)?;
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -623,12 +621,31 @@ impl RaspRuntime {
         #[cfg(target_arch = "wasm32")]
         let persisted_agent_id: Option<String> = None;
 
+        #[cfg(feature = "transport")]
+        let mut persist_new_static_agent_id: Option<String> = None;
+
         let agent_id = if !cfg.agent_id.trim().is_empty() {
             cfg.agent_id.trim().to_string()
         } else if let Some(persisted) = persisted_agent_id {
             persisted
         } else {
-            default_agent_id()
+            #[cfg(feature = "transport")]
+            {
+                if !cfg.state_dir.trim().is_empty()
+                    && control_mode == ControlMode::Static
+                    && spawn_transport
+                {
+                    let minted = uuid::Uuid::new_v4().to_string();
+                    persist_new_static_agent_id = Some(minted.clone());
+                    minted
+                } else {
+                    default_agent_id()
+                }
+            }
+            #[cfg(not(feature = "transport"))]
+            {
+                default_agent_id()
+            }
         };
         let service_name = if !cfg.service_name.trim().is_empty() {
             cfg.service_name.trim().to_string()
@@ -700,6 +717,12 @@ impl RaspRuntime {
             transport: Mutex::new(None),
         });
 
+        // Persist newly minted static-mode UUID agent_id to session.json before spawning transport.
+        #[cfg(feature = "transport")]
+        if let Some(ref minted) = persist_new_static_agent_id {
+            rt.persist_session_agent_id(minted)?;
+        }
+
         // Boot-time mandatory DSSE re-verification of persisted `app-policy.dsse.json`.
         #[cfg(not(target_arch = "wasm32"))]
         rt.load_boot_persisted_policy();
@@ -710,7 +733,7 @@ impl RaspRuntime {
 
         // Spawn lightweight background transport worker ONLY when configured.
         #[cfg(feature = "transport")]
-        if crate::transport::should_spawn(&rt.cfg)? {
+        if spawn_transport {
             let handle =
                 crate::transport::spawn(Arc::downgrade(&rt), rt.cfg.clone(), _initial_static_fp)?;
             *rt.transport.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -732,16 +755,38 @@ impl RaspRuntime {
             .clone()
     }
 
+    /// Validates, persists (`<state_dir>/session.json` when `state_dir` is set), and commits
+    /// `agent_id` in memory. When `state_dir` is configured, requires verbatim canonical lowercase
+    /// non-nil UUID and persists `session.json` BEFORE mutating in-memory state to prevent
+    /// memory-vs-disk split-brain.
+    pub(crate) fn try_set_agent_id(&self, new_id: &str) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.cfg.state_dir.trim().is_empty() {
+            if !is_canonical_uuid(new_id) {
+                return Err(format!(
+                    "refused non-canonical agent_id {new_id:?} while state_dir is configured"
+                ));
+            }
+            self.persist_session_agent_id(new_id)?;
+            *self.agent_id.write().unwrap_or_else(|e| e.into_inner()) = new_id.to_string();
+            return Ok(());
+        }
+        let trimmed = new_id.trim();
+        if trimmed.is_empty() {
+            return Err("agent_id 不能为空".to_string());
+        }
+        *self.agent_id.write().unwrap_or_else(|e| e.into_inner()) = trimmed.to_string();
+        Ok(())
+    }
+
     /// Updates `agent_id` (e.g. after control-plane enrollment) and atomically persists canonical
     /// UUID identities to `<state_dir>/session.json` when `state_dir` is configured.
+    ///
+    /// When `state_dir` is configured, non-canonical UUID identities or disk persistence errors
+    /// leave in-memory `agent_id` untouched to prevent memory-vs-disk split-brain.
     pub fn set_agent_id(&self, new_id: &str) {
-        let trimmed = new_id.trim();
-        if !trimmed.is_empty() {
-            *self.agent_id.write().unwrap_or_else(|e| e.into_inner()) = trimmed.to_string();
-            #[cfg(not(target_arch = "wasm32"))]
-            if !self.cfg.state_dir.trim().is_empty() && is_canonical_uuid(trimmed) {
-                let _ = self.persist_session_agent_id(trimmed);
-            }
+        if let Err(err) = self.try_set_agent_id(new_id) {
+            eprintln!("xdr-appsec-ffi failed updating agent_id: {err}");
         }
     }
 
@@ -2312,14 +2357,31 @@ fn load_persisted_session_agent_id(cfg: &RaspConfig) -> Result<Option<String>, S
     if dir.is_empty() {
         return Ok(None);
     }
-    let Some(raw) = read_state_file_safe(Path::new(dir), "session.json")? else {
+    let dir_path = Path::new(dir);
+    let Some(raw) = read_state_file_safe(dir_path, "session.json")? else {
         return Ok(None);
     };
-    let Ok(parsed) = serde_json::from_str::<PersistedSession>(&raw) else {
-        return Ok(None);
-    };
-    let trimmed = parsed.agent_id.trim();
-    Ok(is_canonical_uuid(trimmed).then(|| trimmed.to_string()))
+    let valid_id = serde_json::from_str::<PersistedSession>(&raw)
+        .ok()
+        .filter(|parsed| is_canonical_uuid(&parsed.agent_id))
+        .map(|parsed| parsed.agent_id);
+    if valid_id.is_some() {
+        return Ok(valid_id);
+    }
+    let src = dir_path.join("session.json");
+    let quarantine_name = format!("session.json.corrupt.{}", now_unix_ms());
+    let dst = dir_path.join(&quarantine_name);
+    match fs::rename(&src, &dst) {
+        Ok(()) => eprintln!(
+            "xdr-appsec-ffi quarantined invalid/non-canonical session.json to {}",
+            dst.display()
+        ),
+        Err(err) => eprintln!(
+            "xdr-appsec-ffi warning: invalid/non-canonical session.json detected at {} but quarantine rename failed: {err}",
+            src.display()
+        ),
+    }
+    Ok(None)
 }
 
 fn default_agent_id() -> String {
@@ -2935,9 +2997,73 @@ mod tests {
         })
         .unwrap();
 
-        // Non-UUID agent_id MUST NOT overwrite/create session.json
+        // Non-UUID or whitespace-padded agent_id MUST NOT overwrite/create session.json OR corrupt in-memory agent_id
+        let before_id = rt1.agent_id();
+        let padded_uuid = format!(" {} ", uuid::Uuid::new_v4());
         rt1.set_agent_id("not-a-uuid");
+        rt1.set_agent_id(&padded_uuid);
         assert!(!state_dir.join("session.json").exists());
+        assert_eq!(rt1.agent_id(), before_id);
+
+        // Remote control mode + state_dir + explicit non-UUID or whitespace-padded cfg.agent_id fails closed at boot
+        for bad_cfg_id in ["gw-non-uuid", padded_uuid.as_str()] {
+            let remote_bad = RaspRuntime::new(RaspConfig {
+                agent_id: bad_cfg_id.into(),
+                state_dir: state_dir.to_string_lossy().to_string(),
+                control_mode: "https-json".into(),
+                control_endpoint: "http://127.0.0.1:1".into(),
+                ..Default::default()
+            });
+            assert!(
+                remote_bad.is_err(),
+                "remote control mode with state_dir must reject cfg.agent_id={bad_cfg_id:?}"
+            );
+        }
+
+        // Active static transport + state_dir + empty cfg.agent_id mints & persists stable UUID v4
+        #[cfg(feature = "transport")]
+        {
+            let static_dir = base.join("static-state");
+            let static_jsonl = base.join("static-events.jsonl");
+            let static_rt1 = RaspRuntime::new(RaspConfig {
+                state_dir: static_dir.to_string_lossy().to_string(),
+                control_mode: "static".into(),
+                data_sink: "jsonl".into(),
+                jsonl_path: static_jsonl.to_string_lossy().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let static_id = static_rt1.agent_id();
+            assert!(
+                xdr_proto::is_canonical_non_nil_uuid(&static_id),
+                "active static mode with state_dir must mint canonical UUID, got {static_id:?}"
+            );
+            assert!(static_dir.join("session.json").exists());
+            static_rt1.shutdown();
+
+            let static_rt2 = RaspRuntime::new(RaspConfig {
+                state_dir: static_dir.to_string_lossy().to_string(),
+                control_mode: "static".into(),
+                data_sink: "jsonl".into(),
+                jsonl_path: static_jsonl.to_string_lossy().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(static_rt2.agent_id(), static_id);
+            static_rt2.shutdown();
+        }
+        #[cfg(not(feature = "transport"))]
+        {
+            let static_dir = base.join("static-no-transport");
+            let static_rt = RaspRuntime::new(RaspConfig {
+                state_dir: static_dir.to_string_lossy().to_string(),
+                control_mode: "static".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(!static_dir.join("session.json").exists());
+            static_rt.shutdown();
+        }
 
         // Canonical UUID IS persisted atomically to session.json
         let enrolled_uuid = uuid::Uuid::new_v4().to_string();
@@ -2954,7 +3080,7 @@ mod tests {
         assert_eq!(rt2.agent_id(), enrolled_uuid);
         rt2.shutdown();
 
-        // Corrupt/non-UUID session.json falls back cleanly without panicking
+        // Corrupt/non-UUID session.json is quarantined on boot and falls back cleanly
         fs::write(state_dir.join("session.json"), r#"{"agent_id":"invalid"}"#).unwrap();
         let rt3 = RaspRuntime::new(RaspConfig {
             state_dir: state_dir.to_string_lossy().to_string(),
@@ -2962,7 +3088,44 @@ mod tests {
         })
         .unwrap();
         assert_ne!(rt3.agent_id(), "invalid");
+        assert!(
+            !state_dir.join("session.json").exists(),
+            "invalid session.json must be quarantined away from session.json"
+        );
+        let quarantined = fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("session.json.corrupt.")
+            });
+        assert!(
+            quarantined,
+            "invalid session.json must be renamed to session.json.corrupt.*"
+        );
         rt3.shutdown();
+
+        // Persist-before-mutate invariant: if state_dir becomes unwritable (replaced with regular file),
+        // try_set_agent_id MUST fail and leave in-memory agent_id unchanged!
+        let fail_dir = base.join("persist-fail-state");
+        fs::create_dir_all(&fail_dir).unwrap();
+        let rt_fail = RaspRuntime::new(RaspConfig {
+            state_dir: fail_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let orig_fail_id = rt_fail.agent_id();
+        fs::remove_dir_all(&fail_dir).unwrap();
+        fs::write(&fail_dir, b"not-a-directory").unwrap();
+        let next_uuid = uuid::Uuid::new_v4().to_string();
+        assert!(rt_fail.try_set_agent_id(&next_uuid).is_err());
+        assert_eq!(
+            rt_fail.agent_id(),
+            orig_fail_id,
+            "in-memory agent_id MUST NOT mutate when session.json persistence fails"
+        );
+        rt_fail.shutdown();
 
         // Symlink session.json is rejected fail-closed
         #[cfg(unix)]

@@ -989,11 +989,25 @@ impl RolloutManager {
         doc: DsseDoc,
         expires_unix: i64,
     ) -> Result<(), String> {
-        if let Ok(pb_env) = doc.to_pb()
-            && let Ok(env) = serde_json::from_slice::<OpenC2CommandEnvelope>(&pb_env.payload)
-        {
-            self.record_workload_isolation_if_applicable(&env, &doc, expires_unix);
+        xdr_proto::validate_command_id(&command_id)?;
+        let pb_env = doc
+            .to_pb()
+            .map_err(|e| format!("invalid forwarded DSSE command envelope: {e}"))?;
+        let env: OpenC2CommandEnvelope = serde_json::from_slice(&pb_env.payload)
+            .map_err(|e| format!("invalid forwarded OpenC2CommandEnvelope JSON: {e}"))?;
+        if env.command_id != command_id {
+            return Err(format!(
+                "forwarded command_id mismatch: header {:?} != inner DSSE {:?}",
+                command_id, env.command_id
+            ));
         }
+        if env.target_agent_id != target_agent_id {
+            return Err(format!(
+                "forwarded target_agent_id mismatch: header {:?} != inner DSSE {:?}",
+                target_agent_id, env.target_agent_id
+            ));
+        }
+        self.record_workload_isolation_if_applicable(&env, &doc, expires_unix);
         let rec = DispatchedCommand {
             command_id: command_id.clone(),
             target_agent_id,
@@ -1049,19 +1063,38 @@ impl RolloutManager {
     /// Re-enqueues the retained signed `SET_WORKLOAD_ISOLATION` DSSE command when an isolated agent
     /// reconnects (if still unexpired), returning `true` iff the agent currently has an active
     /// unexpired workload isolation command (`REV-M13`).
+    ///
+    /// Legacy pre-`v0.1.2` retained isolation documents carrying non-UUID `command_id`s are
+    /// unenforceable on upgraded probes; they are logged, pruned from retained state, and return
+    /// `false` so operators are warned instead of seeing false-positive isolation status.
     pub fn requeue_workload_isolation_on_reconnect(
         &mut self,
         agent_id: &str,
         now_unix: i64,
     ) -> bool {
-        let active_doc = self
+        let Some((doc, exp)) = self
             .store
             .workload_isolation_commands
             .get(agent_id)
-            .and_then(|(doc, exp)| (*exp > now_unix).then(|| doc.clone()));
-        let Some(doc) = active_doc else {
+            .cloned()
+        else {
             return false;
         };
+        if exp <= now_unix {
+            return false;
+        }
+        if !has_valid_isolation_command_id(&doc) {
+            eprintln!(
+                "xdr-master warning: pruning legacy retained SET_WORKLOAD_ISOLATION command for agent_id={agent_id} with non-canonical UUID command_id; re-issue isolation with a canonical lowercase UUID"
+            );
+            self.store.workload_isolation_commands.remove(agent_id);
+            if let Err(err) = self.persist_store() {
+                eprintln!(
+                    "xdr-master warning: failed persisting pruned legacy workload_isolation_commands for agent_id={agent_id}: {err}"
+                );
+            }
+            return false;
+        }
         let already_queued = self
             .pending_envelopes
             .get(agent_id)
@@ -1072,12 +1105,13 @@ impl RolloutManager {
         true
     }
 
-    /// Returns whether `agent_id` has an active unexpired signed `SET_WORKLOAD_ISOLATION` command.
+    /// Returns whether `agent_id` has an active unexpired signed `SET_WORKLOAD_ISOLATION` command
+    /// carrying a canonical lowercase non-nil UUID `command_id`.
     pub fn is_workload_isolated(&self, agent_id: &str, now_unix: i64) -> bool {
         self.store
             .workload_isolation_commands
             .get(agent_id)
-            .is_some_and(|(_, exp)| *exp > now_unix)
+            .is_some_and(|(doc, exp)| *exp > now_unix && has_valid_isolation_command_id(doc))
     }
 
     fn record_workload_isolation_if_applicable(
@@ -1508,6 +1542,15 @@ fn capture_baseline_degraded(
         })
         .cloned()
         .collect()
+}
+
+/// Returns `true` iff `doc` decodes to an `OpenC2CommandEnvelope` whose `command_id` is a
+/// canonical lowercase non-nil UUID (used to ignore unenforceable legacy retained isolation docs).
+fn has_valid_isolation_command_id(doc: &DsseDoc) -> bool {
+    doc.to_pb()
+        .ok()
+        .and_then(|pb_env| serde_json::from_slice::<OpenC2CommandEnvelope>(&pb_env.payload).ok())
+        .is_some_and(|env| xdr_proto::is_canonical_non_nil_uuid(&env.command_id))
 }
 
 /// Converts a `DsseDoc` to a `pb::DsseEnvelope` with loss-free round trip.
@@ -2145,5 +2188,147 @@ mod tests {
             pb::ProbeLayer::Master,
             POLICY_KIND_AGENT_CONFIG
         ));
+    }
+
+    #[test]
+    fn preflight_and_forward_reject_non_uuid_command_id_and_prune_legacy_retained_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "xdr-rollout-uuid-contract-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sk = SigningKey::from_bytes(&[83u8; 32]);
+        let trust = TrustState {
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            ..Default::default()
+        };
+        let mut mgr = RolloutManager::open(&dir, None, Some(trust)).unwrap();
+        let now_s = unix_now_secs();
+
+        for bad_cid in [
+            "cmd-host1-1700000000",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            let bad_env = OpenC2CommandEnvelope {
+                command_id: bad_cid.into(),
+                target_agent_id: "host-1".into(),
+                issued_unix: now_s - 5,
+                expires_unix: now_s + 3600,
+                key_epoch: 1,
+                action: OpenC2Action::Contain,
+                target: OpenC2Target::XdrWorkload { isolated: true },
+                args: BTreeMap::new(),
+            };
+            let bad_doc = DsseDoc::from_pb(&dsse::sign(
+                PAYLOAD_TYPE_OPENC2_COMMAND,
+                serde_json::to_vec(&bad_env).unwrap(),
+                &sk,
+            ));
+            assert!(
+                mgr.verify_openc2_command_preflight(&bad_doc, now_s)
+                    .is_err(),
+                "preflight must reject {bad_cid:?}"
+            );
+            assert!(
+                mgr.submit_command(bad_doc.clone(), "host-1", now_s)
+                    .is_err(),
+                "submit_command must reject {bad_cid:?}"
+            );
+            assert!(
+                mgr.record_forwarded_command(
+                    bad_cid.into(),
+                    "host-1".into(),
+                    "sub-1".into(),
+                    bad_doc,
+                    now_s + 3600,
+                )
+                .is_err(),
+                "record_forwarded_command must reject {bad_cid:?}"
+            );
+        }
+        assert!(mgr.store.dispatched_commands.is_empty());
+
+        // record_forwarded_command MUST also reject mismatched inner DSSE command_id / target_agent_id
+        let valid_cid_a = uuid::Uuid::new_v4().to_string();
+        let valid_cid_b = uuid::Uuid::new_v4().to_string();
+        let valid_env = OpenC2CommandEnvelope {
+            command_id: valid_cid_a.clone(),
+            target_agent_id: "host-1".into(),
+            issued_unix: now_s - 5,
+            expires_unix: now_s + 3600,
+            key_epoch: 1,
+            action: OpenC2Action::Contain,
+            target: OpenC2Target::XdrWorkload { isolated: true },
+            args: BTreeMap::new(),
+        };
+        let valid_doc = DsseDoc::from_pb(&dsse::sign(
+            PAYLOAD_TYPE_OPENC2_COMMAND,
+            serde_json::to_vec(&valid_env).unwrap(),
+            &sk,
+        ));
+        assert!(
+            mgr.record_forwarded_command(
+                valid_cid_b,
+                "host-1".into(),
+                "sub-1".into(),
+                valid_doc.clone(),
+                now_s + 3600,
+            )
+            .is_err(),
+            "record_forwarded_command must reject mismatched inner command_id"
+        );
+        assert!(
+            mgr.record_forwarded_command(
+                valid_cid_a,
+                "host-other".into(),
+                "sub-1".into(),
+                valid_doc,
+                now_s + 3600,
+            )
+            .is_err(),
+            "record_forwarded_command must reject mismatched inner target_agent_id"
+        );
+        assert!(mgr.store.dispatched_commands.is_empty());
+        assert!(mgr.store.workload_isolation_commands.is_empty());
+
+        // Simulate legacy v0.1.1 rollouts.json carrying an unexpired non-UUID isolation doc
+        let legacy_iso = OpenC2CommandEnvelope {
+            command_id: "cmd-legacy-iso-1".into(),
+            target_agent_id: "host-1".into(),
+            issued_unix: now_s - 5,
+            expires_unix: now_s + 3600,
+            key_epoch: 1,
+            action: OpenC2Action::Contain,
+            target: OpenC2Target::XdrWorkload { isolated: true },
+            args: BTreeMap::new(),
+        };
+        let legacy_doc = DsseDoc::from_pb(&dsse::sign(
+            PAYLOAD_TYPE_OPENC2_COMMAND,
+            serde_json::to_vec(&legacy_iso).unwrap(),
+            &sk,
+        ));
+        mgr.store
+            .workload_isolation_commands
+            .insert("host-1".into(), (legacy_doc, now_s + 3600));
+        assert!(
+            !mgr.is_workload_isolated("host-1", now_s),
+            "legacy non-UUID isolation doc MUST NOT report false-positive workload_isolated=true"
+        );
+        assert!(
+            !mgr.requeue_workload_isolation_on_reconnect("host-1", now_s),
+            "legacy non-UUID isolation doc MUST NOT be re-enqueued"
+        );
+        assert!(
+            !mgr.store.workload_isolation_commands.contains_key("host-1"),
+            "legacy non-UUID isolation doc must be pruned"
+        );
+        assert!(mgr.drain_envelopes("host-1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

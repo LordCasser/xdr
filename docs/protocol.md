@@ -210,7 +210,7 @@ Linux 主机 SSH 授权公钥盘点不再使用私有 RPC，而是封装为标�
 
 ## 4. OASIS OpenC2 安全扩展指令与回执字典
 
-`application/vnd.xdr.openc2-command.v1+json` 载荷结构：
+`application/vnd.xdr.openc2-command.v1+json` 载荷结构（其中 `command_id` MUST 满足 Tier 1 唯一规范小写非零 UUID 格式 `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`——严格 36 字节 ASCII、小写 `[0-9a-f]`、拒绝全零 Nil UUID、大写 UUID、无连字符或自定义前缀如 `cmd-*`；`target_agent_id` 保持非空安全标识符以兼容多级子 Master `master_node_id` 及纯内存 RASP，但所有启用持久化 `xdr-spool::Receipts` 的叶探针在 `Register`/`enroll`/静态会话阶段同样强制要求 `agent_id` 为规范小写非零 UUID）：
 
 ```json
 {
@@ -252,9 +252,9 @@ Linux 主机 SSH 授权公钥盘点不再使用私有 RPC，而是封装为标�
 
 ### 4.2 认证失败与安全门控失败的严格区分
 
-- **`AuthenticationFailed`**（签名错误、公钥未固定、非本机 `target_agent_id`、时钟异常、过期/TTL 超 24h、密钥纪元低于 `min_valid_key_epoch`）：仅写本机审计日志，**绝不落盘也绝不向控制面回传任何回执**。
-- **`SafetyRejected`**（已通过完整密码学与防重放认证，但缺失防复用/防自锁参数）：不执行任何系统动作，直接登记防回拨回执簿并返回 `Failed`（HTTP `status_code = 500`）回执。
-- **二阶段防重放回执**：执行前先将 `(agent_id, command_id, expires_unix)` 原子写入回执占位与防时钟回拨 `seen` 表；执行后持续重传直至收到控制面明确确认（gRPC `CommandResultAck` 或 HTTPS-JSON `acked_command_ids` / `rejected_command_ids`），确认后删除回执文件但保留 `seen` 记录。
+- **`AuthenticationFailed`**（签名错误、公钥未固定、非本机 `target_agent_id`、非规范小写非零 UUID `command_id`、时钟异常、过期/TTL 超 24h、密钥纪元低于 `min_valid_key_epoch` 或高于当前 `key_epoch`）：仅写本机审计日志，**绝不落盘也绝不向控制面回传任何回执**。
+- **`SafetyRejected`**（已通过完整密码学、规范 UUID `command_id` 与防重放认证，但缺失防复用/防自锁参数或违背独立 `policy_signer` 角色分离）：不执行任何系统动作，直接登记防回拨回执簿并返回 `Failed`（HTTP `status_code = 500`）回执；若因满盘或 IO 异常导致持久化预留或终态写盘失败，仅输出含 `command_id` 与 `agent_id` 的本机诊断日志，绝不向控制流发送未持久化回执。
+- **二阶段防重放回执**：执行前先将 `(agent_id, command_id, expires_unix)` 原子写入回执占位与防时钟回拨 `seen` 表（预留失败时拒绝执行并记录含 `command_id` 与 `agent_id` 的本机诊断日志，严禁静默吞错或误判为重复执行跳过）；执行后持续重传直至收到控制面明确确认（gRPC `CommandResultAck` 或 HTTPS-JSON `acked_command_ids` / `rejected_command_ids`），确认后删除回执文件但保留 `seen` 记录。
 
 ## 5. 三模开放控制面接入契约
 

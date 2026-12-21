@@ -429,7 +429,7 @@ async fn init_static_session(
     let agent_id = cached
         .as_ref()
         .map(|s| s.agent_id.clone())
-        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
+        .filter(|id| xdr_proto::is_canonical_non_nil_uuid(id))
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let (config_json, config_version) = match static_config_path {
@@ -708,9 +708,19 @@ async fn run_grpc_mode(
         match registration {
             Ok((mut client, raw_session)) => {
                 let agent_id = raw_session.agent_id.clone();
-                if uuid::Uuid::parse_str(&agent_id).is_err() {
-                    eprintln!("服务端返回无效的 agent_id {:?}，5 秒后重试", agent_id);
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                if !xdr_proto::is_canonical_non_nil_uuid(&agent_id) {
+                    eprintln!(
+                        "服务端返回非规范小写非零 UUID 的 agent_id {:?}，5 秒后重试",
+                        agent_id
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        received = &mut stopping => {
+                            let id_ref = identity.as_deref();
+                            let exp = id_ref.map(|id| (exporter, id));
+                            finish(queue, collector_task.take(), None, exp, Some(received), 0).await;
+                        }
+                    }
                     continue;
                 }
                 if identity.as_ref().is_some_and(|id| id != &agent_id) {
@@ -1136,9 +1146,9 @@ async fn https_json_enroll(
         .post_bytes(&url, "application/json", encoded, Duration::from_secs(30))
         .await?;
 
-    // 允许只实现 /v1/xdr/{poll,receipts} 的极简控制面复用本地已缓存的 agent_id
+    // 允许只实现 /v1/xdr/{poll,receipts} 的极简控制面复用本地已缓存的规范 UUID agent_id
     if matches!(resp.status, 404 | 405)
-        && let Some(id) = cached_agent_id
+        && let Some(id) = cached_agent_id.filter(|id| xdr_proto::is_canonical_non_nil_uuid(id))
     {
         eprintln!("HTTPS-JSON 控制面未提供 /v1/xdr/enroll，沿用已缓存身份 {id} 进入轮询");
         return Ok((id.to_string(), 15, None));
@@ -1148,8 +1158,11 @@ async fn https_json_enroll(
     }
     let parsed: HttpEnrollResponse =
         serde_json::from_slice(&resp.body).map_err(|e| format!("解析 enroll 响应失败：{e}"))?;
-    if uuid::Uuid::parse_str(&parsed.agent_id).is_err() {
-        return Err(format!("enroll 返回无效 agent_id {:?}", parsed.agent_id));
+    if !xdr_proto::is_canonical_non_nil_uuid(&parsed.agent_id) {
+        return Err(format!(
+            "enroll 返回非规范小写非零 UUID agent_id {:?}",
+            parsed.agent_id
+        ));
     }
     queue.health.touch_contact();
 
@@ -1319,7 +1332,9 @@ async fn https_json_poll_once(
     for doc in parsed.commands {
         match doc.to_pb() {
             Ok(env) => {
-                let _ = dispatch_dsse_envelope(ctx, env).await;
+                if !dispatch_dsse_envelope(ctx, env).await {
+                    break;
+                }
             }
             Err(e) => {
                 eprintln!("丢弃无法解码的 DSSE 指令信封（未认证，不发回执）：{e}");
@@ -1710,7 +1725,11 @@ async fn record_safety_rejection(
             if let Err(err) =
                 delivery::access(&ctx.queue, move |s| s.receipts.finish(retained)).await
             {
-                eprintln!("记录安全门控失败回执写盘异常：{err}");
+                eprintln!(
+                    "记录安全门控失败回执写盘异常（command_id={command_id}, agent_id={}），不发送未持久化回执：{err}",
+                    ctx.agent_id
+                );
+                return true;
             }
             if let Some(tx) = &ctx.stream_tx {
                 let _ = tx.send(result).await;
@@ -1722,10 +1741,10 @@ async fn record_safety_rejection(
             true
         }
         Err(err) => {
-            eprintln!("无法预留安全门控失败回执（{command_id}）：{err}");
-            if let Some(tx) = &ctx.stream_tx {
-                let _ = tx.send(result).await;
-            }
+            eprintln!(
+                "无法预留安全门控失败回执（command_id={command_id}, agent_id={}），不发送未持久化回执：{err}",
+                ctx.agent_id
+            );
             true
         }
     }
@@ -1863,7 +1882,10 @@ async fn run_command(ctx: DispatchCtx, cmd: pb::Command, expires_unix: i64) -> b
             return true;
         }
         Err(error) => {
-            eprintln!("无法持久预留回执，拒绝执行: {error}");
+            eprintln!(
+                "无法持久预留回执，拒绝执行（command_id={}, agent_id={}）：{error}",
+                cmd.id, ctx.agent_id
+            );
             return false;
         }
     }
@@ -3161,6 +3183,335 @@ mod command_tests {
             sem.try_acquire_owned().is_ok(),
             "释放一个槽位后应恢复可获取"
         );
+    }
+
+    #[tokio::test]
+    async fn non_uuid_command_id_is_rejected_without_receipt_and_safety_reserve_error_suppresses_unpersisted_send()
+     {
+        let (dir, queue) = test_queue();
+        let pol = test_policy_controller(&dir);
+        let sk = SigningKey::from_bytes(&[79u8; 32]);
+        let trust = TrustController::new(TrustState {
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            ..Default::default()
+        });
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let hot = HotConfig::new(None);
+        let now = unix_secs(std::time::SystemTime::now()).unwrap();
+        let (stream, mut streamed) = tokio::sync::mpsc::channel(8);
+        let ctx = make_ctx(
+            &agent_id,
+            hot.clone(),
+            pol.clone(),
+            trust.clone(),
+            queue.clone(),
+            Some(stream.clone()),
+        );
+
+        // 1. Valid Ed25519 signature with non-UUID / uppercase / nil command_id -> AuthenticationFailed:
+        //    keep stream alive (`true`), zero receipt sent, zero receipt persisted.
+        for bad_cid in [
+            "cmd-host-non-uuid",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "00000000-0000-0000-0000-000000000000",
+        ] {
+            let env = seal_openc2_command(
+                &OpenC2CommandEnvelope {
+                    command_id: bad_cid.into(),
+                    target_agent_id: agent_id.clone(),
+                    issued_unix: now - 5,
+                    expires_unix: now + 3600,
+                    key_epoch: 1,
+                    action: OpenC2Action::Stop,
+                    target: OpenC2Target::Process {
+                        pid: 0,
+                        xdr_process_guid: String::new(),
+                    },
+                    args: BTreeMap::new(),
+                },
+                &sk,
+            )
+            .unwrap();
+            assert!(dispatch_dsse_envelope(&ctx, env).await);
+        }
+        assert!(
+            streamed.try_recv().is_err(),
+            "non-canonical command_id must never emit a streamed receipt"
+        );
+        let pending = delivery::access(&queue, {
+            let aid = agent_id.clone();
+            move |s| s.receipts.pending(&aid)
+        })
+        .await
+        .unwrap();
+        assert!(pending.is_empty());
+
+        // 2. record_safety_rejection with un-reservable expires_unix <= 0 MUST NOT send unpersisted receipt!
+        let valid_cid = uuid::Uuid::new_v4().to_string();
+        assert!(record_safety_rejection(&ctx, &valid_cid, 0, "missing guid".into()).await);
+        assert!(
+            streamed.try_recv().is_err(),
+            "reserve failure on SafetyRejected must NOT emit unpersisted receipt"
+        );
+
+        drop(ctx);
+        drop(queue);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_json_enroll_rejects_non_canonical_agent_id_and_poll_short_circuits_on_reserve_failure()
+     {
+        let (dir, queue) = test_queue();
+        let pol = test_policy_controller(&dir);
+        let sk = SigningKey::from_bytes(&[81u8; 32]);
+        let trust = TrustController::new(TrustState {
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            ..Default::default()
+        });
+        let hot = HotConfig::new(None);
+        let http_client = HttpClient::with_pem_bytes(None, None, None).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}");
+
+        // Sequence of /v1/xdr/enroll responses:
+        // 0: 404 (tests cached_agent_id fallback: non-UUID MUST fail, canonical UUID succeeds)
+        // 1: 404 (with valid cached UUID)
+        // 2: 200 uppercase UUID -> MUST fail
+        // 3: 200 nil UUID -> MUST fail
+        // 4: 200 whitespace-padded UUID -> MUST fail
+        // 5: 200 canonical lowercase UUID -> MUST succeed
+        let valid_uuid = uuid::Uuid::new_v4().to_string();
+        let valid_uuid_srv = valid_uuid.clone();
+        let poll_cid_1 = uuid::Uuid::new_v4().to_string();
+        let poll_cid_2 = uuid::Uuid::new_v4().to_string();
+        let now = unix_secs(std::time::SystemTime::now()).unwrap();
+        let poll_cmd_1 = DsseDoc::from_pb(
+            &seal_openc2_command(
+                &OpenC2CommandEnvelope {
+                    command_id: poll_cid_1.clone(),
+                    target_agent_id: valid_uuid.clone(),
+                    issued_unix: now - 5,
+                    expires_unix: now + 3600,
+                    key_epoch: 1,
+                    action: OpenC2Action::Delete,
+                    target: OpenC2Target::XdrAgent {
+                        target: String::new(),
+                    },
+                    args: BTreeMap::new(),
+                },
+                &sk,
+            )
+            .unwrap(),
+        );
+        let poll_cmd_2 = DsseDoc::from_pb(
+            &seal_openc2_command(
+                &OpenC2CommandEnvelope {
+                    command_id: poll_cid_2.clone(),
+                    target_agent_id: valid_uuid.clone(),
+                    issued_unix: now - 5,
+                    expires_unix: now + 3600,
+                    key_epoch: 1,
+                    action: OpenC2Action::Delete,
+                    target: OpenC2Target::XdrAgent {
+                        target: String::new(),
+                    },
+                    args: BTreeMap::new(),
+                },
+                &sk,
+            )
+            .unwrap(),
+        );
+
+        let enroll_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enroll_idx_srv = Arc::clone(&enroll_idx);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let io = TokioIo::new(stream);
+                let idx_c = Arc::clone(&enroll_idx_srv);
+                let ok_aid = valid_uuid_srv.clone();
+                let c1 = poll_cmd_1.clone();
+                let c2 = poll_cmd_2.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let path = req.uri().path().to_string();
+                        let idx_c = Arc::clone(&idx_c);
+                        let ok_aid = ok_aid.clone();
+                        let c1 = c1.clone();
+                        let c2 = c2.clone();
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            match path.as_str() {
+                                "/v1/xdr/enroll" => {
+                                    let step =
+                                        idx_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let (status, body) = match step {
+                                        0 | 1 => (404, b"{}".to_vec()),
+                                        2 => (
+                                            200,
+                                            serde_json::to_vec(&HttpEnrollResponse {
+                                                agent_id: "550E8400-E29B-41D4-A716-446655440000"
+                                                    .into(),
+                                                ..Default::default()
+                                            })
+                                            .unwrap(),
+                                        ),
+                                        3 => (
+                                            200,
+                                            serde_json::to_vec(&HttpEnrollResponse {
+                                                agent_id: "00000000-0000-0000-0000-000000000000"
+                                                    .into(),
+                                                ..Default::default()
+                                            })
+                                            .unwrap(),
+                                        ),
+                                        4 => (
+                                            200,
+                                            serde_json::to_vec(&HttpEnrollResponse {
+                                                agent_id: format!(" {ok_aid} "),
+                                                ..Default::default()
+                                            })
+                                            .unwrap(),
+                                        ),
+                                        _ => (
+                                            200,
+                                            serde_json::to_vec(&HttpEnrollResponse {
+                                                agent_id: ok_aid,
+                                                ..Default::default()
+                                            })
+                                            .unwrap(),
+                                        ),
+                                    };
+                                    Ok::<_, hyper::Error>(
+                                        hyper::Response::builder()
+                                            .status(status)
+                                            .body(Full::new(Bytes::from(body)))
+                                            .unwrap(),
+                                    )
+                                }
+                                "/v1/xdr/poll" => {
+                                    let body = serde_json::to_vec(&HttpPollResponse {
+                                        commands: vec![c1, c2],
+                                        next_poll_secs: Some(15),
+                                        ..Default::default()
+                                    })
+                                    .unwrap();
+                                    Ok(hyper::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap())
+                                }
+                                "/v1/xdr/receipts" => {
+                                    let body = serde_json::to_vec(&HttpReceiptsResponse {
+                                        acked_command_ids: vec![],
+                                        rejected_command_ids: vec![],
+                                    })
+                                    .unwrap();
+                                    Ok(hyper::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap())
+                                }
+                                _ => Ok(hyper::Response::builder()
+                                    .status(404)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()),
+                            }
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        // Step 0: 404 with non-canonical cached_agent_id MUST fail closed
+        assert!(
+            https_json_enroll(
+                &http_client,
+                &endpoint,
+                Some("550E8400-E29B-41D4-A716-446655440000"),
+                &hot,
+                &pol,
+                &trust,
+                &queue
+            )
+            .await
+            .is_err()
+        );
+        // Step 1: 404 with canonical cached_agent_id succeeds
+        let (fallback_id, _, _) = https_json_enroll(
+            &http_client,
+            &endpoint,
+            Some(&valid_uuid),
+            &hot,
+            &pol,
+            &trust,
+            &queue,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fallback_id, valid_uuid);
+        // Steps 2..=4: uppercase, nil, whitespace-padded UUIDs MUST fail
+        for _ in 0..3 {
+            assert!(
+                https_json_enroll(&http_client, &endpoint, None, &hot, &pol, &trust, &queue)
+                    .await
+                    .is_err()
+            );
+        }
+        // Step 5: canonical lowercase UUID succeeds
+        let (enrolled_id, _, _) =
+            https_json_enroll(&http_client, &endpoint, None, &hot, &pol, &trust, &queue)
+                .await
+                .unwrap();
+        assert_eq!(enrolled_id, valid_uuid);
+
+        // Poll short-circuit test: fill 256 receipt slots so Receipts::reserve returns Err on cmd 1,
+        // then verify https_json_poll_once breaks cleanly without executing cmd 1 or cmd 2.
+        let aid_fill = valid_uuid.clone();
+        delivery::access(&queue, move |s| {
+            for i in 0..256u32 {
+                let cid = format!("00000000-0000-4000-8000-{i:012}");
+                let _ = s.receipts.reserve(&aid_fill, &cid, now + 3600);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let ctx = make_ctx(&valid_uuid, hot, pol, trust, queue.clone(), None);
+        assert!(
+            https_json_poll_once(&http_client, &endpoint, &ctx)
+                .await
+                .is_ok()
+        );
+        let pending = delivery::access(&queue, {
+            let aid = valid_uuid.clone();
+            move |s| s.receipts.pending(&aid)
+        })
+        .await
+        .unwrap();
+        assert!(!pending.iter().any(|r| r.command_id == poll_cid_1));
+        assert!(!pending.iter().any(|r| r.command_id == poll_cid_2));
+
+        srv.abort();
+        drop(ctx);
+        drop(queue);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
