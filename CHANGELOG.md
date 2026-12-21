@@ -2,6 +2,24 @@
 
 本项目版本遵循 [Semantic Versioning 2.0.0](https://semver.org/) 及仓库发布规范 [docs/release.md](docs/release.md)（`0.y.z` 演进期内：100% 向后兼容的增量特性、Schema 扩充与安全加固递增 `PATCH`，不兼容变更或新增独立防护面递增 `MINOR`）。
 
+## [0.1.3] - 2026-12-21
+
+### Added
+- **`xdr-master` 管理通路 OpenC2 命令回执只读查询接口**（`master/server`）：在既有 Admin 鉴权保护下新增 `GET /v1/admin/commands/{command_id}`（单段路径校验、`validate_command_id` -> `400`/`404`/`200`，`GET /v1/admin/commands/query` 返回 `405 Method Not Allowed` + `Allow: POST`）与 `POST /v1/admin/commands/query`（请求体上限 `64 KiB` -> `413`、`1..=256` 规范非零 UUID 去重查询、持锁前字节下界预判与释锁后 `BoundedVecWriter` `16 MiB` 硬上限序列化），与 `POST /v1/admin/commands` DTO 100% 同构并完整暴露 `terminal_receipt` 及 `FETCH_ARTIFACT` 摘要回执。
+- **端到端密码学策略作用域绑定与分服务/分组/单探针持久化隔离**（`crates/xdr-proto`、`crates/xdr-appsec-ffi`、`planes/{host/agent,network/ndr-sensor,gateway/guard}`、`master/{ctl,server}`）：
+  - 在 Tier 1 `crates/xdr-proto` 统一导出跨探针共享分组变量 `XDR_GROUP`（`GROUP_ENV`、`DEFAULT_GROUP = "default"`、`parse_scope_target_name`、`parse_group_name`、`group_from_env`）与 `PolicyScope::{Fleet, Agent, Service, Group}` / `PolicyScopeContext` / `parse_policy_scope` / `TrustState::verify_policy_bundle_with_context`（`service:<name>` 专限 `app_policy`，fail-closed 拒绝未知 `<prefix>:`、保留字 `"fleet"`、`*`、控制/空白/零宽/BiDi 字符）。
+  - `xdr-ctl policy-sign` 支持互斥的 `--scope-service <name>`、`--scope-group <name>` 与 `--scope-agent <id>`（`command-sign` / `trust-rotate` / `root-recover` 同步收紧作用域预检）。
+  - `xdr-master` `PersistedRolloutStore` 新增 `#[serde(default)]` 嵌套字符串键持久化槽位（`agent_bundles`、`service_bundles`、`group_bundles` 及单调清理墓碑 `cleared_scopes`），严格保护全局 `latest_bundles` 不被局部发布污染，采用**最高 `policy_version` 优先、同版本窄作用域决胜**解析，新增级联传播的 `POST /v1/admin/policy-scopes/clear`（禁清 `"fleet"` `400`、未取代活跃/熔断回滚返回 `409`），并在 `SubtreeNodeSummary` / `SubtreeRouteEntry` 跨多级 Master 级联（`A -> B -> C -> D`）fail-closed 传播 `app_name` 与 `group` 及离线子 Master 重连追平。
+- **严格 `IpTrust` 门控的 `AppSecPolicy.blocked_client_cidrs` 与四语言 RASP 代理信任链收口**（`crates/xdr-appsec-engine`、`crates/xdr-appsec-ffi`、`planes/gateway/guard`、`planes/app/rasp-{python,node,go,java}`）：
+  - `AppSecPolicy` 新增有界 `blocked_client_cidrs`（`<= 4,096` 条 IPv4/IPv6 CIDR，归一化 `::ffff:a.b.c.d`，编译期拒 `0.0.0.0/0`、`::/0`、拆分全空间与 `%zone`，预合并排序区间表实现 `O(log N)` 查找与 `<= 16` 固定燃料）；TLV 保持 `WIRE_VERSION = 1` 增补可选 `TAG_PEER_IP (0x0C)` 与 `TAG_CLIENT_IP_TRUST (0x0D)`。
+  - `Engine::check_client_ip` 与 `Engine::check_entry_patches` 仅在 `ClientIpTrust::{DirectSocket, TrustedProxy}` 时阻断返回 `403`（`OCSF 6003`、`rule_id = "appsec.client_ip_blocked"`、`ioa_id = "IOA-APP-IPBLOCK-001"`、`sink_category = "client_ip_blocklist"`），网关 HTTP/FastCGI 单请求单快照在读体前先行判定防放大。
+  - 全量移除 `rasp-python`、`rasp-node`、`rasp-go` 中间件对原始 `X-Forwarded-For` / `X-Real-Ip` 首跳的盲信，四语言统一上报 Socket `peer_ip` 并在 `RaspRuntime` 集中调用 Tier 1 `TrustedProxyExtractor`（兼顾 `X-Forwarded-For` 免 64 头/1 KiB 驱逐优先保留与不可解析哨兵 `_xdr_xff_truncated_` fail-closed 截断）。
+- **Linux 主机只读 `Health.imaExecBlockAvailable` 能力探测**（`planes/host/agent`）：启用 `--features ebpf,lsm,execblock` 时经零副作用 sysfs 预检与复用既有句柄或临时单程序 `probe_hash` 探测 `/proc/self/exe`（绝不修改 `ENABLED[0]`、绝不在 `Disabled` 宿主机常驻挂载 22 个内核挂点），非 Linux 与未编入 `execblock` 构建固定返回 `false`。
+- **Pull 模式威胁情报 Zero-Key 边界固化**：在规格与架构文档明确 `xdr-master` 严守 100% 零私钥、零外部 TIP 拉取凭据，外部 TI 拉取与三平面 DSSE 编译签名归属第三层 SOC `Fleet` 或离线 `xdr-ctl`。
+
+### Security
+- **Round 13 双门禁对抗审查全量闭环**：完成 Gate R1（14/14）与 Gate R2 双路（Scope A 11/11 + Scope B 8/8）共 **33 项**独立只读审查发现修复，覆盖子 Master 补齐防旧覆写复活、历史已取代 `Halted` 灰度防重启倒灌与解除永久 `409` 锁死、离线子 Master 单调清理墓碑补齐、NDR `https-json` 重启/404 自动重注同步 `XDR_GROUP`、`AuditOnly` IP 阻断绝不旁路阻断型虚拟补丁、四语言多头/单头超长 XFF fail-closed 防切裂、C1 控制字符防 `"group"` 泄露 OTLP 与 `ExemptionRule.target_prefix` 精确 IP/CIDR 匹配。
+
 ## [0.1.2] - 2026-12-21
 
 ### Fixed

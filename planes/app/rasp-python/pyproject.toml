@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "xdr-rasp"
-version = "0.1.2"
+version = "0.1.3"
 description = "XDR in-process Python RASP agent backed by libxdr_appsec_ffi"
 readme = "README.md"
 license = { text = "Apache-2.0" }
