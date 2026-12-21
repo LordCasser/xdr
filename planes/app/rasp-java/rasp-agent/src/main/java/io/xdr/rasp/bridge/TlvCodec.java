@@ -23,7 +23,7 @@ public final class TlvCodec {
 
     public static final byte SINK_FLAG_PRIMARY_BIT = 0x01;
 
-    // Request context tags (0x01..=0x0B)
+    // Request context tags (0x01..=0x0D)
     public static final byte TAG_REQUEST_ID = 0x01;
     public static final byte TAG_TRACE_ID = 0x02;
     public static final byte TAG_SPAN_ID = 0x03;
@@ -35,6 +35,8 @@ public final class TlvCodec {
     public static final byte TAG_PARAM_VALUE = 0x09;
     public static final byte TAG_HEADER_KV = 0x0A;
     public static final byte TAG_QUERY = 0x0B;
+    public static final byte TAG_PEER_IP = 0x0C;
+    public static final byte TAG_CLIENT_IP_TRUST = 0x0D;
 
     // Sink evaluation tags (0x20..=0x26)
     public static final byte TAG_SINK_KIND = 0x20;
@@ -261,6 +263,10 @@ public final class TlvCodec {
             pushNonEmptyString(TAG_TRACE_ID, scope.traceId());
             pushNonEmptyString(TAG_SPAN_ID, scope.spanId());
             pushNonEmptyString(TAG_CLIENT_IP, scope.clientIp());
+            pushNonEmptyString(TAG_PEER_IP, scope.peerIp());
+            if (scope.clientIpTrust() != 0) {
+                pushByte(TAG_CLIENT_IP_TRUST, scope.clientIpTrust());
+            }
             pushNonEmptyString(TAG_METHOD, scope.method());
             pushNonEmptyString(TAG_PATH, scope.path());
             pushNonEmptyString(TAG_ROUTE, scope.route());

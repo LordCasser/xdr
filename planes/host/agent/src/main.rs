@@ -45,9 +45,17 @@ use xdr_proto::{
     ControlMode, DataSinkKind, HttpEnrollRequest, HttpEnrollResponse, HttpPollRequest,
     HttpPollResponse, OpenCommandError, OpenedOpenC2, PAYLOAD_TYPE_OPENC2_COMMAND,
     PAYLOAD_TYPE_POLICY_BUNDLE, PAYLOAD_TYPE_TRUST_ROTATION, POLICY_KIND_AGENT_CONFIG,
-    POLICY_KIND_LSM, PolicyBundlePayload, ResourceMeta, TrustRotationSummary, TrustState,
-    UpstreamMode,
+    POLICY_KIND_LSM, PolicyBundlePayload, PolicyScopeContext, ResourceMeta, TrustRotationSummary,
+    TrustState, UpstreamMode,
 };
+
+fn host_scope_ctx<'a>(agent_id: &'a str, group: &'a str) -> PolicyScopeContext<'a> {
+    PolicyScopeContext {
+        agent_id,
+        service_name: None,
+        group: Some(group),
+    }
+}
 
 fn default_server_endpoint() -> String {
     format!("{}://127.0.0.1:8081", "http")
@@ -256,9 +264,14 @@ impl HotConfig {
         env: &pb::DsseEnvelope,
         trust: &TrustState,
         agent_id: &str,
+        group: &str,
         queue: &delivery::Queue,
     ) -> Result<(u64, &'static str), String> {
-        let bundle = trust.verify_policy_bundle(env, agent_id, POLICY_KIND_AGENT_CONFIG)?;
+        let bundle = trust.verify_policy_bundle_with_context(
+            env,
+            host_scope_ctx(agent_id, group),
+            POLICY_KIND_AGENT_CONFIG,
+        )?;
         self.apply_config_json(agent_id, &bundle.raw_policy, bundle.policy_version, queue)
             .await
     }
@@ -269,9 +282,14 @@ impl HotConfig {
         env: &pb::DsseEnvelope,
         trust: &TrustState,
         agent_id: &str,
+        group: &str,
         queue: &delivery::Queue,
     ) {
-        let bundle = match trust.verify_policy_bundle(env, agent_id, POLICY_KIND_AGENT_CONFIG) {
+        let bundle = match trust.verify_policy_bundle_with_context(
+            env,
+            host_scope_ctx(agent_id, group),
+            POLICY_KIND_AGENT_CONFIG,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("拒绝未通过 DSSE 验签的采集配置包：{e}");
@@ -294,12 +312,13 @@ impl HotConfig {
     async fn apply_command(
         &self,
         agent_id: &str,
+        group: &str,
         cmd: &pb::Command,
         trust: &TrustState,
         queue: &delivery::Queue,
     ) -> pb::CommandResult {
         let applied = if let Some(ref bundle_env) = cmd.dsse_bundle {
-            self.apply_signed_bundle(bundle_env, trust, agent_id, queue)
+            self.apply_signed_bundle(bundle_env, trust, agent_id, group, queue)
                 .await
         } else if trust.policy_signer.is_some() {
             Err(
@@ -326,13 +345,14 @@ impl HotConfig {
 
 fn apply_policy_command(
     agent_id: &str,
+    group: &str,
     cmd: &pb::Command,
     policy_ctl: &policy::PolicyController,
     trust: &TrustState,
     health: &health::Health,
 ) -> pb::CommandResult {
     let applied = if let Some(ref bundle_env) = cmd.dsse_bundle {
-        policy_ctl.apply_signed_bundle(bundle_env, trust, agent_id, health)
+        policy_ctl.apply_signed_bundle(bundle_env, trust, agent_id, group, health)
     } else if trust.policy_signer.is_some() {
         Err("本机已委派独立 policy_signer，APPLY_POLICY 必须附带 lsm_policy DSSE 策略包".into())
     } else {
@@ -495,10 +515,14 @@ fn exit(msg: &str) -> ! {
 
 #[tokio::main]
 async fn agent() {
-    // 1. 严格解析三正交运行模式、零事件保活周期与 Community ID 种子：任何非法配置启动即 fail-closed 退出
+    // 1. 严格解析三正交运行模式、探针分组、零事件保活周期与 Community ID 种子：任何非法配置启动即 fail-closed 退出
     let upstream_mode = UpstreamMode::from_env().unwrap_or_else(|err| exit(&err));
     let control_mode = ControlMode::from_env().unwrap_or_else(|err| exit(&err));
     let data_sink = DataSinkKind::from_env(control_mode).unwrap_or_else(|err| exit(&err));
+    let explicit_group = xdr_proto::group_from_env().unwrap_or_else(|err| exit(&err));
+    let effective_group = explicit_group
+        .clone()
+        .unwrap_or_else(|| xdr_proto::DEFAULT_GROUP.to_string());
     let keepalive_interval_secs =
         xdr_proto::keepalive_interval_secs_from_env().unwrap_or_else(|err| exit(&err));
     let _community_id_seed = validate_community_id_seed_env().unwrap_or_else(|err| exit(&err));
@@ -571,11 +595,17 @@ async fn agent() {
     policy_ctl.restore_on_boot(
         &trust.snapshot(),
         cached_agent_id.as_deref(),
+        &effective_group,
         control_mode,
         &queue.health,
     );
     #[cfg(all(target_os = "linux", feature = "execblock"))]
-    respond::execblock_linux::restore();
+    {
+        respond::execblock_linux::restore();
+        queue
+            .health
+            .set_ima_exec_block_available(respond::execblock_linux::probe_ima_available());
+    }
     status::provision();
     respond::netblock::restore();
     respond::restore_isolation();
@@ -621,6 +651,8 @@ async fn agent() {
                 &ep,
                 &queue,
                 cached,
+                explicit_group.as_deref(),
+                &effective_group,
                 policy_ctl,
                 trust,
                 &mut exporter,
@@ -634,6 +666,8 @@ async fn agent() {
                 &ep,
                 &queue,
                 cached,
+                explicit_group.as_deref(),
+                &effective_group,
                 policy_ctl,
                 trust,
                 &mut exporter,
@@ -680,10 +714,13 @@ async fn run_static_mode(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_grpc_mode(
     control_endpoint: &str,
     queue: &delivery::Queue,
     cached: Option<pb::RegisterResponse>,
+    explicit_group: Option<&str>,
+    effective_group: &str,
     policy_ctl: policy::PolicyController,
     trust: TrustController,
     exporter: &mut delivery::DataExporter,
@@ -698,7 +735,7 @@ async fn run_grpc_mode(
     loop {
         refresh_collection(queue, &hot_config, &mut collector_task).await;
         let registration = tokio::select! {
-            result = register(control_endpoint) => result,
+            result = register(control_endpoint, explicit_group) => result,
             received = &mut stopping => {
                 let id_ref = identity.as_deref();
                 let exp = id_ref.map(|id| (exporter, id));
@@ -754,11 +791,17 @@ async fn run_grpc_mode(
                 let trust_snap = trust.snapshot();
                 if let Some(ref cfg_env) = raw_session.config_bundle_dsse {
                     hot_config
-                        .sync_signed_bundle(cfg_env, &trust_snap, &agent_id, queue)
+                        .sync_signed_bundle(cfg_env, &trust_snap, &agent_id, effective_group, queue)
                         .await;
                 }
                 if let Some(ref pol_env) = raw_session.policy_bundle_dsse {
-                    policy_ctl.sync_policy_bundle(pol_env, &trust_snap, &agent_id, &queue.health);
+                    policy_ctl.sync_policy_bundle(
+                        pol_env,
+                        &trust_snap,
+                        &agent_id,
+                        effective_group,
+                        &queue.health,
+                    );
                 }
 
                 let session = hot_config.ensure_agent(&agent_id);
@@ -831,6 +874,8 @@ async fn run_grpc_mode(
                 let mut commands = tokio::spawn(command_loop(
                     client.clone(),
                     agent_id.clone(),
+                    explicit_group.map(str::to_string),
+                    effective_group.to_string(),
                     hot_config.clone(),
                     policy_ctl.clone(),
                     trust.clone(),
@@ -890,10 +935,13 @@ async fn run_grpc_mode(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_https_json_mode(
     control_endpoint: &str,
     queue: &delivery::Queue,
     cached: Option<pb::RegisterResponse>,
+    explicit_group: Option<&str>,
+    effective_group: &str,
     policy_ctl: policy::PolicyController,
     trust: TrustController,
     exporter: &mut delivery::DataExporter,
@@ -914,6 +962,7 @@ async fn run_https_json_mode(
                 &http_client,
                 control_endpoint,
                 identity.as_deref(),
+                explicit_group,
                 &hot_config,
                 &policy_ctl,
                 &trust,
@@ -1018,6 +1067,7 @@ async fn run_https_json_mode(
 
         let ctx = DispatchCtx {
             agent_id: agent_id.clone(),
+            group: effective_group.to_string(),
             hot_config: hot_config.clone(),
             policy_ctl: policy_ctl.clone(),
             trust: trust.clone(),
@@ -1121,16 +1171,23 @@ enum PollOutcome {
     UpgradePending(pb::DsseEnvelope),
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn https_json_enroll(
     http_client: &HttpClient,
     control_endpoint: &str,
     cached_agent_id: Option<&str>,
+    explicit_group: Option<&str>,
     hot_config: &HotConfig,
     policy_ctl: &policy::PolicyController,
     trust: &TrustController,
     queue: &delivery::Queue,
 ) -> Result<(String, u64, Option<pb::DsseEnvelope>), String> {
+    let effective_group = explicit_group.unwrap_or(xdr_proto::DEFAULT_GROUP);
     let url = delivery::join_control_path(control_endpoint, "/v1/xdr/enroll");
+    let mut labels = std::collections::BTreeMap::new();
+    if let Some(group) = explicit_group {
+        labels.insert("group".to_string(), group.to_string());
+    }
     let req = HttpEnrollRequest {
         hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.into(),
@@ -1139,6 +1196,7 @@ async fn https_json_enroll(
         arch: std::env::consts::ARCH.into(),
         binary_sha256: upgrade::self_sha256().into(),
         probe_layer: "host".into(),
+        labels,
         ..Default::default()
     };
     let encoded = serde_json::to_vec(&req).map_err(|e| format!("序列化 enroll 请求失败：{e}"))?;
@@ -1191,7 +1249,13 @@ async fn https_json_enroll(
         match cfg_doc.to_pb() {
             Ok(pb_env) => {
                 hot_config
-                    .sync_signed_bundle(&pb_env, &trust_snap, &parsed.agent_id, queue)
+                    .sync_signed_bundle(
+                        &pb_env,
+                        &trust_snap,
+                        &parsed.agent_id,
+                        effective_group,
+                        queue,
+                    )
                     .await;
             }
             Err(e) => eprintln!("enroll 配置包 DSSE 解码失败：{e}"),
@@ -1204,6 +1268,7 @@ async fn https_json_enroll(
                     &pb_env,
                     &trust_snap,
                     &parsed.agent_id,
+                    effective_group,
                     &queue.health,
                 );
             }
@@ -1309,7 +1374,13 @@ async fn https_json_poll_once(
         match cfg_doc.to_pb() {
             Ok(pb_env) => {
                 ctx.hot_config
-                    .sync_signed_bundle(&pb_env, &latest_trust, &ctx.agent_id, &ctx.queue)
+                    .sync_signed_bundle(
+                        &pb_env,
+                        &latest_trust,
+                        &ctx.agent_id,
+                        &ctx.group,
+                        &ctx.queue,
+                    )
                     .await;
             }
             Err(e) => eprintln!("poll 配置包 DSSE 解码失败：{e}"),
@@ -1322,6 +1393,7 @@ async fn https_json_poll_once(
                     &pb_env,
                     &latest_trust,
                     &ctx.agent_id,
+                    &ctx.group,
                     &ctx.queue.health,
                 );
             }
@@ -1510,6 +1582,7 @@ fn start_collection(queue: &delivery::Queue, session: pb::RegisterResponse) -> C
 
 async fn register(
     server: &str,
+    explicit_group: Option<&str>,
 ) -> Result<
     (
         AgentServiceClient<tonic::transport::Channel>,
@@ -1521,13 +1594,20 @@ async fn register(
         tokio::time::timeout(Duration::from_secs(15), xdr_proto::tls::connect(server)).await??;
     let mut client = AgentServiceClient::new(channel);
 
-    let resp = tokio::time::timeout(Duration::from_secs(30), client.register(register_request()))
-        .await??
-        .into_inner();
+    let resp = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.register(register_request(explicit_group)),
+    )
+    .await??
+    .into_inner();
     Ok((client, resp))
 }
 
-fn register_request() -> pb::RegisterRequest {
+fn register_request(explicit_group: Option<&str>) -> pb::RegisterRequest {
+    let mut labels = std::collections::HashMap::new();
+    if let Some(group) = explicit_group {
+        labels.insert("group".to_string(), group.to_string());
+    }
     pb::RegisterRequest {
         hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.into(),
@@ -1536,6 +1616,7 @@ fn register_request() -> pb::RegisterRequest {
         arch: std::env::consts::ARCH.into(),
         binary_sha256: upgrade::self_sha256().into(),
         probe_layer: pb::ProbeLayer::Host as i32,
+        labels,
         ..Default::default()
     }
 }
@@ -1553,6 +1634,7 @@ fn unix_secs(now: std::time::SystemTime) -> Result<i64, String> {
 #[derive(Clone)]
 struct DispatchCtx {
     agent_id: String,
+    group: String,
     hot_config: HotConfig,
     policy_ctl: policy::PolicyController,
     trust: TrustController,
@@ -1644,6 +1726,7 @@ async fn dispatch_dsse_envelope(ctx: &DispatchCtx, env: pb::DsseEnvelope) -> boo
                         &env,
                         &trust_snap,
                         &ctx.agent_id,
+                        &ctx.group,
                         &ctx.queue.health,
                     ) {
                         Ok(s) => eprintln!(
@@ -1656,7 +1739,13 @@ async fn dispatch_dsse_envelope(ctx: &DispatchCtx, env: pb::DsseEnvelope) -> boo
                 POLICY_KIND_AGENT_CONFIG => {
                     match ctx
                         .hot_config
-                        .apply_signed_bundle(&env, &trust_snap, &ctx.agent_id, &ctx.queue)
+                        .apply_signed_bundle(
+                            &env,
+                            &trust_snap,
+                            &ctx.agent_id,
+                            &ctx.group,
+                            &ctx.queue,
+                        )
                         .await
                     {
                         Ok((ver, mode)) => {
@@ -1750,30 +1839,43 @@ async fn record_safety_rejection(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn command_loop(
     client: AgentServiceClient<tonic::transport::Channel>,
     agent_id: String,
+    explicit_group: Option<String>,
+    effective_group: String,
     hot_config: HotConfig,
     policy_ctl: policy::PolicyController,
     trust: TrustController,
     queue: delivery::Queue,
 ) {
-    let async_slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ASYNC_CMDS));
+    let base_ctx = DispatchCtx {
+        agent_id: agent_id.clone(),
+        group: effective_group.clone(),
+        hot_config: hot_config.clone(),
+        policy_ctl: policy_ctl.clone(),
+        trust: trust.clone(),
+        queue: queue.clone(),
+        async_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ASYNC_CMDS)),
+        stream_tx: None,
+    };
     let receiving = async {
         loop {
-            command_stream(
-                client.clone(),
-                agent_id.clone(),
-                hot_config.clone(),
-                policy_ctl.clone(),
-                trust.clone(),
-                queue.clone(),
-                async_slots.clone(),
-            )
-            .await;
+            command_stream(client.clone(), base_ctx.clone()).await;
             eprintln!("指令通道断开，5 秒后重连");
             tokio::time::sleep(Duration::from_secs(5)).await;
-            if session_changed(client.clone(), &agent_id, &hot_config, &policy_ctl, &trust).await {
+            if session_changed(
+                client.clone(),
+                &agent_id,
+                explicit_group.as_deref(),
+                &effective_group,
+                &hot_config,
+                &policy_ctl,
+                &trust,
+            )
+            .await
+            {
                 eprintln!("分发版本、信任锚、采集配置、内核策略或注册身份已变，重新注册");
                 return;
             }
@@ -1788,6 +1890,8 @@ async fn command_loop(
 async fn session_changed(
     mut client: AgentServiceClient<tonic::transport::Channel>,
     agent_id: &str,
+    explicit_group: Option<&str>,
+    effective_group: &str,
     hot_config: &HotConfig,
     policy_ctl: &policy::PolicyController,
     trust: &TrustController,
@@ -1795,17 +1899,23 @@ async fn session_changed(
     let cur_ver = hot_config.snapshot().map_or(0, |s| s.config_version);
     let cur_pol_ver = policy_ctl.current_version();
     let trust_snap = trust.snapshot();
-    match tokio::time::timeout(Duration::from_secs(30), client.register(register_request())).await {
+    match tokio::time::timeout(
+        Duration::from_secs(30),
+        client.register(register_request(explicit_group)),
+    )
+    .await
+    {
         Ok(Ok(resp)) => {
             let resp = resp.into_inner();
+            let scope_ctx = host_scope_ctx(agent_id, effective_group);
             let config_advanced = resp.config_bundle_dsse.as_ref().is_some_and(|env| {
                 trust_snap
-                    .verify_policy_bundle(env, agent_id, POLICY_KIND_AGENT_CONFIG)
+                    .verify_policy_bundle_with_context(env, scope_ctx, POLICY_KIND_AGENT_CONFIG)
                     .is_ok_and(|b| b.policy_version > cur_ver)
             });
             let policy_advanced = resp.policy_bundle_dsse.as_ref().is_some_and(|env| {
                 trust_snap
-                    .verify_policy_bundle(env, agent_id, POLICY_KIND_LSM)
+                    .verify_policy_bundle_with_context(env, scope_ctx, POLICY_KIND_LSM)
                     .is_ok_and(|b| b.policy_version > cur_pol_ver)
             });
             let upgrade_pending = resp
@@ -1824,17 +1934,12 @@ async fn session_changed(
 
 async fn command_stream(
     mut client: AgentServiceClient<tonic::transport::Channel>,
-    agent_id: String,
-    hot_config: HotConfig,
-    policy_ctl: policy::PolicyController,
-    trust: TrustController,
-    queue: delivery::Queue,
-    async_slots: Arc<tokio::sync::Semaphore>,
+    mut ctx: DispatchCtx,
 ) {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     if tx
         .send(pb::CommandResult {
-            agent_id: agent_id.clone(),
+            agent_id: ctx.agent_id.clone(),
             ..Default::default()
         })
         .await
@@ -1851,15 +1956,7 @@ async fn command_stream(
         }
     };
 
-    let ctx = DispatchCtx {
-        agent_id,
-        hot_config,
-        policy_ctl,
-        trust,
-        queue,
-        async_slots,
-        stream_tx: Some(tx),
-    };
+    ctx.stream_tx = Some(tx);
 
     while let Ok(Some(env)) = inbound.message().await {
         if !dispatch_dsse_envelope(&ctx, env).await {
@@ -1892,11 +1989,18 @@ async fn run_command(ctx: DispatchCtx, cmd: pb::Command, expires_unix: i64) -> b
     let result = match cmd.kind() {
         pb::CommandKind::ApplyConfig => {
             ctx.hot_config
-                .apply_command(&ctx.agent_id, &cmd, &ctx.trust.snapshot(), &ctx.queue)
+                .apply_command(
+                    &ctx.agent_id,
+                    &ctx.group,
+                    &cmd,
+                    &ctx.trust.snapshot(),
+                    &ctx.queue,
+                )
                 .await
         }
         pb::CommandKind::ApplyPolicy => apply_policy_command(
             &ctx.agent_id,
+            &ctx.group,
             &cmd,
             &ctx.policy_ctl,
             &ctx.trust.snapshot(),
@@ -1983,6 +2087,7 @@ mod command_tests {
     ) -> DispatchCtx {
         DispatchCtx {
             agent_id: agent_id.to_string(),
+            group: xdr_proto::DEFAULT_GROUP.to_string(),
             hot_config: hot,
             policy_ctl: pol,
             trust,
@@ -2724,7 +2829,7 @@ mod command_tests {
         let http = HttpClient::with_pem_files(None, None, None).unwrap();
         let base = format!("http://{addr}");
         let (enrolled_id, poll_secs, _) =
-            https_json_enroll(&http, &base, None, &hot, &pol, &trust, &queue)
+            https_json_enroll(&http, &base, None, None, &hot, &pol, &trust, &queue)
                 .await
                 .unwrap();
         assert_eq!(enrolled_id, agent_id);
@@ -3019,6 +3124,8 @@ mod command_tests {
         let commands = tokio::spawn(command_loop(
             client,
             "reconnect-test".into(),
+            None,
+            xdr_proto::DEFAULT_GROUP.into(),
             HotConfig::new(None),
             pol,
             trust,
@@ -3064,6 +3171,8 @@ mod command_tests {
         let commands = tokio::spawn(command_loop(
             client,
             "reconnect-test".into(),
+            None,
+            xdr_proto::DEFAULT_GROUP.into(),
             HotConfig::new(None),
             pol,
             trust,
@@ -3445,6 +3554,7 @@ mod command_tests {
                 &http_client,
                 &endpoint,
                 Some("550E8400-E29B-41D4-A716-446655440000"),
+                None,
                 &hot,
                 &pol,
                 &trust,
@@ -3458,6 +3568,7 @@ mod command_tests {
             &http_client,
             &endpoint,
             Some(&valid_uuid),
+            None,
             &hot,
             &pol,
             &trust,
@@ -3469,16 +3580,33 @@ mod command_tests {
         // Steps 2..=4: uppercase, nil, whitespace-padded UUIDs MUST fail
         for _ in 0..3 {
             assert!(
-                https_json_enroll(&http_client, &endpoint, None, &hot, &pol, &trust, &queue)
-                    .await
-                    .is_err()
+                https_json_enroll(
+                    &http_client,
+                    &endpoint,
+                    None,
+                    None,
+                    &hot,
+                    &pol,
+                    &trust,
+                    &queue
+                )
+                .await
+                .is_err()
             );
         }
         // Step 5: canonical lowercase UUID succeeds
-        let (enrolled_id, _, _) =
-            https_json_enroll(&http_client, &endpoint, None, &hot, &pol, &trust, &queue)
-                .await
-                .unwrap();
+        let (enrolled_id, _, _) = https_json_enroll(
+            &http_client,
+            &endpoint,
+            None,
+            None,
+            &hot,
+            &pol,
+            &trust,
+            &queue,
+        )
+        .await
+        .unwrap();
         assert_eq!(enrolled_id, valid_uuid);
 
         // Poll short-circuit test: fill 256 receipt slots so Receipts::reserve returns Err on cmd 1,
@@ -3510,6 +3638,497 @@ mod command_tests {
 
         srv.abort();
         drop(ctx);
+        drop(queue);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn register_request_includes_group_label_only_when_explicit() {
+        let unset = register_request(None);
+        assert!(unset.labels.is_empty());
+
+        let dmz = register_request(Some("dmz-web"));
+        assert_eq!(dmz.labels.len(), 1);
+        assert_eq!(dmz.labels.get("group").map(String::as_str), Some("dmz-web"));
+
+        let explicit_default = register_request(Some(xdr_proto::DEFAULT_GROUP));
+        assert_eq!(
+            explicit_default.labels.get("group").map(String::as_str),
+            Some("default")
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_config_and_lsm_bundles_enforce_group_scope_and_reject_service_and_unregistered_agent_scope()
+     {
+        let (dir, queue) = test_queue();
+        let pol = test_policy_controller(&dir);
+        let sk = SigningKey::from_bytes(&[83u8; 32]);
+        let trust_state = TrustState {
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            ..Default::default()
+        };
+        let trust = TrustController::new(trust_state.clone());
+        let hot = HotConfig::new(None);
+
+        let seal_cfg = |scope: &str, ver: u64| {
+            seal_policy_bundle(
+                &PolicyBundlePayload {
+                    scope: scope.into(),
+                    policy_kind: POLICY_KIND_AGENT_CONFIG.into(),
+                    policy_version: ver,
+                    key_epoch: 1,
+                    raw_policy: format!(r#"{{"configVersion":{ver},"collectNetwork":false}}"#),
+                },
+                &sk,
+            )
+            .unwrap()
+        };
+        let seal_lsm = |scope: &str, ver: u64| {
+            seal_policy_bundle(
+                &PolicyBundlePayload {
+                    scope: scope.into(),
+                    policy_kind: POLICY_KIND_LSM.into(),
+                    policy_version: ver,
+                    key_epoch: 1,
+                    raw_policy: format!(r#"{{"version":{ver},"mode":"observe_only","rules":[]}}"#),
+                },
+                &sk,
+            )
+            .unwrap()
+        };
+
+        // 1. 未注册状态（agent_id = ""）：
+        //    - host_scope_ctx("", "dmz-web") 下 agent_config 验签允许 "fleet" 与匹配 "group:dmz-web"，
+        //      fail-closed 拒绝 "agent:*"、裸 <id>、不匹配 "group:other" 与 "service:*"
+        let cfg_fleet_v1 = seal_cfg("fleet", 1);
+        assert_eq!(
+            trust_state
+                .verify_policy_bundle_with_context(
+                    &cfg_fleet_v1,
+                    host_scope_ctx("", "dmz-web"),
+                    POLICY_KIND_AGENT_CONFIG,
+                )
+                .expect("未注册态应接受 fleet agent_config 包")
+                .policy_version,
+            1
+        );
+
+        let cfg_grp_v2 = seal_cfg("group:dmz-web", 2);
+        assert_eq!(
+            trust_state
+                .verify_policy_bundle_with_context(
+                    &cfg_grp_v2,
+                    host_scope_ctx("", "dmz-web"),
+                    POLICY_KIND_AGENT_CONFIG,
+                )
+                .expect("未注册态应接受匹配 group:dmz-web agent_config 包")
+                .policy_version,
+            2
+        );
+
+        for rejected_scope in ["agent-1", "agent:agent-1", "group:other", "service:crm"] {
+            let env = seal_cfg(rejected_scope, 3);
+            assert!(
+                trust_state
+                    .verify_policy_bundle_with_context(
+                        &env,
+                        host_scope_ctx("", "dmz-web"),
+                        POLICY_KIND_AGENT_CONFIG,
+                    )
+                    .is_err(),
+                "未注册态 agent_config 必须拒绝 scope={rejected_scope:?}"
+            );
+            assert!(
+                hot.apply_signed_bundle(&env, &trust_state, "", "dmz-web", &queue)
+                    .await
+                    .is_err(),
+                "HotConfig::apply_signed_bundle 未注册态必须拒绝 scope={rejected_scope:?}"
+            );
+        }
+
+        //    - 未注册态 lsm_policy 同样允许 "fleet" / "group:dmz-web"，拒绝 "agent:*" / 裸 <id>
+        let lsm_unreg_grp = seal_lsm("group:dmz-web", 1);
+        assert_eq!(
+            pol.apply_signed_bundle(&lsm_unreg_grp, &trust_state, "", "dmz-web", &queue.health)
+                .expect("未注册态应接受匹配 group:dmz-web lsm_policy 包")
+                .version,
+            1
+        );
+        for rejected_scope in ["agent-1", "agent:agent-1", "group:other", "service:crm"] {
+            assert!(
+                pol.apply_signed_bundle(
+                    &seal_lsm(rejected_scope, 2),
+                    &trust_state,
+                    "",
+                    "dmz-web",
+                    &queue.health,
+                )
+                .is_err(),
+                "未注册态 lsm_policy 必须拒绝 scope={rejected_scope:?}"
+            );
+        }
+
+        // 2. 已注册状态通过统一 dispatch_dsse_envelope 校验 lsm_policy 与 agent_config 作用域隔离
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let mut ctx = make_ctx(
+            &agent_id,
+            hot.clone(),
+            pol.clone(),
+            trust,
+            queue.clone(),
+            None,
+        );
+        ctx.group = "dmz-web".to_string();
+
+        // 先应用 fleet agent_config v1
+        assert!(dispatch_dsse_envelope(&ctx, cfg_fleet_v1).await);
+        assert_eq!(hot.snapshot().unwrap().config_version, 1);
+
+        // 不匹配分组与 service:* 均不生效
+        for bad_scope in ["group:other", "service:payments-api"] {
+            assert!(dispatch_dsse_envelope(&ctx, seal_cfg(bad_scope, 5)).await);
+            assert!(dispatch_dsse_envelope(&ctx, seal_lsm(bad_scope, 5)).await);
+        }
+        assert_eq!(hot.snapshot().unwrap().config_version, 1);
+        assert_eq!(pol.current_version(), 1);
+
+        // 匹配 group:dmz-web 与 fleet 正常生效
+        assert!(dispatch_dsse_envelope(&ctx, seal_cfg("group:dmz-web", 4)).await);
+        assert!(dispatch_dsse_envelope(&ctx, seal_lsm("group:dmz-web", 4)).await);
+        assert_eq!(hot.snapshot().unwrap().config_version, 4);
+        assert_eq!(pol.current_version(), 4);
+
+        assert!(dispatch_dsse_envelope(&ctx, seal_lsm("fleet", 6)).await);
+        assert_eq!(pol.current_version(), 6);
+
+        drop(ctx);
+        drop(queue);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_changed_detects_group_scoped_policy_and_config_updates_and_sends_group_label()
+    {
+        struct ScopedRegisterServer {
+            seen_labels: Arc<Mutex<Vec<std::collections::HashMap<String, String>>>>,
+            response: Arc<Mutex<pb::RegisterResponse>>,
+        }
+
+        #[tonic::async_trait]
+        impl AgentService for ScopedRegisterServer {
+            async fn report_command_result(
+                &self,
+                _: Request<pb::CommandResult>,
+            ) -> Result<Response<pb::CommandResultAck>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn report_health(
+                &self,
+                _: Request<pb::HealthRequest>,
+            ) -> Result<Response<pb::HealthAck>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            async fn register(
+                &self,
+                request: Request<pb::RegisterRequest>,
+            ) -> Result<Response<pb::RegisterResponse>, Status> {
+                self.seen_labels
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().labels);
+                Ok(Response::new(self.response.lock().unwrap().clone()))
+            }
+
+            type DownloadAgentStream =
+                tokio_stream::Iter<std::vec::IntoIter<Result<pb::AgentChunk, Status>>>;
+            async fn download_agent(
+                &self,
+                _: Request<pb::DownloadRequest>,
+            ) -> Result<Response<Self::DownloadAgentStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+
+            type CommandsStream =
+                tokio_stream::Iter<std::vec::IntoIter<Result<pb::DsseEnvelope, Status>>>;
+            async fn commands(
+                &self,
+                _: Request<Streaming<pb::CommandResult>>,
+            ) -> Result<Response<Self::CommandsStream>, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        tokio::task::spawn_blocking(upgrade::self_sha256)
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connections, incoming) = tokio::sync::mpsc::channel(4);
+        let accept = tokio::spawn(async move {
+            loop {
+                let socket = listener.accept().await.map(|(s, _)| s);
+                if connections.send(socket).await.is_err() {
+                    return;
+                }
+            }
+        });
+
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let seen_labels = Arc::new(Mutex::new(Vec::new()));
+        let response = Arc::new(Mutex::new(pb::RegisterResponse {
+            agent_id: agent_id.clone(),
+            ..Default::default()
+        }));
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(AgentServiceServer::new(ScopedRegisterServer {
+                    seen_labels: seen_labels.clone(),
+                    response: response.clone(),
+                }))
+                .serve_with_incoming(ReceiverStream::new(incoming)),
+        );
+        let client = AgentServiceClient::connect(local_uri(addr)).await.unwrap();
+
+        let (dir, queue) = test_queue();
+        let pol = test_policy_controller(&dir);
+        let sk = SigningKey::from_bytes(&[85u8; 32]);
+        let trust = TrustController::new(TrustState {
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            ..Default::default()
+        });
+        let hot = HotConfig::new(Some(pb::RegisterResponse {
+            agent_id: agent_id.clone(),
+            config_json: r#"{"configVersion":1}"#.into(),
+            config_version: 1,
+            ..Default::default()
+        }));
+
+        let seal_bundle = |scope: &str, kind: &str, ver: u64, raw: &str| {
+            seal_policy_bundle(
+                &PolicyBundlePayload {
+                    scope: scope.into(),
+                    policy_kind: kind.into(),
+                    policy_version: ver,
+                    key_epoch: 1,
+                    raw_policy: raw.into(),
+                },
+                &sk,
+            )
+            .unwrap()
+        };
+
+        // 1. 不匹配分组的 group:other 与 service:crm 高版本包不得触发重连
+        *response.lock().unwrap() = pb::RegisterResponse {
+            agent_id: agent_id.clone(),
+            policy_bundle_dsse: Some(seal_bundle(
+                "group:other",
+                POLICY_KIND_LSM,
+                9,
+                r#"{"version":9,"mode":"observe_only","rules":[]}"#,
+            )),
+            config_bundle_dsse: Some(seal_bundle(
+                "service:crm",
+                POLICY_KIND_AGENT_CONFIG,
+                9,
+                r#"{"configVersion":9}"#,
+            )),
+            ..Default::default()
+        };
+        assert!(
+            !session_changed(
+                client.clone(),
+                &agent_id,
+                Some("dmz-web"),
+                "dmz-web",
+                &hot,
+                &pol,
+                &trust,
+            )
+            .await
+        );
+
+        // 2. 匹配 group:dmz-web 的新版 lsm_policy 必须被 session_changed 检测到
+        *response.lock().unwrap() = pb::RegisterResponse {
+            agent_id: agent_id.clone(),
+            policy_bundle_dsse: Some(seal_bundle(
+                "group:dmz-web",
+                POLICY_KIND_LSM,
+                2,
+                r#"{"version":2,"mode":"observe_only","rules":[]}"#,
+            )),
+            ..Default::default()
+        };
+        assert!(
+            session_changed(
+                client.clone(),
+                &agent_id,
+                Some("dmz-web"),
+                "dmz-web",
+                &hot,
+                &pol,
+                &trust,
+            )
+            .await
+        );
+
+        // 3. 匹配 group:dmz-web 的新版 agent_config 也必须被 session_changed 检测到
+        *response.lock().unwrap() = pb::RegisterResponse {
+            agent_id: agent_id.clone(),
+            config_bundle_dsse: Some(seal_bundle(
+                "group:dmz-web",
+                POLICY_KIND_AGENT_CONFIG,
+                3,
+                r#"{"configVersion":3}"#,
+            )),
+            ..Default::default()
+        };
+        assert!(
+            session_changed(
+                client.clone(),
+                &agent_id,
+                Some("dmz-web"),
+                "dmz-web",
+                &hot,
+                &pol,
+                &trust,
+            )
+            .await
+        );
+
+        // 4. 验证 RegisterRequest 透传了显式 labels["group"] = "dmz-web"
+        let captured = seen_labels.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        for labels in captured.iter() {
+            assert_eq!(labels.get("group").map(String::as_str), Some("dmz-web"));
+        }
+
+        server.abort();
+        accept.abort();
+        drop(queue);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn https_json_enroll_propagates_explicit_group_and_syncs_group_scoped_bundles() {
+        let (dir, queue) = test_queue();
+        let pol = test_policy_controller(&dir);
+        let sk = SigningKey::from_bytes(&[87u8; 32]);
+        let trust = TrustController::new(TrustState {
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            ..Default::default()
+        });
+        let hot = HotConfig::new(None);
+        let agent_id = uuid::Uuid::new_v4().to_string();
+
+        let cfg_env = seal_policy_bundle(
+            &PolicyBundlePayload {
+                scope: "group:dmz-web".into(),
+                policy_kind: POLICY_KIND_AGENT_CONFIG.into(),
+                policy_version: 5,
+                key_epoch: 1,
+                raw_policy: r#"{"configVersion":5,"collectNetwork":false}"#.into(),
+            },
+            &sk,
+        )
+        .unwrap();
+        let lsm_env = seal_policy_bundle(
+            &PolicyBundlePayload {
+                scope: "group:dmz-web".into(),
+                policy_kind: POLICY_KIND_LSM.into(),
+                policy_version: 7,
+                key_epoch: 1,
+                raw_policy: r#"{"version":7,"mode":"observe_only","rules":[]}"#.into(),
+            },
+            &sk,
+        )
+        .unwrap();
+
+        let seen_enroll = Arc::new(Mutex::new(Vec::<HttpEnrollRequest>::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_seen = seen_enroll.clone();
+        let srv_aid = agent_id.clone();
+        let srv_cfg = DsseDoc::from_pb(&cfg_env);
+        let srv_lsm = DsseDoc::from_pb(&lsm_env);
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let io = TokioIo::new(tcp);
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    io,
+                    service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let srv_seen = srv_seen.clone();
+                        let srv_aid = srv_aid.clone();
+                        let srv_cfg = srv_cfg.clone();
+                        let srv_lsm = srv_lsm.clone();
+                        async move {
+                            let raw = req.collect().await.unwrap().to_bytes();
+                            let parsed: HttpEnrollRequest = serde_json::from_slice(&raw).unwrap();
+                            srv_seen.lock().unwrap().push(parsed);
+                            let body = serde_json::to_vec(&HttpEnrollResponse {
+                                agent_id: srv_aid,
+                                config_bundle_dsse: Some(srv_cfg),
+                                policy_bundle_dsse: Some(srv_lsm),
+                                poll_interval_secs: Some(15),
+                                ..Default::default()
+                            })
+                            .unwrap();
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .status(200)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    }),
+                )
+                .await;
+        });
+
+        let http = HttpClient::with_pem_files(None, None, None).unwrap();
+        let base = format!("http://{addr}");
+        let (enrolled_id, _, _) = https_json_enroll(
+            &http,
+            &base,
+            None,
+            Some("dmz-web"),
+            &hot,
+            &pol,
+            &trust,
+            &queue,
+        )
+        .await
+        .unwrap();
+        assert_eq!(enrolled_id, agent_id);
+        assert_eq!(hot.snapshot().unwrap().config_version, 5);
+        assert_eq!(pol.current_version(), 7);
+
+        srv.await.unwrap();
+        {
+            let reqs = seen_enroll.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(
+                reqs[0].labels.get("group").map(String::as_str),
+                Some("dmz-web")
+            );
+        }
+
         drop(queue);
         std::fs::remove_dir_all(dir).unwrap();
     }

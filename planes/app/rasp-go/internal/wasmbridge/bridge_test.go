@@ -1337,3 +1337,106 @@ func TestBridgeWasmClockInjectionNon1970(t *testing.T) {
 		t.Fatalf("expected non-1970 OCSF event timestamp (>= %d), got time=%d line=%s", year2020MS, evTimeMS, firstLine)
 	}
 }
+
+func TestBridgeFailClosedXFFMultiHeaderAndEmptyGroupLabelFallback(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. R2B-HIGH-02: Verify EncodeCheckEntryFrame / BoundHeaders drops unaligned older XFF
+	//    header when newer header consumes 4086 bytes (remaining = 10), never slicing to "8.51.100.7".
+	newer4086 := "10.0.0.1," + strings.Repeat(" ", 4069) + "10.0.0.1"
+	if len(newer4086) != 4086 {
+		t.Fatalf("expected newer4086 len 4086, got %d", len(newer4086))
+	}
+	frame := EncodeCheckEntryFrame(&raspctx.RequestScope{
+		PeerIP: "10.0.0.5",
+		Method: http.MethodGet,
+		Path:   "/api/orders",
+		Headers: []raspctx.HeaderKV{
+			{Name: "X-Forwarded-For", Value: "1.2.3.4, 198.51.100.7"},
+			{Name: "X-Forwarded-For", Value: newer4086},
+		},
+	})
+	if bytes.Contains(frame, []byte("8.51.100.7")) {
+		t.Fatalf("TLV frame sliced older XFF header mid-IP into 8.51.100.7")
+	}
+
+	// 2. R2B-LOW-01: Empty Labels["group"] falls back to Config.Group and XDR_GROUP (verified via
+	//    "group:canary" DSSE policy), and whitespace TrustedProxies falls back to XDR_TRUSTED_PROXIES.
+	seed := bytes.Repeat([]byte{0x63}, ed25519.SeedSize)
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	trustJSON := makeTestTrustStateJSON(t, pub, 1, 1)
+
+	canaryDSSE := signPolicyBundleDSSE(t, priv, "group:canary", 2, 1, `{"version":2,"mode":"compatible","blocked_client_cidrs":["198.51.100.0/24"]}`)
+	defaultDSSE := signPolicyBundleDSSE(t, priv, "group:default", 2, 1, `{"version":2,"mode":"enforcing"}`)
+
+	bCfg, err := New(ctx, Config{
+		AgentID:        "bridge-r2b-low01-cfg",
+		ServiceName:    "orders-svc",
+		TrustStateJSON: string(trustJSON),
+		Labels:         map[string]string{"group": ""},
+		Group:          "canary",
+		PoolSize:       1,
+	})
+	if err != nil {
+		t.Fatalf("New bridge with empty Labels[group] + Group failed: %v", err)
+	}
+	defer func() { _ = bCfg.Close(ctx) }()
+
+	if err := bCfg.ApplyPolicyDSSE(ctx, defaultDSSE, nil); err == nil {
+		t.Fatalf("expected group:default DSSE policy to be rejected")
+	}
+	if err := bCfg.ApplyPolicyDSSE(ctx, canaryDSSE, nil); err != nil {
+		t.Fatalf("expected group:canary DSSE policy to succeed, got: %v", err)
+	}
+
+	t.Setenv("XDR_GROUP", "canary")
+	t.Setenv("XDR_TRUSTED_PROXIES", "10.0.0.0/8")
+
+	bEnv, err := New(ctx, Config{
+		AgentID:        "bridge-r2b-low01-env",
+		ServiceName:    "orders-svc",
+		TrustStateJSON: string(trustJSON),
+		TrustedProxies: "  \t ",
+		Labels:         map[string]string{"group": ""},
+		PoolSize:       1,
+	})
+	if err != nil {
+		t.Fatalf("New bridge with empty Labels[group] + XDR_GROUP failed: %v", err)
+	}
+	defer func() { _ = bEnv.Close(ctx) }()
+
+	if err := bEnv.ApplyPolicyDSSE(ctx, canaryDSSE, nil); err != nil {
+		t.Fatalf("expected group:canary DSSE policy via XDR_GROUP to succeed, got: %v", err)
+	}
+	v, err := bEnv.CheckEntry(ctx, &raspctx.RequestScope{
+		PeerIP:  "10.0.0.1",
+		Headers: []raspctx.HeaderKV{{Name: "X-Forwarded-For", Value: "198.51.100.7"}},
+	})
+	if err != nil {
+		t.Fatalf("CheckEntry failed: %v", err)
+	}
+	if !v.ShouldBlock() || v.RuleID != "appsec.client_ip_blocked" {
+		t.Fatalf("expected whitespace TrustedProxies fallback to XDR_TRUSTED_PROXIES to block, got %+v", v)
+	}
+
+	// Whitespace-only Labels["group"] (non-empty) and dirty/duplicate keys must fail closed!
+	if bBadVal, err := New(ctx, Config{
+		ServiceName: "bridge-r2b-bad-val",
+		Labels:      map[string]string{"group": "   "},
+		Group:       "canary",
+		PoolSize:    1,
+	}); err == nil {
+		_ = bBadVal.Close(ctx)
+		t.Fatalf("expected non-empty whitespace Labels[group] to fail closed")
+	}
+	if bDirtyKey, err := New(ctx, Config{
+		ServiceName: "bridge-r2b-dirty-key",
+		Labels:      map[string]string{"group\x00": ""},
+		Group:       "canary",
+		PoolSize:    1,
+	}); err == nil {
+		_ = bDirtyKey.Close(ctx)
+		t.Fatalf("expected control-char group label key to fail closed")
+	}
+}

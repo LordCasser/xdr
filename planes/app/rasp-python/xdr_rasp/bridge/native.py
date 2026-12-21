@@ -325,6 +325,26 @@ class RaspAgent:
         if config:
             merged_cfg.update(config)
 
+        if not merged_cfg.get("trusted_proxies"):
+            env_trusted_proxies = os.environ.get("XDR_TRUSTED_PROXIES", "")
+            if env_trusted_proxies.strip():
+                merged_cfg["trusted_proxies"] = env_trusted_proxies.strip()
+
+        env_group = os.environ.get("XDR_GROUP", "")
+        if env_group:
+            raw_labels = merged_cfg.get("labels")
+            if raw_labels is None:
+                merged_cfg["labels"] = {"group": env_group}
+            elif isinstance(raw_labels, dict):
+                has_group = any(
+                    isinstance(k, str) and k.lower() == "group"
+                    for k in raw_labels
+                )
+                if not has_group:
+                    labels_copy = dict(raw_labels)
+                    labels_copy["group"] = env_group
+                    merged_cfg["labels"] = labels_copy
+
         cfg_bytes = json.dumps(merged_cfg, separators=(",", ":")).encode("utf-8")
         handle = self._lib.xdr_rasp_init(cfg_bytes, len(cfg_bytes))
         if not handle:

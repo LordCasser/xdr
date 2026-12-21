@@ -4,7 +4,8 @@
 //! All multi-byte integers are big-endian and unaligned-safe.
 
 use crate::context::{
-    EvalResult, RequestContext, SinkKind, SinkPayload, SqlDialect, VerdictAction, VmDetectionReport,
+    ClientIpTrust, EvalResult, RequestContext, SinkKind, SinkPayload, SqlDialect, VerdictAction,
+    VmDetectionReport,
 };
 
 /// 4-byte magic prefix for inbound TLV request frames.
@@ -29,7 +30,7 @@ pub const VERDICT_FLAG_BUDGET_EXCEEDED: u8 = 0x04;
 /// Sink flag bit 0 (`parameterized` / `via_shell` / `write` / `has_code_source`).
 pub const SINK_FLAG_PRIMARY_BIT: u8 = 0x01;
 
-// --- Request context tags (0x01..=0x0B) ---
+// --- Request context tags (0x01..=0x0D) ---
 pub const TAG_REQUEST_ID: u8 = 0x01;
 pub const TAG_TRACE_ID: u8 = 0x02;
 pub const TAG_SPAN_ID: u8 = 0x03;
@@ -41,6 +42,8 @@ pub const TAG_USER_ID: u8 = 0x08;
 pub const TAG_PARAM_VALUE: u8 = 0x09;
 pub const TAG_HEADER_KV: u8 = 0x0A;
 pub const TAG_QUERY: u8 = 0x0B;
+pub const TAG_PEER_IP: u8 = 0x0C;
+pub const TAG_CLIENT_IP_TRUST: u8 = 0x0D;
 
 // --- Sink evaluation tags (0x20..=0x26) ---
 pub const TAG_SINK_KIND: u8 = 0x20;
@@ -262,6 +265,10 @@ impl TlvWriter {
         self.push_str_non_empty(TAG_TRACE_ID, &req.trace_id);
         self.push_str_non_empty(TAG_SPAN_ID, &req.span_id);
         self.push_str_non_empty(TAG_CLIENT_IP, &req.client_ip);
+        self.push_str_non_empty(TAG_PEER_IP, &req.peer_ip);
+        if req.client_ip_trust != ClientIpTrust::Untrusted {
+            self.push_bytes(TAG_CLIENT_IP_TRUST, &[req.client_ip_trust.as_u8()]);
+        }
         self.push_str_non_empty(TAG_METHOD, &req.method);
         self.push_str_non_empty(TAG_PATH, &req.path);
         self.push_str_non_empty(TAG_ROUTE, &req.route);
@@ -484,6 +491,17 @@ pub fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, String> {
                 }
             }
             TAG_QUERY => req.query = decode_utf8(tag, val)?,
+            TAG_PEER_IP => req.peer_ip = decode_utf8(tag, val)?,
+            TAG_CLIENT_IP_TRUST => {
+                if val.len() != 1 {
+                    return Err(format!(
+                        "TAG_CLIENT_IP_TRUST expected 1 byte, got {}",
+                        val.len()
+                    ));
+                }
+                req.client_ip_trust = ClientIpTrust::from_u8(val[0])
+                    .ok_or_else(|| format!("unknown client ip trust: {}", val[0]))?;
+            }
             TAG_SINK_KIND => {
                 if val.len() != 1 {
                     return Err(format!("TAG_SINK_KIND expected 1 byte, got {}", val.len()));

@@ -87,10 +87,10 @@ func StartTransport(ctx context.Context, bridge *Bridge, cfg TransportConfig) (*
 	}
 
 	cfg.AgentID = cmp.Or(strings.TrimSpace(cfg.AgentID), bridge.agentID)
-	cfg.Hostname = cmp.Or(strings.TrimSpace(cfg.Hostname), bridge.hostname)
+	cfg.Hostname = cmp.Or(sanitizeHostname(cfg.Hostname), bridge.hostname, sanitizeHostname(os.Getenv("XDR_HOSTNAME")))
 	if cfg.Hostname == "" {
 		if h, err := os.Hostname(); err == nil {
-			cfg.Hostname = strings.TrimSpace(h)
+			cfg.Hostname = sanitizeHostname(h)
 		}
 	}
 	cfg.ServiceName = cmp.Or(strings.TrimSpace(cfg.ServiceName), bridge.serviceName, "xdr-rasp-go")

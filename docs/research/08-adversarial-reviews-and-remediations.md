@@ -1,6 +1,6 @@
 # XDR Monorepo 全仓独立对抗性审查与闭环修复台账（Gate R1 + Gate R2 + 全仓 6 路复审）
 
-本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 12 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
+本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 13 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
 
 ## 1. 双门禁独立只读对抗审查治理方法
 
@@ -9,7 +9,7 @@
 1. **Gate R1（立项/规格补盲门禁）**：每份 OpenSpec 变更提案完稿后、正式编码前，必须派遣独立只读审计子代理（`adversarial-reviewer`，禁用写工具）从攻击者与运维故障视角逐条挑刺边界竞态、密码学逃逸、资源耗尽与架构耦合，并合入规格修订通过 `openspec validate --all`。
 2. **Gate R2（实现后代码对抗审计门禁）**：全部实现代码与单元测试就绪后、OpenSpec 归档前，必须派遣全新的独立只读审计子代理逐行审计源码与测试覆盖，所有确认有效的 `CRITICAL` / `HIGH` / `MEDIUM` 发现均须落盘修复、补充针对性对抗回归测试并复验通过，方可归档。
 
-## 2. 全仓 12 轮独立对抗审查总览
+## 2. 全仓 13 轮独立对抗审查总览
 
 | 轮次 | 门禁阶段 | 覆盖范围 | 发现分级统计 | 闭环状态 |
 | --- | --- | --- | --- | --- |
@@ -25,8 +25,9 @@
 | **`Round 10`** | Owner 架构审查 + Gate R1 规格审计 + Gate R2 双路代码审计 | `refactor-gateway-plane-and-owner-remediations`（新增 Tier 2 `planes/gateway/guard` / `xdr-gateway-guard`、`xdr-proto`、`xdr-appsec-ffi`、`xdr-lsm-policy`、`xdr-netsec-engine`、`planes/host/{bpf,agent}`、`planes/network/ndr-sensor`、`master/server`、8 大权威规格与文档） | Owner 12 项（4C/6H/2M）+ Gate R1 12 项（2C/5H/4M/1L）+ Gate R2 双路 18 项（`GW` 1C/5H/4M/2L + `R2-HNM-01..06` 6 项），合计 42 项 | 42/42 闭环修复并补齐跨层/双架构对抗回归测试 |
 | **`Round 11`** | Gate R1 规格审计 + Owner 架构审查 + Gate R2 双路代码审计 | `preserve-master-northbound-workload-attrs`（`crates/xdr-proto/src/{otlp,lib}.rs`、`master/server/src/conduits/data_otlp.rs`、`crates/xdr-appsec-ffi/src/runtime.rs`、`planes/gateway/guard/src/proxy_{http,fastcgi,mysql}.rs`、规范契约与文档） | Gate R1 8 项（2C/3H/2M/1L）+ Owner 架构审查 4 项 + Gate R2 7 项（`R2-HIGH-01..02`、`R2-MED-01..02`、`R2-LOW-01..02`、`R2-WL-LOW-02`，即 2H/2M/3L），合计 19 项 | 19/19 闭环修复并补齐跨平面/多跳/抗放大对抗回归测试 |
 | **`Round 12`** | Gate R1 规格审计 + Gate R2 代码审计 | `unify-openc2-command-id-uuid-contract`（`crates/xdr-proto`、`crates/xdr-spool`、`crates/xdr-appsec-ffi`、`planes/network/ndr-sensor`、`planes/host/agent`、`master/{ctl,server}`、`docs/protocol.md` 与跨层 OpenSpec 规格） | Gate R1 6 项（3H/2M/1L）+ Gate R2 9 项（2H/4M/3L），合计 15 项 | 15/15 闭环修复并补齐跨 Tier 1/2/3 与 `--no-default-features` 对抗回归测试 |
+| **`Round 13`** | Gate R1 规格审计 + Gate R2 双路代码审计 | `add-scoped-policy-receipt-query-and-client-ip-block`（`crates/{xdr-proto,xdr-appsec-engine,xdr-appsec-ffi}`、`planes/{host/agent,network/ndr-sensor,gateway/guard,app/rasp-*}`、`master/{ctl,server}`、5 份 OpenSpec 权威规格与文档） | Gate R1 14 项（2C/7H/4M/1L）+ Gate R2 双路 19 项（Scope A 1C/3H/5M/2L + Scope B 2H/4M/2L），合计 33 项 | 33/33 闭环修复并补齐跨层/多级级联/四语言 RASP 对抗回归测试 |
 
-合计：**12 轮独立对抗审查，捕获并闭环修复 278 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项；第 11 轮 19 项含 Gate R1 2C/3H/2M/1L、Owner 架构审查 4 项、Gate R2 2H/2M/3L；第 12 轮 15 项含 Gate R1 3H/2M/1L、Gate R2 2H/4M/3L）。
+合计：**13 轮独立对抗审查，捕获并闭环修复 311 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项；第 11 轮 19 项含 Gate R1 2C/3H/2M/1L、Owner 架构审查 4 项、Gate R2 2H/2M/3L；第 12 轮 15 项含 Gate R1 3H/2M/1L、Gate R2 2H/4M/3L；第 13 轮 33 项含 Gate R1 2C/7H/4M/1L、Gate R2 双路 1C/5H/9M/4L）。
 
 ## 3. 各层代表性高危缺陷与根治方案
 
@@ -233,3 +234,28 @@
 | **`R2-LOW-01`（LOW）** | `crates/xdr-appsec-ffi/src/transport.rs` | `GrpcControlState` 遇非法 `agent_id` 无退避高频重连，新增 `retry_not_before`（5 秒冷却）与回归测试 |
 | **`R2-LOW-02`（LOW）** | `planes/host/agent/src/main.rs` | `xdr-agent` gRPC 遇非法 `agent_id` 的 5 秒退避改为 `tokio::select!` 响应 `&mut stopping` 停机信号 |
 | **`R2-LOW-03`（LOW）** | `docs/research/08-adversarial-reviews-and-remediations.md`、`tasks.md` | 同步第 12 轮总览轮次/合计项数与任务勾选清单 |
+
+---
+
+## 8. 第十三轮：`REQ-XDR-1..4` 命令回执查询、密码学策略作用域与可信源 IP 阻断双门禁审查（Round 13：Gate R1 14 项 + Gate R2 双路 19 项 — 33/33 闭环）
+
+为闭环 SOC / SOAR 对账查询（`REQ-XDR-1`）、分服务/分组/单探针零私钥策略隔离（`REQ-XDR-2`）、可信客户端源 IP/CIDR 阻断与 Linux IMA 能力探测（`REQ-XDR-3`）并固化 Pull 模式 TI 零私钥边界（`REQ-XDR-4`），本轮先后完成 **Gate R1 独立只读设计审计（14 项）** 与 **Gate R2 双路独立只读代码审计（Scope A 11 项 + Scope B 8 项 = 19 项）**，全部 **33 项发现**均已闭环修复并补齐回归测试。
+
+### 8.1 Gate R1 独立只读规格与设计审查（14/14）
+
+| 编号与分级 | 权威归属（Canonical Owner） | 编码前合入设计/规格的关键补盲 |
+| --- | --- | --- |
+| **`R1-CRIT-01`（CRITICAL）** | `planes/app/rasp-{python,node,go,java}` | 四语言 RASP 对 `x-forwarded-for` 实施独立于 `MAX_HEADERS=64` 与 Java `1 KiB`/`128 B` 上限的有界优先保留（`<= 16` 条 / `<= 4 KiB`，保留最右侧真实反代跳），堵死 65 填充头驱逐 `X-Forwarded-For` 绕过 `blocked_client_cidrs` |
+| **`R1-CRIT-02`（CRITICAL）** | `master/server/src/{rollout,state}.rs` | 持久化期望策略解析改为**最高 `policy_version` 优先、同版本最窄作用域决胜**，防止紧急高版本全局策略完成后新扩缩 Pod 静默回落旧版局部策略；清理子 Master 残留 `agent_policy_overrides` 并级联传播 `policy-scopes/clear` |
+| **`R1-HIGH-01..07`（HIGH × 7）** | `xdr-appsec-engine`、`xdr-appsec-ffi`、`xdr-proto`、`xdr-agent`、`xdr-gateway-guard`、`xdr-master`、`rasp-go` | 预合并排序 IPv4/IPv6 区间实现 `O(log N)` 查找（固定燃料 `<= 16` 防 4,096 CIDR 触发 `MIN_FUEL_BUDGET` 误杀）并禁 `0.0.0.0/0`/`::/0`/`::ffff:0.0.0.0/96`；全操作码（`CheckEntry`/`EvalLexicalSink`/`ReportVmDetection`）统一走 `TrustedProxyExtractor` 且 `is_present()` 纳 `peer_ip`；补齐多级级联选环、子 Master 重连补齐与未注册冷启动传空串 `""`；Linux `imaExecBlockAvailable` 采用 sysfs 预检 + 临时 `probe_hash` 探测避免 `Disabled` 宿主机常驻 22 个内核挂点；`RaspConfig.labels` 先于 `sanitize_labels` 校验大小写冲突并预留 64 槽位；修复 `rasp-go` `Bridge.Health()` 保留 `degradeReason` 及网关读体前先行 IP 拦截防放大 |
+| **`R1-MED-01..04`、`R1-LOW-01`（4M + 1L）** | `master/server`、`xdr-agent`、`xdr-appsec-engine`、`xdr-appsec-ffi`、`planes/gateway/guard`、`planes/app/rasp-*` | 细化 `policy-scopes/clear`（禁清 `"fleet"` `400`、活跃冲突 `409`、持久化槽上限）、`commands/query`（释锁序列化、`405`/`404` 路由边界）、`xdr-agent` `session_changed()` 接入 `group` 验签、`client_ip_blocklist` 独立于 `sinks.virtual_patches` 且按 IP 去重，以及全平台环境透传与 MySQL 边界声明 |
+
+### 8.2 Gate R2 双路独立只读代码与测试审计（Scope A 11 项 + Scope B 8 项 — 19/19 闭环）
+
+| 编号与分级 | 权威归属（Canonical Owner） | 代码漏洞机理与对抗回归闭环 |
+| --- | --- | --- |
+| **`R2A-CRIT-01`（CRITICAL）** | `master/server/src/{rollout,state}.rs` | 子 Master 重连补齐与 `MasterRingDispatchPayload` 无条件写 `agent_policy_overrides` 会令旧版子集策略复活并遮蔽紧急高版本全局 `Fleet` 策略；在补齐阶段过滤已被基线取代的旧 `agent_bundles` 并新增版本门控 `set_agent_policy_override_if_not_superseded` |
+| **`R2A-HIGH-01..03`（HIGH × 3）** | `master/server/src/{rollout,state}.rs` | 新增 `is_halted_rollback_active` 防止历史已取代 `Halted` 灰度在重启时回退更新的 `Completed`/`InProgress` 策略并解除永久 `409` 锁死；修正 `rollout_targets_scope` 对自动分环单探针 `clear` 的 `409` 校验；新增持久化单调 `cleared_scopes` 清理墓碑并在子 Master 重连补齐时先重放墓碑再重放策略包，彻底杜绝离线子 Master 复活已清理作用域 |
+| **`R2A-MED-01..05`、`R2A-LOW-01..02`（5M + 2L）** | `master/{server,ctl}`、`planes/network/ndr-sensor` | 拒绝无 `ring_targets` 的 `Fleet + target_group != "*"` 强制端到端 `group:<g>` 绑定；`commands/query` 与单条 `GET` 增设持锁前体积下界预判与释锁后 `BoundedVecWriter`（`16 MiB` 硬上限）防 OOM；全量校验 `ring_targets` ID；NDR `https-json` 重启总是重走 `/v1/xdr/enroll` 同步 `XDR_GROUP`（仅 `404`/`405` 回退缓存并在 `/poll` `404` 时自动重注）；`sanitize_subtree_{group,app_name}` 严格 fail-closed 防通配符剥离别名错配；`xdr-ctl` `trust-rotate`/`root-recover` 校验 `--scope-agent` 并为 `405` 补齐 `Allow: POST` |
+| **`R2B-HIGH-01..02`（HIGH × 2）** | `xdr-appsec-engine`、`xdr-appsec-ffi`、`planes/gateway/guard`、`planes/app/rasp-{go,java}` | 抽离 `Engine::check_entry_patches` 根治 `AuditOnly` IP 阻断短路阻断型虚拟补丁与网关双快照 TOCTOU（单请求单快照 + 双路遥测）；修复 Go/Java 多头 XFF 截断在 `!allowRawTailFallback` 时切裂 IP 中间字节导致绕过与伪造归因 |
+| **`R2B-MED-01..04`、`R2B-LOW-01..02`（4M + 2L）** | `planes/app/rasp-{python,node,go,java}`、`xdr-appsec-engine`、`xdr-appsec-ffi` | 四语言 RASP 单头超长 XFF 先剥离尾随 OWS、拒绝尾逗号截断并输出 `_xdr_xff_truncated_` 哨兵强制 fail-closed 至 `UntrustedClaim`；`sanitize_bounded_text` 剥离全部 Unicode/C1 控制字符并在 `sanitize_extra_attributes` 后二次过滤 `"group"` 防 `\u{0080}group` 泄露 OTLP；补齐拆分原生 IPv6 全空间拦截与 `ExemptionRule.target_prefix` 精确 IP/CIDR/分隔符前缀匹配；修正 Go `Labels{"group":""}` 兜底、合并相邻 CIDR 合成区间标签及 `DedupRing` 规范 IP 桶归一化 |

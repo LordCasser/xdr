@@ -98,6 +98,51 @@ impl SinkKind {
     }
 }
 
+/// Trust level assigned to [`RequestContext::client_ip`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ClientIpTrust {
+    #[default]
+    Untrusted = 0,
+    DirectSocket = 1,
+    TrustedProxy = 2,
+}
+
+impl ClientIpTrust {
+    /// Decodes a wire discriminant into a [`ClientIpTrust`].
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Untrusted),
+            1 => Some(Self::DirectSocket),
+            2 => Some(Self::TrustedProxy),
+            _ => None,
+        }
+    }
+
+    /// Encodes this trust level as its 1-byte wire discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the canonical lowercase snake_case label for telemetry.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Untrusted => "untrusted",
+            Self::DirectSocket => "direct_socket",
+            Self::TrustedProxy => "trusted_proxy",
+        }
+    }
+
+    /// Returns `true` when `client_ip` was authenticated via a direct socket or trusted proxy.
+    #[inline]
+    pub const fn is_trusted(self) -> bool {
+        matches!(self, Self::DirectSocket | Self::TrustedProxy)
+    }
+}
+
 /// Active HTTP/RPC request context propagated across async/thread boundaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestContext {
@@ -105,6 +150,10 @@ pub struct RequestContext {
     pub trace_id: String,
     pub span_id: String,
     pub client_ip: String,
+    #[serde(default)]
+    pub peer_ip: String,
+    #[serde(default)]
+    pub client_ip_trust: ClientIpTrust,
     pub method: String,
     pub path: String,
     pub route: String,
@@ -121,6 +170,7 @@ impl RequestContext {
             || !self.trace_id.is_empty()
             || !self.span_id.is_empty()
             || !self.client_ip.is_empty()
+            || !self.peer_ip.is_empty()
             || !self.method.is_empty()
             || !self.path.is_empty()
             || !self.route.is_empty()

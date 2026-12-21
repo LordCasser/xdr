@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import json
 import urllib.parse
+from collections import deque
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 MAX_PARAM_VALUES = 256
 MAX_PARAM_VALUE_LEN = 8192
 MAX_JSON_DEPTH = 8
 MAX_HEADERS = 64
+MAX_XFF_HEADERS = 16
+MAX_XFF_TOTAL_BYTES = 4096
+XFF_TRUNCATED_SENTINEL = "_xdr_xff_truncated_"
+_XFF_TRUNCATED_SENTINEL_BYTES = XFF_TRUNCATED_SENTINEL.encode("ascii")
+_XFF_TRUNCATED_FALLBACK_BYTES = b"_"
+
+CLIENT_IP_TRUST_UNTRUSTED = 0
+CLIENT_IP_TRUST_DIRECT_SOCKET = 1
+CLIENT_IP_TRUST_TRUSTED_PROXY = 2
 
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
@@ -53,6 +63,132 @@ def parse_traceparent(header_value: str) -> tuple[str, str]:
     return (trace_id.lower(), span_id.lower())
 
 
+def _trim_right_ascii_ows(raw: bytes) -> bytes:
+    """Trims trailing ASCII OWS (`' '`, `'\\t'`) from UTF-8 bytes."""
+    return raw.rstrip(b" \t")
+
+
+def _truncate_xff_bytes(
+    trimmed_right: bytes,
+    max_bytes: int,
+    *,
+    allow_raw_tail_fallback: bool,
+) -> bytes:
+    if max_bytes <= 0 or not trimmed_right:
+        return b""
+    if len(trimmed_right) <= max_bytes:
+        return trimmed_right
+
+    best_start = -1
+    # Trailing comma leaves an empty rightmost hop; fail closed rather than stripping it.
+    if trimmed_right[-1] != 0x2C:  # b','
+        n = len(trimmed_right)
+        first_non_space = n
+        for i in range(n - 1, -1, -1):
+            b = trimmed_right[i]
+            if b == 0x2C:  # b','
+                if first_non_space < n and (n - first_non_space) <= max_bytes:
+                    best_start = first_non_space
+            elif b not in (0x20, 0x09):
+                first_non_space = i
+                if (n - first_non_space) > max_bytes:
+                    break
+
+    if best_start >= 0:
+        return trimmed_right[best_start:]
+
+    if not allow_raw_tail_fallback:
+        return b""
+
+    return (
+        _XFF_TRUNCATED_SENTINEL_BYTES
+        if max_bytes >= len(_XFF_TRUNCATED_SENTINEL_BYTES)
+        else _XFF_TRUNCATED_FALLBACK_BYTES
+    )
+
+
+def _truncate_xff_rightmost_utf8(
+    value: str,
+    max_bytes: int,
+    *,
+    allow_raw_tail_fallback: bool,
+) -> str:
+    """Truncates a single `X-Forwarded-For` value from the LEFT on a comma boundary
+    so rightmost trusted reverse-proxy hops fit within `max_bytes` UTF-8 bytes.
+
+    Fail-closed behavior:
+    - Trims trailing ASCII OWS (`' '`, `'\\t'`) first.
+    - Never strips a trailing comma or slices mid-hop/mid-IP.
+    - When no valid comma-delimited suffix fits: drops older headers (`""`) if
+      `not allow_raw_tail_fallback`, or emits `XFF_TRUNCATED_SENTINEL` (or `"_"`
+      when `max_bytes < 19`) for the rightmost header so `TrustedProxyExtractor`
+      fails closed to `IpTrust::UntrustedClaim`.
+    """
+    if max_bytes <= 0:
+        return ""
+    trimmed_right = _trim_right_ascii_ows(value.encode("utf-8", errors="replace"))
+    out = _truncate_xff_bytes(
+        trimmed_right,
+        max_bytes,
+        allow_raw_tail_fallback=allow_raw_tail_fallback,
+    )
+    return out.decode("utf-8", errors="replace")
+
+
+def retain_request_headers(
+    raw_headers: Iterable[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Caps non-XFF headers at `MAX_HEADERS` while preserving `x-forwarded-for`
+    headers cap-exempt (up to `MAX_XFF_HEADERS` rightmost headers and
+    `MAX_XFF_TOTAL_BYTES` total UTF-8 bytes, truncating from the left on comma
+    boundaries to retain rightmost reverse-proxy hops).
+    """
+    non_xff: list[tuple[int, str, str]] = []
+    xff_candidates: deque[tuple[int, str, str]] = deque(maxlen=MAX_XFF_HEADERS)
+
+    for idx, (name, value) in enumerate(raw_headers):
+        if name.lower() == "x-forwarded-for":
+            xff_candidates.append((idx, name, value))
+        elif len(non_xff) < MAX_HEADERS:
+            non_xff.append((idx, name, value))
+
+    if not xff_candidates:
+        return [(name, value) for _, name, value in non_xff]
+
+    kept_xff_rev: list[tuple[int, str, str]] = []
+    remaining = MAX_XFF_TOTAL_BYTES
+    has_non_empty_retained = False
+    for idx, name, value in reversed(xff_candidates):
+        if remaining <= 0:
+            break
+        trimmed_right = _trim_right_ascii_ows(value.encode("utf-8", errors="replace"))
+        if not trimmed_right:
+            kept_xff_rev.append((idx, name, ""))
+            continue
+        if len(trimmed_right) <= remaining:
+            kept_xff_rev.append(
+                (idx, name, trimmed_right.decode("utf-8", errors="replace"))
+            )
+            remaining -= len(trimmed_right)
+            has_non_empty_retained = True
+        else:
+            truncated = _truncate_xff_bytes(
+                trimmed_right,
+                remaining,
+                allow_raw_tail_fallback=not has_non_empty_retained,
+            )
+            if truncated:
+                kept_xff_rev.append(
+                    (idx, name, truncated.decode("utf-8", errors="replace"))
+                )
+            break
+
+    kept_xff_rev.reverse()
+    combined = non_xff + kept_xff_rev
+    combined.sort(key=lambda item: item[0])
+    return [(name, value) for _, name, value in combined]
+
+
 @dataclass
 class RequestContext:
     """Active HTTP/RPC request context propagated across sync/async boundaries."""
@@ -61,6 +197,8 @@ class RequestContext:
     trace_id: str = ""
     span_id: str = ""
     client_ip: str = ""
+    peer_ip: str = ""
+    client_ip_trust: int = CLIENT_IP_TRUST_UNTRUSTED
     method: str = ""
     path: str = ""
     route: str = ""
@@ -69,6 +207,10 @@ class RequestContext:
     headers: list[tuple[str, str]] = field(default_factory=list)
     param_values: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if self.headers:
+            self.headers = retain_request_headers(self.headers)
+
     def is_present(self) -> bool:
         """Returns True if any request metadata or parameter value is populated."""
         return bool(
@@ -76,6 +218,7 @@ class RequestContext:
             or self.trace_id
             or self.span_id
             or self.client_ip
+            or self.peer_ip
             or self.method
             or self.path
             or self.route

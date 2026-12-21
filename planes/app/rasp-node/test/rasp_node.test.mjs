@@ -2069,3 +2069,480 @@ describe("10. Wave 2-C Security Regressions (REV-H09, REV-H10)", () => {
     }
   });
 });
+
+describe("11. Client IP Blocklist, Cap-Exempt XFF Retention (R1-CRIT-01) & Env Passthrough", () => {
+  function makeMockResponse() {
+    const headers = new Map();
+    let endedBody = "";
+    return {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      setHeader(k, v) {
+        headers.set(String(k).toLowerCase(), String(v));
+      },
+      end(chunk) {
+        if (chunk !== undefined) {
+          endedBody += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        }
+        this.headersSent = true;
+        this.writableEnded = true;
+      },
+      get body() {
+        return endedBody;
+      },
+      headers,
+    };
+  }
+
+  function makePaddedRawHeaders(xffValue) {
+    const rawHeaders = [];
+    for (let i = 0; i < 65; i++) {
+      rawHeaders.push(`X-Dummy-${String(i).padStart(2, "0")}`, `val-${i}`);
+    }
+    rawHeaders.push("X-Forwarded-For", xffValue);
+    return rawHeaders;
+  }
+
+  function makePaddedHeaderObj(xffValue) {
+    const obj = {};
+    for (let i = 0; i < 65; i++) {
+      obj[`x-dummy-${String(i).padStart(2, "0")}`] = `val-${i}`;
+    }
+    obj["x-forwarded-for"] = xffValue;
+    return obj;
+  }
+
+  test("enforces strict IpTrust gate (public direct peer, private unconfigured degradation, 65-header cap-exempt XFF block, observe_only, >4 KiB & >16 XFF rightmost retention)", async () => {
+    const compatPolicy = JSON.stringify({
+      version: 1,
+      mode: "compatible",
+      sinks: { virtual_patches: false },
+      blocked_client_cidrs: ["198.51.100.0/24"],
+    });
+    const obsPolicy = JSON.stringify({
+      version: 1,
+      mode: "observe_only",
+      sinks: { virtual_patches: false },
+      blocked_client_cidrs: ["198.51.100.0/24"],
+    });
+
+    // Unit check: RequestScope.isPresent() includes peerIp.
+    const peerOnlyScope = new RequestScope({ requestId: "tmp", peerIp: "192.0.2.1" });
+    peerOnlyScope.requestId = "";
+    assert.equal(peerOnlyScope.isPresent(), true);
+    const emptyScope = new RequestScope({ requestId: "tmp" });
+    emptyScope.requestId = "";
+    assert.equal(emptyScope.isPresent(), false);
+
+    // 1. Without `trusted_proxies`:
+    //    - public direct peer `192.0.2.1` + forged XFF -> NOT blocked, active health;
+    //    - private peer `10.0.0.5` + forged XFF -> NOT blocked, degradeReason = "untrusted_xff_proxy_unconfigured".
+    const agentNoProxy = new RaspAgent({
+      service_name: "node-ipblock-noproxy",
+      allow_unsigned_local_policy: true,
+      initial_policy_json: compatPolicy,
+    });
+    try {
+      let observedScope = null;
+      const handler = wrapHttpHandler(agentNoProxy, async (_req, res) => {
+        observedScope = getRequestScope();
+        res.statusCode = 200;
+        res.end("ok");
+      });
+
+      const pubRes = makeMockResponse();
+      await handler(
+        {
+          method: "GET",
+          url: "/api/orders",
+          headers: { "x-forwarded-for": "198.51.100.7" },
+          rawHeaders: ["X-Forwarded-For", "198.51.100.7"],
+          socket: { remoteAddress: "192.0.2.1" },
+        },
+        pubRes,
+      );
+      assert.equal(pubRes.statusCode, 200);
+      assert.equal(observedScope.peerIp, "192.0.2.1");
+      assert.equal(observedScope.clientIp, "192.0.2.1");
+      const hPub = agentNoProxy.health();
+      assert.equal(hPub.healthState, "active");
+      assert.equal(hPub.degradeReason, undefined);
+
+      const privRes = makeMockResponse();
+      await handler(
+        {
+          method: "GET",
+          url: "/api/orders",
+          headers: { "x-forwarded-for": "198.51.100.7" },
+          rawHeaders: ["X-Forwarded-For", "198.51.100.7"],
+          socket: { remoteAddress: "10.0.0.5" },
+        },
+        privRes,
+      );
+      assert.equal(privRes.statusCode, 200);
+      assert.equal(observedScope.peerIp, "10.0.0.5");
+      assert.equal(observedScope.clientIp, "10.0.0.5");
+      const hPriv = agentNoProxy.health();
+      assert.equal(hPriv.healthState, "degraded");
+      assert.equal(hPriv.degradeReason, "untrusted_xff_proxy_unconfigured");
+
+      // Pre-verified caller (`clientIpTrust = 2`) emits TAG_CLIENT_IP_TRUST and blocks.
+      const preVerdict = agentNoProxy.checkEntry(
+        new RequestScope({
+          clientIp: "198.51.100.9",
+          peerIp: "10.0.0.5",
+          clientIpTrust: 2,
+          method: "GET",
+          path: "/api/orders",
+        }),
+      );
+      assert.equal(preVerdict.action, VerdictAction.BLOCK_REQUEST);
+      assert.equal(preVerdict.httpStatus, 403);
+    } finally {
+      agentNoProxy.shutdown();
+    }
+
+    // 2. With `trusted_proxies = "192.0.2.0/24,10.0.0.0/8"` AND 65 dummy headers BEFORE
+    //    `X-Forwarded-For: 203.0.113.9, 198.51.100.7, 10.0.0.1` (R1-CRIT-01):
+    //    HTTP 403, OCSF 6003, blocked=true, rule_id="appsec.client_ip_blocked",
+    //    sink_category="client_ip_blocklist".
+    const agentTrusted = new RaspAgent({
+      service_name: "node-ipblock-trusted",
+      trusted_proxies: "192.0.2.0/24,10.0.0.0/8",
+      allow_unsigned_local_policy: true,
+      initial_policy_json: compatPolicy,
+    });
+    try {
+      let handlerCalled = false;
+      const handler = wrapHttpHandler(agentTrusted, async (_req, res) => {
+        handlerCalled = true;
+        res.statusCode = 200;
+        res.end("ok");
+      });
+
+      const xffVal = "203.0.113.9, 198.51.100.7, 10.0.0.1";
+      const blkRes = makeMockResponse();
+      await handler(
+        {
+          method: "GET",
+          url: "/api/orders",
+          headers: makePaddedHeaderObj(xffVal),
+          rawHeaders: makePaddedRawHeaders(xffVal),
+          socket: { remoteAddress: "::ffff:10.0.0.5" },
+        },
+        blkRes,
+      );
+      assert.equal(handlerCalled, false, "blocked client IP must short-circuit before handler");
+      assert.equal(blkRes.statusCode, 403);
+      const blkBody = JSON.parse(blkRes.body);
+      assert.equal(blkBody.rule_id, "appsec.client_ip_blocked");
+
+      const events = agentTrusted.popEvents();
+      assert.equal(events.length, 1);
+      const ev = events[0];
+      assert.equal(ev.class_uid, 6003);
+      assert.equal(ev.blocked, true);
+      assert.equal(ev.xdr_rasp.rule_id, "appsec.client_ip_blocked");
+      assert.equal(ev.xdr_rasp.ioa_id, "IOA-APP-IPBLOCK-001");
+      assert.equal(ev.xdr_rasp.sink_category, "client_ip_blocklist");
+      assert.equal(ev.http_request.client_ip, "198.51.100.7");
+      assert.equal(agentTrusted.health().degradeReason, undefined);
+
+      // Oversized >4 KiB XFF header (left-truncated on comma boundary) preserves rightmost hops & blocks!
+      const hugeXff = "203.0.113.1, ".repeat(400) + "198.51.100.8, 10.0.0.1";
+      const hugeRes = makeMockResponse();
+      await handler(
+        {
+          method: "GET",
+          url: "/api/orders",
+          headers: makePaddedHeaderObj(hugeXff),
+          rawHeaders: makePaddedRawHeaders(hugeXff),
+          socket: { remoteAddress: "10.0.0.5" },
+        },
+        hugeRes,
+      );
+      assert.equal(hugeRes.statusCode, 403);
+
+      // 20 separate X-Forwarded-For headers in rawHeaders: rightmost 16 retained & blocks!
+      const multiRawHeaders = [];
+      for (let i = 0; i < 65; i++) {
+        multiRawHeaders.push(`X-Dummy-${i}`, "v");
+      }
+      for (let i = 0; i < 19; i++) {
+        multiRawHeaders.push("X-Forwarded-For", "203.0.113.1");
+      }
+      multiRawHeaders.push("X-Forwarded-For", "198.51.100.9, 10.0.0.1");
+      const multiRes = makeMockResponse();
+      await handler(
+        {
+          method: "GET",
+          url: "/api/orders",
+          headers: {},
+          rawHeaders: multiRawHeaders,
+          socket: { remoteAddress: "10.0.0.5" },
+        },
+        multiRes,
+      );
+      assert.equal(multiRes.statusCode, 403);
+    } finally {
+      agentTrusted.shutdown();
+    }
+
+    // 2b. Live `node:http` server over real TCP wire with 65 dummy headers + XFF.
+    const agentLive = new RaspAgent({
+      service_name: "node-ipblock-live",
+      trusted_proxies: "127.0.0.0/8,192.0.2.0/24,10.0.0.0/8",
+      allow_unsigned_local_policy: true,
+      initial_policy_json: compatPolicy,
+    });
+    const srv = await startServer(
+      wrapHttpHandler(agentLive, async (_req, res) => {
+        res.statusCode = 200;
+        res.end("ok");
+      }),
+    );
+    try {
+      const wireHeaders = makePaddedHeaderObj("203.0.113.9, 198.51.100.7, 10.0.0.1");
+      const liveRes = await fetch(`${srv.baseUrl}/api/live`, { headers: wireHeaders });
+      assert.equal(liveRes.status, 403);
+      const liveEvents = agentLive.popEvents();
+      assert.equal(liveEvents.length, 1);
+      assert.equal(liveEvents[0].class_uid, 6003);
+      assert.equal(liveEvents[0].blocked, true);
+      assert.equal(liveEvents[0].xdr_rasp.rule_id, "appsec.client_ip_blocked");
+      assert.equal(liveEvents[0].xdr_rasp.sink_category, "client_ip_blocklist");
+      assert.equal(liveEvents[0].http_request.client_ip, "198.51.100.7");
+    } finally {
+      await srv.close();
+      agentLive.shutdown();
+    }
+
+    // 3. `observe_only` allows and emits `would_block` (`blocked = false`, `sink_category = "client_ip_blocklist"`).
+    const agentObs = new RaspAgent({
+      service_name: "node-ipblock-obs",
+      trusted_proxies: "192.0.2.0/24,10.0.0.0/8",
+      allow_unsigned_local_policy: true,
+      initial_policy_json: obsPolicy,
+    });
+    try {
+      let obsHandlerCalled = false;
+      const obsHandler = wrapHttpHandler(agentObs, async (_req, res) => {
+        obsHandlerCalled = true;
+        res.statusCode = 200;
+        res.end("allowed-in-observe");
+      });
+
+      const xffVal = "203.0.113.9, 198.51.100.7, 10.0.0.1";
+      const obsRes = makeMockResponse();
+      await obsHandler(
+        {
+          method: "GET",
+          url: "/api/orders",
+          headers: makePaddedHeaderObj(xffVal),
+          rawHeaders: makePaddedRawHeaders(xffVal),
+          socket: { remoteAddress: "10.0.0.5" },
+        },
+        obsRes,
+      );
+      assert.equal(obsHandlerCalled, true);
+      assert.equal(obsRes.statusCode, 200);
+
+      const obsEvents = agentObs.popEvents();
+      assert.equal(obsEvents.length, 1);
+      const obsEv = obsEvents[0];
+      assert.equal(obsEv.class_uid, 6003);
+      assert.equal(obsEv.blocked, false);
+      assert.equal(obsEv.xdr_rasp.enforcement_action, "would_block");
+      assert.equal(obsEv.xdr_rasp.rule_id, "appsec.client_ip_blocked");
+      assert.equal(obsEv.xdr_rasp.sink_category, "client_ip_blocklist");
+      assert.equal(obsEv.http_request.client_ip, "198.51.100.7");
+    } finally {
+      agentObs.shutdown();
+    }
+  });
+
+  test("register.mjs passes XDR_TRUSTED_PROXIES and raw XDR_GROUP (fail-closed on invalid group, respects case-insensitive GROUP)", () => {
+    const compatPolicy = JSON.stringify({
+      version: 1,
+      mode: "compatible",
+      sinks: { virtual_patches: false },
+      blocked_client_cidrs: ["198.51.100.0/24"],
+    });
+    const probeScript = `
+      import { getGlobalAgent, RequestScope, VerdictAction } from ${JSON.stringify(path.resolve(__dirname, "../src/index.mjs"))};
+      const agent = getGlobalAgent();
+      const headers = [];
+      for (let i = 0; i < 65; i++) headers.push(["x-dummy-" + i, "v"]);
+      headers.push(["x-forwarded-for", "203.0.113.9, 198.51.100.7, 10.0.0.1"]);
+      const v = agent.checkEntry(new RequestScope({
+        peerIp: "10.0.0.5",
+        clientIp: "10.0.0.5",
+        method: "GET",
+        path: "/api/orders",
+        headers,
+      }));
+      console.log(JSON.stringify({ action: v.action, status: v.httpStatus, ruleId: v.ruleId }));
+    `;
+
+    // 1. Valid XDR_TRUSTED_PROXIES + XDR_GROUP works end-to-end.
+    const okRun = spawnSync(
+      process.execPath,
+      ["--import", REGISTER_URL, "--input-type=module", "-e", probeScript],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          XDR_SERVICE_NAME: "node-reg-env-ok",
+          XDR_TRUSTED_PROXIES: "192.0.2.0/24,10.0.0.0/8",
+          XDR_GROUP: "dmz-web",
+          XDR_RASP_CONFIG_JSON: JSON.stringify({
+            allow_unsigned_local_policy: true,
+            initial_policy_json: compatPolicy,
+          }),
+        },
+      },
+    );
+    assert.equal(okRun.status, 0, `register.mjs env run failed: stderr=${okRun.stderr}`);
+    const out = JSON.parse(okRun.stdout.trim().split("\n").pop());
+    assert.equal(out.action, VerdictAction.BLOCK_REQUEST);
+    assert.equal(out.status, 403);
+    assert.equal(out.ruleId, "appsec.client_ip_blocked");
+
+    // 2. Existing case-insensitive "GROUP" in config labels + XDR_GROUP does NOT trigger conflict.
+    const ciRun = spawnSync(
+      process.execPath,
+      ["--import", REGISTER_URL, "--input-type=module", "-e", "console.log('ok')"],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          XDR_SERVICE_NAME: "node-reg-ci-group",
+          XDR_GROUP: "other-group",
+          XDR_RASP_CONFIG_JSON: JSON.stringify({ labels: { GROUP: "custom-group" } }),
+        },
+      },
+    );
+    assert.equal(ciRun.status, 0, `case-insensitive GROUP run failed: stderr=${ciRun.stderr}`);
+
+    // 3. Invalid raw XDR_GROUP (control char / wildcard) MUST NOT be stripped and MUST fail closed!
+    const badRun = spawnSync(
+      process.execPath,
+      ["--import", REGISTER_URL, "--input-type=module", "-e", "console.log('should-not-run')"],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          XDR_SERVICE_NAME: "node-reg-bad-group",
+          XDR_GROUP: "bad*\n",
+        },
+      },
+    );
+    assert.notEqual(badRun.status, 0, "invalid XDR_GROUP must fail closed at startup");
+  });
+
+  test("R2B-HIGH-02 & R2B-MED-01: fail-closed XFF left-truncation drops unaligned older header and emits sentinel for malformed rightmost header", async () => {
+    const { retainRequestHeaders, XFF_TRUNCATED_SENTINEL } = await import("../src/bridge/tlv.mjs");
+
+    // 1. R2B-HIGH-02: newer header consumes 4086 bytes (remaining = 10);
+    //    older header "1.2.3.4, 198.51.100.7" MUST be dropped cleanly (never sliced to "8.51.100.7").
+    const newer4086 = "10.0.0.1," + " ".repeat(4069) + "10.0.0.1";
+    assert.equal(Buffer.byteLength(newer4086, "utf8"), 4086);
+    const retainedMulti = retainRequestHeaders([
+      ["X-Forwarded-For", "1.2.3.4, 198.51.100.7"],
+      ["X-Forwarded-For", newer4086],
+    ]);
+    const retainedMultiVals = retainedMulti
+      .filter((h) => h.key.toLowerCase() === "x-forwarded-for")
+      .map((h) => h.valueBuf.toString("utf8"));
+    assert.deepEqual(retainedMultiVals, [newer4086]);
+    assert.equal(retainedMultiVals.some((v) => v.includes("8.51.100.7")), false);
+
+    // 2. R2B-MED-01: unit checks on trailing-space/trailing-comma and malformed-prefix XFF.
+    const trailingCommaSpaces = "198.51.100.7," + " ".repeat(4096);
+    const retainedTc = retainRequestHeaders([["X-Forwarded-For", trailingCommaSpaces]])
+      .filter((h) => h.key.toLowerCase() === "x-forwarded-for")
+      .map((h) => h.valueBuf.toString("utf8"));
+    assert.deepEqual(retainedTc, ["198.51.100.7,"]);
+
+    const oversizedTrailingComma = "198.18.0.1, ".repeat(500) + "198.51.100.7," + " ".repeat(4096);
+    const retainedOtc = retainRequestHeaders([["X-Forwarded-For", oversizedTrailingComma]])
+      .filter((h) => h.key.toLowerCase() === "x-forwarded-for")
+      .map((h) => h.valueBuf.toString("utf8"));
+    assert.deepEqual(retainedOtc, [XFF_TRUNCATED_SENTINEL]);
+
+    const malformedPrefix = "garbage" + " ".repeat(4085) + "203.0.113.1";
+    const retainedMp = retainRequestHeaders([["X-Forwarded-For", malformedPrefix]])
+      .filter((h) => h.key.toLowerCase() === "x-forwarded-for")
+      .map((h) => h.valueBuf.toString("utf8"));
+    assert.deepEqual(retainedMp, [XFF_TRUNCATED_SENTINEL]);
+
+    // 3. End-to-end TrustedProxyExtractor fail-closed assertions across all adversarial payloads.
+    // Block 10.0.0.0/8, 198.51.100.0/24, and 203.0.113.0/24 so collapsing to DirectSocket,
+    // stripping trailing comma, or fabricating 203.0.113.1 as TrustedProxy would trigger 403!
+    const allBlockedPolicy = JSON.stringify({
+      version: 1,
+      mode: "compatible",
+      sinks: { virtual_patches: false },
+      blocked_client_cidrs: ["10.0.0.0/8", "198.51.100.0/24", "203.0.113.0/24"],
+    });
+
+    for (const [label, badXff] of [
+      ["trailing_comma_spaces", trailingCommaSpaces],
+      ["oversized_trailing_comma", oversizedTrailingComma],
+      ["malformed_prefix_ip", malformedPrefix],
+    ]) {
+      // (a) Unconfigured trusted_proxies on private peer 10.0.0.5 -> ALLOW + untrusted_xff_proxy_unconfigured.
+      const agentUnconf = new RaspAgent({
+        service_name: `node-r2b-noproxy-${label}`,
+        allow_unsigned_local_policy: true,
+        initial_policy_json: allBlockedPolicy,
+      });
+      try {
+        const vUnconf = agentUnconf.checkEntry(
+          new RequestScope({
+            peerIp: "10.0.0.5",
+            method: "GET",
+            path: "/api/orders",
+            headers: [["X-Forwarded-For", badXff]],
+          }),
+        );
+        assert.equal(
+          vUnconf.action,
+          VerdictAction.ALLOW,
+          `${label} without trusted_proxies must fail closed to Untrusted (ALLOW)`,
+        );
+        const h = agentUnconf.health();
+        assert.equal(h.healthState, "degraded", `${label}: ${JSON.stringify(h)}`);
+        assert.equal(h.degradeReason, "untrusted_xff_proxy_unconfigured", `${label}: ${JSON.stringify(h)}`);
+      } finally {
+        agentUnconf.shutdown();
+      }
+
+      // (b) Configured trusted_proxies = 10.0.0.0/8 on trusted peer 10.0.0.5 -> ALLOW (Untrusted).
+      const agentTrusted = new RaspAgent({
+        service_name: `node-r2b-trusted-${label}`,
+        trusted_proxies: "10.0.0.0/8",
+        allow_unsigned_local_policy: true,
+        initial_policy_json: allBlockedPolicy,
+      });
+      try {
+        const vTrusted = agentTrusted.checkEntry(
+          new RequestScope({
+            peerIp: "10.0.0.5",
+            method: "GET",
+            path: "/api/orders",
+            headers: [["X-Forwarded-For", badXff]],
+          }),
+        );
+        assert.equal(
+          vTrusted.action,
+          VerdictAction.ALLOW,
+          `${label} with trusted_proxies must fail closed to Untrusted (ALLOW)`,
+        );
+      } finally {
+        agentTrusted.shutdown();
+      }
+    }
+  });
+});

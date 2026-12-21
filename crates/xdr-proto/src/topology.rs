@@ -60,6 +60,15 @@ pub const COMMUNITY_ID_SEED_ENV: &str = "XDR_COMMUNITY_ID_SEED";
 /// 统一主机名覆写环境变量名（全仓 5 个数据/控制面组件唯一解析源）
 pub const HOSTNAME_ENV: &str = "XDR_HOSTNAME";
 
+/// 统一探针分组标识环境变量名（跨端侧防护面与控制面共享，未设置时由调用方回落至 [`DEFAULT_GROUP`]）
+pub const GROUP_ENV: &str = "XDR_GROUP";
+
+/// 探针未显式配置分组时的默认分组名
+pub const DEFAULT_GROUP: &str = "default";
+
+/// 策略作用域目标名称与分组名称的最大 UTF-8 字节长度
+pub const MAX_SCOPE_TARGET_BYTES: usize = 128;
+
 /// 可信反向代理 CIDR / IP 列表环境变量名（逗号分隔，空或未设置表示零可信代理）
 pub const TRUSTED_PROXIES_ENV: &str = "XDR_TRUSTED_PROXIES";
 
@@ -119,6 +128,68 @@ pub fn resolve_effective_hostname(override_val: Option<&str>) -> String {
         }
     }
     "localhost".to_string()
+}
+
+fn is_forbidden_scope_target_char(c: char) -> bool {
+    c == '*'
+        || c == ':'
+        || c.is_ascii_control()
+        || crate::otlp::is_forbidden_key_char(c)
+        || c == '\u{061C}'
+}
+
+/// Fail-closed 校验策略作用域目标名或探针分组名（如 `agent_id`、`service_name`、`group`）：
+/// - 拒绝空串、首尾空白（不做静默修剪）及 UTF-8 长度超过 [`MAX_SCOPE_TARGET_BYTES`]（128 字节）；
+/// - 拒绝保留关键字 `"fleet"`（防止与全局作用域混淆）；
+/// - 拒绝通配符 `'*'`、分隔符 `':'`、ASCII/Unicode 控制字符、Unicode 空白及零宽/双向格式控制字符；
+/// - 允许 `'/'` 以支持 Kubernetes/微服务命名（如 `"crm/espocrm"`）。
+pub fn parse_scope_target_name(label: &str, raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err(format!("{label} 不能为空"));
+    }
+    if raw != raw.trim() {
+        return Err(format!("{label} 不得包含首尾空白：{raw:?}"));
+    }
+    if raw.len() > MAX_SCOPE_TARGET_BYTES {
+        return Err(format!(
+            "{label} 长度 {} 字节超过上限 {MAX_SCOPE_TARGET_BYTES} 字节",
+            raw.len()
+        ));
+    }
+    if raw == "fleet" {
+        return Err(format!("{label} 不得使用保留关键字 \"fleet\""));
+    }
+    if raw.chars().any(is_forbidden_scope_target_char) {
+        return Err(format!(
+            "{label} 包含非法字符（禁止 '*'、':'、空白、控制、零宽或双向格式字符）：{raw:?}"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+/// Fail-closed 校验探针分组名（供 `XDR_GROUP`、`labels["group"]` 与控制面注册共享，不做静默修剪）。
+pub fn parse_group_name(raw: &str) -> Result<String, String> {
+    parse_scope_target_name(GROUP_ENV, raw)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_group_env_result(
+    res: Result<String, std::env::VarError>,
+) -> Result<Option<String>, String> {
+    match res {
+        Ok(val) if val.is_empty() => Ok(None),
+        Ok(val) => parse_group_name(&val).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{GROUP_ENV} 包含非法非 UTF-8 字符")),
+    }
+}
+
+/// 从环境变量 `XDR_GROUP` 严格读取可选分组名：
+/// - 未设置或空字符串 `""` 返回 `Ok(None)`；
+/// - 任意非空值（含纯空白、换行、通配符、保留字 `"fleet"`、控制/零宽/双向字符或非 UTF-8）均 fail-closed 返回错误。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn group_from_env() -> Result<Option<String>, String> {
+    parse_group_env_result(std::env::var(GROUP_ENV))
 }
 
 /// 客户端 IP 提取结果的信任等级（反 `X-Forwarded-For` 投毒契约）。
@@ -1137,5 +1208,143 @@ mod tests {
         assert!(long_claim.len() <= MAX_XFF_CLAIM_BYTES);
         assert!(!long_claim.chars().any(|c| c.is_ascii_control()));
         assert!(long_claim.starts_with("1.2.3.4, "));
+    }
+
+    #[test]
+    fn parses_scope_target_names_and_group_names_fail_closed() {
+        assert_eq!(GROUP_ENV, "XDR_GROUP");
+        assert_eq!(DEFAULT_GROUP, "default");
+        assert_eq!(MAX_SCOPE_TARGET_BYTES, 128);
+
+        // Valid names including '/' for K8s/service identifiers and exact 128-byte boundary
+        let exact_128 = "a".repeat(MAX_SCOPE_TARGET_BYTES);
+        let cjk_126 = "组".repeat(42);
+        for ok in [
+            "default",
+            "dmz-web",
+            "prod-db",
+            "prod_db.01",
+            "crm/espocrm",
+            "ns-prod/payments/api-v2",
+            "agent-550e8400-e29b-41d4-a716-446655440000",
+            "Fleet",
+            "fleet-01",
+            exact_128.as_str(),
+            cjk_126.as_str(),
+        ] {
+            assert_eq!(
+                parse_scope_target_name("test", ok).unwrap(),
+                ok,
+                "expected valid scope target: {ok:?}"
+            );
+            assert_eq!(
+                parse_group_name(ok).unwrap(),
+                ok,
+                "expected valid group name: {ok:?}"
+            );
+        }
+
+        // Rejected empty, untrimmed, reserved "fleet", wildcards, colons, >128B, ASCII/Unicode controls & BiDi/zero-width
+        let over_128_ascii = "a".repeat(MAX_SCOPE_TARGET_BYTES + 1);
+        let over_128_cjk = "组".repeat(43); // 129 bytes
+        for bad in [
+            "",
+            " ",
+            "   ",
+            " dmz-web",
+            "dmz-web ",
+            " dmz-web ",
+            "dmz-web\n",
+            "dmz-web\r\n",
+            "\tdmz-web",
+            "dmz web",
+            "dmz\tweb",
+            "dmz\nweb",
+            "dmz\u{00A0}web", // NBSP
+            "dmz\u{3000}web", // ideographic space
+            "dmz\u{2028}web", // line separator
+            "dmz\u{2029}web", // paragraph separator
+            "fleet",          // exact reserved keyword
+            "*",
+            "prod*",
+            "*prod",
+            "prod*\n",
+            "a:b",
+            ":abc",
+            "group:dmz-web",
+            "a\x00b",
+            "a\x07b",
+            "a\x1fb",
+            "a\x7fb",
+            "a\u{0085}b", // C1 NEL
+            "a\u{009F}b", // C1 APC
+            "a\u{200B}b", // ZWSP
+            "a\u{200C}b", // ZWNJ
+            "a\u{200D}b", // ZWJ
+            "a\u{200E}b", // LRM
+            "a\u{200F}b", // RLM
+            "a\u{202A}b", // LRE
+            "a\u{202B}b", // RLE
+            "a\u{202C}b", // PDF
+            "a\u{202D}b", // LRO
+            "a\u{202E}b", // RLO
+            "a\u{2060}b", // WJ
+            "a\u{2066}b", // LRI
+            "a\u{2067}b", // RLI
+            "a\u{2068}b", // FSI
+            "a\u{2069}b", // PDI
+            "a\u{206F}b", // nominal digit shapes
+            "a\u{FEFF}b", // BOM
+            "a\u{061C}b", // Arabic Letter Mark
+            over_128_ascii.as_str(),
+            over_128_cjk.as_str(),
+        ] {
+            assert!(
+                parse_scope_target_name("test", bad).is_err(),
+                "expected parse_scope_target_name to reject {bad:?}"
+            );
+            assert!(
+                parse_group_name(bad).is_err(),
+                "expected parse_group_name to reject {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn group_from_env_result_returns_none_only_for_unset_or_empty_and_fails_closed_otherwise() {
+        use std::env::VarError;
+        use std::ffi::OsString;
+
+        assert_eq!(parse_group_env_result(Err(VarError::NotPresent)), Ok(None));
+        assert_eq!(parse_group_env_result(Ok(String::new())), Ok(None));
+        assert_eq!(
+            parse_group_env_result(Ok("dmz-web".to_string())),
+            Ok(Some("dmz-web".to_string()))
+        );
+        assert_eq!(
+            parse_group_env_result(Ok("crm/espocrm".to_string())),
+            Ok(Some("crm/espocrm".to_string()))
+        );
+
+        // Whitespace-only, trailing newline, wildcard, reserved "fleet", non-UTF8 MUST fail closed
+        for bad in [
+            " ",
+            "   ",
+            "\n",
+            "prod\n",
+            "prod*",
+            "prod*\n",
+            " dmz-web ",
+            "fleet",
+            "group:dmz",
+            "dmz\u{202E}web",
+        ] {
+            assert!(
+                parse_group_env_result(Ok(bad.to_string())).is_err(),
+                "expected group env fail-closed error for {bad:?}"
+            );
+        }
+        assert!(parse_group_env_result(Err(VarError::NotUnicode(OsString::from("bad")))).is_err());
     }
 }

@@ -5,9 +5,9 @@ use serde::Serialize;
 use crate::{
     CommandSignRequest, DEFAULT_ROOT_RECOVERY_TTL_SECS, DEFAULT_ROTATE_TTL_SECS, KeyRole,
     KeygenRequest, PolicyKind, PolicySignRequest, PolicyVerifyRequest, RootCosignRequest,
-    RootInitRequest, RootRecoverRequest, SCOPE_GROUP_UNSUPPORTED_ERR, TrustRotateRequest,
-    command_sign, keygen, parse_trust_role, policy_sign, policy_verify, root_cosign, root_init,
-    root_recover, trust_rotate,
+    RootInitRequest, RootRecoverRequest, TrustRotateRequest, command_sign, keygen,
+    parse_trust_role, policy_sign, policy_verify, root_cosign, root_init, root_recover,
+    trust_rotate,
 };
 
 /// Returns top-level usage text for `xdr-ctl`.
@@ -280,6 +280,8 @@ fn run_policy_sign(args: &[String]) -> Result<String, String> {
     let mut version: Option<u64> = None;
     let mut epoch: Option<u64> = None;
     let mut key: Option<PathBuf> = None;
+    let mut scope_service: Option<String> = None;
+    let mut scope_group: Option<String> = None;
     let mut scope_agent: Option<String> = None;
     let mut protected_exes: Vec<String> = Vec::new();
     let mut out: Option<PathBuf> = None;
@@ -289,7 +291,7 @@ fn run_policy_sign(args: &[String]) -> Result<String, String> {
         match flag {
             "-h" | "--help" => {
                 return Ok(
-                    "USAGE: xdr-ctl policy-sign --kind <lsm|app|network> --input <policy.json> --version <u64> --epoch <u64> --key <priv> [--scope-agent <id>] [--protected-exe <path>...] --out <bundle.dsse.json>\n\nScope defaults to \"fleet\" (carry ring/group targeting in Master rollout metadata) or an exact --scope-agent <id>."
+                    "USAGE: xdr-ctl policy-sign --kind <lsm|app|network> --input <policy.json> --version <u64> --epoch <u64> --key <priv> [--scope-service <service_name> | --scope-group <group_name> | --scope-agent <id>] [--protected-exe <path>...] --out <bundle.dsse.json>\n\nScope defaults to \"fleet\". --scope-service (--kind app only), --scope-group, and --scope-agent are mutually exclusive."
                         .to_string(),
                 );
             }
@@ -313,8 +315,13 @@ fn run_policy_sign(args: &[String]) -> Result<String, String> {
                 let v = cur.take_value(flag, inline)?;
                 set_once(&mut key, flag, PathBuf::from(v))?;
             }
+            "--scope-service" => {
+                let v = cur.take_value(flag, inline)?;
+                set_once(&mut scope_service, flag, v.to_string())?;
+            }
             "--scope-group" => {
-                return Err(SCOPE_GROUP_UNSUPPORTED_ERR.to_string());
+                let v = cur.take_value(flag, inline)?;
+                set_once(&mut scope_group, flag, v.to_string())?;
             }
             "--scope-agent" => {
                 let v = cur.take_value(flag, inline)?;
@@ -338,7 +345,8 @@ fn run_policy_sign(args: &[String]) -> Result<String, String> {
         version: version.ok_or_else(|| "policy-sign requires --version <u64>".to_string())?,
         epoch: epoch.ok_or_else(|| "policy-sign requires --epoch <u64>".to_string())?,
         key: key.ok_or_else(|| "policy-sign requires --key <priv>".to_string())?,
-        scope_group: None,
+        scope_service,
+        scope_group,
         scope_agent,
         protected_exes,
         out: out.ok_or_else(|| "policy-sign requires --out <bundle.dsse.json>".to_string())?,

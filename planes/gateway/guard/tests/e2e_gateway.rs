@@ -3431,3 +3431,1198 @@ async fn r2_med_02_fastcgi_oversize_stdin_with_missing_or_malformed_params_omits
     let _ = shut2_tx.send(true);
     let _ = srv2.await;
 }
+
+fn sign_scoped_app_policy_with_blocked_cidrs(
+    sk: &SigningKey,
+    scope: &str,
+    version: u64,
+    mode: AppProtectionMode,
+    blocked_cidrs: &[&str],
+) -> String {
+    let raw_policy = serde_json::json!({
+        "version": version,
+        "mode": mode.as_str(),
+        "blocked_client_cidrs": blocked_cidrs,
+        "sinks": {
+            "sql": true,
+            "command": true,
+            "file_path": true,
+            "ssrf": true,
+            "virtual_patches": true
+        },
+        "virtual_patches": [
+            {
+                "id": "vp-vpatch-test",
+                "ioa_id": "IOA-APP-VPATCH-TEST",
+                "enabled": true,
+                "targets": ["path", "query", "header", "param"],
+                "literals": ["__xdr_vpatch_test__"],
+                "block_in_compatible": true,
+                "http_status": 403
+            }
+        ]
+    })
+    .to_string();
+
+    let bundle = PolicyBundlePayload {
+        scope: scope.to_string(),
+        policy_kind: POLICY_KIND_APP.to_string(),
+        policy_version: version,
+        key_epoch: 1,
+        raw_policy,
+    };
+    let env = seal_policy_bundle(&bundle, sk).unwrap();
+    DsseDoc::from_pb(&env).to_json_string().unwrap()
+}
+
+fn build_test_runtime_with_blocked_cidrs(
+    runtime_kind: &str,
+    mode: AppProtectionMode,
+    blocked_cidrs: &[&str],
+) -> (Arc<RaspRuntime>, SigningKey) {
+    let (sk, trust_json) = test_trust_and_key();
+    let rt = RaspRuntime::new(RaspConfig {
+        agent_id: "gw-test-agent".to_string(),
+        service_name: "retail/catalog".to_string(),
+        service_version: "0.1.0".to_string(),
+        runtime_kind: runtime_kind.to_string(),
+        hostname: "gw-node-1".to_string(),
+        control_mode: "static".to_string(),
+        data_sink: "none".to_string(),
+        trust_state_json: trust_json,
+        ..Default::default()
+    })
+    .unwrap();
+    let pol = sign_scoped_app_policy_with_blocked_cidrs(&sk, "fleet", 10, mode, blocked_cidrs);
+    rt.apply_policy_dsse(&pol, None).unwrap();
+    (rt, sk)
+}
+
+async fn spawn_mock_fastcgi_upstream() -> (String, Arc<AtomicUsize>) {
+    let up_req_count = Arc::new(AtomicUsize::new(0));
+    let up_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_ln.local_addr().unwrap().to_string();
+    let cnt_c = Arc::clone(&up_req_count);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut c, _)) = up_ln.accept().await else {
+                return;
+            };
+            let cnt = Arc::clone(&cnt_c);
+            tokio::spawn(async move {
+                let mut req_id = 1u16;
+                let mut stdin_len = 0usize;
+                while let Ok(Some(rec)) = read_fcgi_record_opt(&mut c, Duration::from_secs(3)).await
+                {
+                    if rec.req_id != 0 {
+                        req_id = rec.req_id;
+                    }
+                    if rec.rec_type == FCGI_STDIN {
+                        if rec.content.is_empty() {
+                            break;
+                        }
+                        stdin_len += rec.content.len();
+                    }
+                }
+                let n = cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                let resp = format!(
+                    "Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfcgi-ok-{n}-stdin-{stdin_len}"
+                );
+                let _ = write_fcgi_record(
+                    &mut c,
+                    FCGI_STDOUT,
+                    req_id,
+                    resp.as_bytes(),
+                    Duration::from_secs(3),
+                )
+                .await;
+                let _ = write_fcgi_record(&mut c, FCGI_STDOUT, req_id, &[], Duration::from_secs(3))
+                    .await;
+                let _ = write_fcgi_record(
+                    &mut c,
+                    FCGI_END_REQUEST,
+                    req_id,
+                    &[0u8; 8],
+                    Duration::from_secs(3),
+                )
+                .await;
+            });
+        }
+    });
+
+    (up_addr, up_req_count)
+}
+
+#[tokio::test]
+async fn http_client_ip_blocklist_pre_body_trusted_proxy_observe_only_untrusted_xff_and_direct_socket()
+ {
+    // Case A: TrustedProxy hitting blocked_client_cidrs -> 403 BEFORE reading oversize body
+    // (413 does NOT fire, 100 Continue is NOT sent), OCSF 6003, client_ip dedup_key!
+    {
+        let (up_addr, captured) = spawn_mock_http_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-http",
+            AppProtectionMode::Compatible,
+            &["198.51.100.0/24"],
+        );
+        let mut cfg = GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", &up_addr);
+        cfg.max_inspect_body_bytes = 256;
+        cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+        cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_http_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let big_body = "A".repeat(4096);
+        let oversize_blocked_req = format!(
+            "POST /upload HTTP/1.1\r\n\
+             Host: shop.local\r\n\
+             X-Forwarded-For: 198.51.100.77, 10.0.0.9\r\n\
+             Expect: 100-continue\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {big_body}",
+            big_body.len()
+        );
+        let resp = send_raw_http(&gw_addr, oversize_blocked_req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "pre-body 403 must win before 413/100-continue: {resp}"
+        );
+        assert!(
+            !resp.contains("100 Continue"),
+            "must NOT send 100 Continue to blocked client IP: {resp}"
+        );
+        assert!(
+            resp.contains("request blocked by XDR client IP policy")
+                && resp.contains("appsec.client_ip_blocked"),
+            "unexpected 403 body: {resp}"
+        );
+
+        // Same blocked IP hitting a DIFFERENT route deduplicates via `dedup_key = client_ip`.
+        let r_same_ip = send_raw_http(
+            &gw_addr,
+            b"GET /another-route HTTP/1.1\r\nHost: shop.local\r\nX-Forwarded-For: 198.51.100.77, 10.0.0.9\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_same_ip.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // Different blocked IP hitting the same route MUST NOT fold into 198.51.100.77.
+        let r_other_ip = send_raw_http(
+            &gw_addr,
+            b"GET /another-route HTTP/1.1\r\nHost: shop.local\r\nX-Forwarded-For: 198.51.100.88, 10.0.0.9\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_other_ip.starts_with("HTTP/1.1 403 Forbidden"));
+
+        // Non-blocked TrustedProxy client succeeds.
+        let r_ok = send_raw_http(
+            &gw_addr,
+            b"GET /ok HTTP/1.1\r\nHost: shop.local\r\nX-Forwarded-For: 203.0.113.10, 10.0.0.9\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200 OK"), "r_ok={r_ok}");
+        assert_eq!(captured.lock().await.len(), 1);
+        assert_eq!(captured.lock().await[0].path, "/ok");
+
+        let events_jsonl = rt.pop_events_jsonl(16);
+        let events: Vec<serde_json::Value> = events_jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ip_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|ev| ev["xdr"]["attributes"]["sink_category"] == "client_ip_blocklist")
+            .collect();
+        assert_eq!(
+            ip_events.len(),
+            2,
+            "expected exactly 2 client_ip_blocklist events (dedup by client_ip across routes, distinct per IP): {events_jsonl}"
+        );
+        let ev1 = ip_events[0];
+        assert_eq!(ev1["class_uid"], 6003);
+        assert_eq!(ev1["blocked"], true);
+        assert_eq!(ev1["status"], "blocked");
+        assert_eq!(
+            ev1["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+        assert_eq!(
+            ev1["xdr"]["attributes"]["sink_category"],
+            "client_ip_blocklist"
+        );
+        assert_eq!(ev1["xdr_gateway"]["sink_category"], "client_ip_blocklist");
+        assert_eq!(
+            ev1["xdr"]["attributes"]["enforcement_action"],
+            "block_request"
+        );
+        assert_eq!(ev1["xdr"]["attributes"]["client.address"], "198.51.100.77");
+        assert_eq!(
+            ev1["xdr"]["attributes"]["xdr.ext.ip_trust"],
+            "trusted_proxy"
+        );
+        assert_eq!(ev1["xdr"]["attributes"]["http.request.method"], "POST");
+        assert_eq!(ev1["xdr"]["attributes"]["url.path"], "/upload");
+        assert_eq!(
+            ip_events[1]["xdr"]["attributes"]["client.address"],
+            "198.51.100.88"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+
+    // Case B: ObserveOnly mode -> 200 OK, OCSF 6003 would_block client_ip_blocklist,
+    // AND virtual patch on the same request is still audited with ZERO duplicate IP block events!
+    {
+        let (up_addr, captured) = spawn_mock_http_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-http",
+            AppProtectionMode::ObserveOnly,
+            &["198.51.100.0/24"],
+        );
+        let mut cfg = GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", &up_addr);
+        cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+        cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_http_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let vp_body = r#"{"cmd":"__xdr_vpatch_test__"}"#;
+        let req = format!(
+            "POST /api/run HTTP/1.1\r\n\
+             Host: shop.local\r\n\
+             X-Forwarded-For: 198.51.100.55, 10.0.0.9\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {vp_body}",
+            vp_body.len()
+        );
+        let resp = send_raw_http(&gw_addr, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "ObserveOnly must forward: {resp}"
+        );
+        assert_eq!(captured.lock().await.len(), 1);
+
+        let events_jsonl = rt.pop_events_jsonl(16);
+        let events: Vec<serde_json::Value> = events_jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ip_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|ev| ev["xdr"]["attributes"]["sink_category"] == "client_ip_blocklist")
+            .collect();
+        assert_eq!(
+            ip_events.len(),
+            1,
+            "ObserveOnly MUST emit exactly 1 client_ip_blocklist event (zero duplicates): {events_jsonl}"
+        );
+        let ip_ev = ip_events[0];
+        assert_eq!(ip_ev["class_uid"], 6003);
+        assert_eq!(ip_ev["blocked"], false);
+        assert_eq!(ip_ev["status"], "audited");
+        assert_eq!(
+            ip_ev["xdr"]["attributes"]["enforcement_action"],
+            "would_block"
+        );
+        assert_eq!(
+            ip_ev["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+        assert_eq!(ip_ev["xdr_gateway"]["sink_category"], "client_ip_blocklist");
+        assert_eq!(
+            ip_ev["xdr"]["attributes"]["client.address"],
+            "198.51.100.55"
+        );
+
+        let vp_ev = events
+            .iter()
+            .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "virtual_patch")
+            .expect("ObserveOnly must still evaluate virtual_patch on same request");
+        assert_eq!(vp_ev["class_uid"], 6003);
+        assert_eq!(vp_ev["blocked"], false);
+        assert_eq!(
+            vp_ev["xdr"]["attributes"]["enforcement_action"],
+            "would_block"
+        );
+        assert_eq!(vp_ev["xdr"]["attributes"]["rule_id"], "vp-vpatch-test");
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+
+    // Case C: Untrusted private proxy (XDR_TRUSTED_PROXIES unset) with forged X-Forwarded-For
+    // -> NEVER blocked (200 OK), degradeReason = "untrusted_xff_proxy_unconfigured"!
+    {
+        let (up_addr, captured) = spawn_mock_http_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-http",
+            AppProtectionMode::Enforcing,
+            &["198.51.100.0/24", "127.0.0.1/32"],
+        );
+        let cfg = GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", &up_addr);
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_http_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let resp = send_raw_http(
+            &gw_addr,
+            b"GET /health HTTP/1.1\r\nHost: shop.local\r\nX-Forwarded-For: 198.51.100.99\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "untrusted XFF MUST NEVER trigger client IP block: {resp}"
+        );
+        assert_eq!(captured.lock().await.len(), 1);
+        let health: serde_json::Value = serde_json::from_str(&rt.health_json()).unwrap();
+        assert_eq!(health["healthState"], "degraded");
+        assert_eq!(health["degradeReason"], "untrusted_xff_proxy_unconfigured");
+        assert!(rt.pop_events_jsonl(8).is_empty());
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+
+    // Case D: DirectSocket hitting blocked_client_cidrs -> pre-body 403 Forbidden!
+    {
+        let (up_addr, captured) = spawn_mock_http_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-http",
+            AppProtectionMode::Compatible,
+            &["127.0.0.1/32"],
+        );
+        let mut cfg = GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", &up_addr);
+        cfg.max_inspect_body_bytes = 256;
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_http_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let big_body = "D".repeat(4096);
+        let req = format!(
+            "POST /direct HTTP/1.1\r\nHost: shop.local\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big_body}",
+            big_body.len()
+        );
+        let resp = send_raw_http(&gw_addr, req.as_bytes()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "DirectSocket blocked CIDR must return pre-body 403: {resp}"
+        );
+        assert!(captured.lock().await.is_empty());
+
+        let ev_jsonl = rt.pop_events_jsonl(8);
+        let ev: serde_json::Value = serde_json::from_str(ev_jsonl.lines().next().unwrap()).unwrap();
+        assert_eq!(ev["class_uid"], 6003);
+        assert_eq!(ev["blocked"], true);
+        assert_eq!(
+            ev["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+        assert_eq!(
+            ev["xdr"]["attributes"]["sink_category"],
+            "client_ip_blocklist"
+        );
+        assert_eq!(ev["xdr"]["attributes"]["xdr.ext.ip_trust"], "direct_socket");
+        assert_eq!(ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+}
+
+#[tokio::test]
+async fn fastcgi_client_ip_blocklist_pre_body_trusted_proxy_observe_only_untrusted_xff_and_direct_socket()
+ {
+    // Case A: TrustedProxy (2-hop) hitting blocked_client_cidrs -> inline 403 BEFORE buffering
+    // oversize FCGI_STDIN (413 does NOT fire!), socket closes cleanly, dedup_key = client_ip.
+    {
+        let (up_addr, up_hits) = spawn_mock_fastcgi_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-fastcgi",
+            AppProtectionMode::Compatible,
+            &["198.51.100.0/24"],
+        );
+        let mut cfg = GuardConfig::standalone(GuardMode::FastCgi, "127.0.0.1:0", &up_addr);
+        cfg.max_inspect_body_bytes = 256;
+        cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+        cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_fastcgi_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        // 1. Oversize FCGI_STDIN pipelined behind FCGI_PARAMS([]) -> 403 wins pre-body!
+        {
+            let mut conn = TcpStream::connect(&gw_addr).await.unwrap();
+            write_fcgi_record(
+                &mut conn,
+                FCGI_BEGIN_REQUEST,
+                1,
+                &[0, 1, FCGI_KEEP_CONN, 0, 0, 0, 0, 0],
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            let mut p = Vec::new();
+            encode_fcgi_kv(&mut p, "REQUEST_METHOD", "POST");
+            encode_fcgi_kv(&mut p, "REQUEST_URI", "/upload.php");
+            encode_fcgi_kv(&mut p, "REMOTE_ADDR", "10.0.0.5");
+            encode_fcgi_kv(&mut p, "HTTP_X_FORWARDED_FOR", "198.51.100.77, 10.0.0.9");
+            write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &p, Duration::from_secs(3))
+                .await
+                .unwrap();
+            write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &[], Duration::from_secs(3))
+                .await
+                .unwrap();
+            write_fcgi_record(
+                &mut conn,
+                FCGI_STDIN,
+                1,
+                &vec![b'A'; 4096],
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            write_fcgi_record(&mut conn, FCGI_STDIN, 1, &[], Duration::from_secs(3))
+                .await
+                .unwrap();
+            let (out, st) = read_fcgi_response_stdout(&mut conn, 1).await;
+            assert_eq!(st, FCGI_REQUEST_COMPLETE);
+            assert!(
+                out.contains("Status: 403 Forbidden"),
+                "FastCGI pre-body 403 must win over 413: {out}"
+            );
+            assert!(
+                out.contains("request blocked by XDR client IP policy")
+                    && out.contains("appsec.client_ip_blocked"),
+                "out={out}"
+            );
+            assert!(
+                read_fcgi_record_opt(&mut conn, Duration::from_secs(2))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "socket must close cleanly after pre-body FastCGI 403"
+            );
+        }
+
+        // 2. Same IP on different route -> deduplicated; second blocked IP -> distinct event.
+        for (xff, uri) in [
+            ("198.51.100.77, 10.0.0.9", "/other.php"),
+            ("198.51.100.88, 10.0.0.9", "/other.php"),
+        ] {
+            let mut conn = TcpStream::connect(&gw_addr).await.unwrap();
+            write_fcgi_record(
+                &mut conn,
+                FCGI_BEGIN_REQUEST,
+                1,
+                &[0, 1, 0, 0, 0, 0, 0, 0],
+                Duration::from_secs(3),
+            )
+            .await
+            .unwrap();
+            let mut p = Vec::new();
+            encode_fcgi_kv(&mut p, "REQUEST_METHOD", "GET");
+            encode_fcgi_kv(&mut p, "REQUEST_URI", uri);
+            encode_fcgi_kv(&mut p, "REMOTE_ADDR", "10.0.0.5");
+            encode_fcgi_kv(&mut p, "HTTP_X_FORWARDED_FOR", xff);
+            write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &p, Duration::from_secs(3))
+                .await
+                .unwrap();
+            write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &[], Duration::from_secs(3))
+                .await
+                .unwrap();
+            let (out, st) = read_fcgi_response_stdout(&mut conn, 1).await;
+            assert_eq!(st, FCGI_REQUEST_COMPLETE);
+            assert!(out.contains("Status: 403 Forbidden"), "out={out}");
+        }
+        assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+
+        let events_jsonl = rt.pop_events_jsonl(16);
+        let events: Vec<serde_json::Value> = events_jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ip_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|ev| ev["xdr"]["attributes"]["sink_category"] == "client_ip_blocklist")
+            .collect();
+        assert_eq!(
+            ip_events.len(),
+            2,
+            "expected exactly 2 FastCGI client_ip_blocklist events: {events_jsonl}"
+        );
+        let ev1 = ip_events[0];
+        assert_eq!(ev1["class_uid"], 6003);
+        assert_eq!(ev1["blocked"], true);
+        assert_eq!(
+            ev1["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+        assert_eq!(
+            ev1["xdr"]["attributes"]["sink_category"],
+            "client_ip_blocklist"
+        );
+        assert_eq!(ev1["xdr_gateway"]["sink_category"], "client_ip_blocklist");
+        assert_eq!(ev1["xdr"]["attributes"]["client.address"], "198.51.100.77");
+        assert_eq!(
+            ev1["xdr"]["attributes"]["xdr.ext.ip_trust"],
+            "trusted_proxy"
+        );
+        assert_eq!(ev1["xdr"]["attributes"]["http.request.method"], "POST");
+        assert_eq!(ev1["xdr"]["attributes"]["url.path"], "/upload.php");
+        assert_eq!(
+            ip_events[1]["xdr"]["attributes"]["client.address"],
+            "198.51.100.88"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+
+    // Case B: ObserveOnly -> 200 OK, OCSF 6003 would_block client_ip_blocklist + virtual_patch,
+    // ZERO duplicate IP block events!
+    {
+        let (up_addr, up_hits) = spawn_mock_fastcgi_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-fastcgi",
+            AppProtectionMode::ObserveOnly,
+            &["198.51.100.0/24"],
+        );
+        let mut cfg = GuardConfig::standalone(GuardMode::FastCgi, "127.0.0.1:0", &up_addr);
+        cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+        cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_fastcgi_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let mut conn = TcpStream::connect(&gw_addr).await.unwrap();
+        write_fcgi_record(
+            &mut conn,
+            FCGI_BEGIN_REQUEST,
+            1,
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut p = Vec::new();
+        encode_fcgi_kv(&mut p, "REQUEST_METHOD", "POST");
+        encode_fcgi_kv(&mut p, "REQUEST_URI", "/api/run.php");
+        encode_fcgi_kv(&mut p, "CONTENT_TYPE", "application/json");
+        encode_fcgi_kv(&mut p, "REMOTE_ADDR", "10.0.0.5");
+        encode_fcgi_kv(&mut p, "HTTP_X_FORWARDED_FOR", "198.51.100.55, 10.0.0.9");
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &p, Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &[], Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(
+            &mut conn,
+            FCGI_STDIN,
+            1,
+            br#"{"cmd":"__xdr_vpatch_test__"}"#,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        write_fcgi_record(&mut conn, FCGI_STDIN, 1, &[], Duration::from_secs(3))
+            .await
+            .unwrap();
+        let (out, st) = read_fcgi_response_stdout(&mut conn, 1).await;
+        assert_eq!(st, FCGI_REQUEST_COMPLETE);
+        assert!(out.contains("Status: 200 OK"), "ObserveOnly out={out}");
+        assert_eq!(up_hits.load(Ordering::Relaxed), 1);
+
+        let events_jsonl = rt.pop_events_jsonl(16);
+        let events: Vec<serde_json::Value> = events_jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ip_events: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|ev| ev["xdr"]["attributes"]["sink_category"] == "client_ip_blocklist")
+            .collect();
+        assert_eq!(
+            ip_events.len(),
+            1,
+            "FastCGI ObserveOnly MUST emit exactly 1 client_ip_blocklist event: {events_jsonl}"
+        );
+        assert_eq!(ip_events[0]["class_uid"], 6003);
+        assert_eq!(ip_events[0]["blocked"], false);
+        assert_eq!(
+            ip_events[0]["xdr"]["attributes"]["enforcement_action"],
+            "would_block"
+        );
+        assert_eq!(
+            ip_events[0]["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+
+        let vp_ev = events
+            .iter()
+            .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "virtual_patch")
+            .expect("FastCGI ObserveOnly must still audit virtual_patch on same request");
+        assert_eq!(vp_ev["class_uid"], 6003);
+        assert_eq!(vp_ev["blocked"], false);
+        assert_eq!(
+            vp_ev["xdr"]["attributes"]["enforcement_action"],
+            "would_block"
+        );
+        assert_eq!(vp_ev["xdr"]["attributes"]["rule_id"], "vp-vpatch-test");
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+
+    // Case C: Untrusted private proxy (trusted_proxies empty) with forged X-Forwarded-For
+    // -> 200 OK (NEVER blocked!), degradeReason = "untrusted_xff_proxy_unconfigured"!
+    {
+        let (up_addr, up_hits) = spawn_mock_fastcgi_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-fastcgi",
+            AppProtectionMode::Enforcing,
+            &["198.51.100.0/24", "127.0.0.1/32"],
+        );
+        let cfg = GuardConfig::standalone(GuardMode::FastCgi, "127.0.0.1:0", &up_addr);
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_fastcgi_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let mut conn = TcpStream::connect(&gw_addr).await.unwrap();
+        write_fcgi_record(
+            &mut conn,
+            FCGI_BEGIN_REQUEST,
+            1,
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut p = Vec::new();
+        encode_fcgi_kv(&mut p, "REQUEST_METHOD", "GET");
+        encode_fcgi_kv(&mut p, "REQUEST_URI", "/health.php");
+        encode_fcgi_kv(&mut p, "REMOTE_ADDR", "198.51.100.99");
+        encode_fcgi_kv(&mut p, "HTTP_X_FORWARDED_FOR", "198.51.100.99");
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &p, Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &[], Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(&mut conn, FCGI_STDIN, 1, &[], Duration::from_secs(3))
+            .await
+            .unwrap();
+        let (out, st) = read_fcgi_response_stdout(&mut conn, 1).await;
+        assert_eq!(st, FCGI_REQUEST_COMPLETE);
+        assert!(
+            out.contains("Status: 200 OK"),
+            "FastCGI untrusted XFF MUST NOT block: {out}"
+        );
+        assert_eq!(up_hits.load(Ordering::Relaxed), 1);
+
+        let health: serde_json::Value = serde_json::from_str(&rt.health_json()).unwrap();
+        assert_eq!(health["healthState"], "degraded");
+        assert_eq!(health["degradeReason"], "untrusted_xff_proxy_unconfigured");
+        assert!(rt.pop_events_jsonl(8).is_empty());
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+
+    // Case D: DirectSocket hitting blocked_client_cidrs -> pre-body 403 Forbidden!
+    {
+        let (up_addr, up_hits) = spawn_mock_fastcgi_upstream().await;
+        let (rt, _sk) = build_test_runtime_with_blocked_cidrs(
+            "gateway-fastcgi",
+            AppProtectionMode::Compatible,
+            &["127.0.0.1/32"],
+        );
+        let mut cfg = GuardConfig::standalone(GuardMode::FastCgi, "127.0.0.1:0", &up_addr);
+        cfg.max_inspect_body_bytes = 256;
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_fastcgi_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let mut conn = TcpStream::connect(&gw_addr).await.unwrap();
+        write_fcgi_record(
+            &mut conn,
+            FCGI_BEGIN_REQUEST,
+            1,
+            &[0, 1, FCGI_KEEP_CONN, 0, 0, 0, 0, 0],
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut p = Vec::new();
+        encode_fcgi_kv(&mut p, "REQUEST_METHOD", "POST");
+        encode_fcgi_kv(&mut p, "REQUEST_URI", "/direct.php");
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &p, Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &[], Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(
+            &mut conn,
+            FCGI_STDIN,
+            1,
+            &vec![b'D'; 4096],
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let (out, st) = read_fcgi_response_stdout(&mut conn, 1).await;
+        assert_eq!(st, FCGI_REQUEST_COMPLETE);
+        assert!(
+            out.contains("Status: 403 Forbidden"),
+            "FastCGI DirectSocket blocked CIDR must return pre-body 403: {out}"
+        );
+        assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+
+        let ev_jsonl = rt.pop_events_jsonl(8);
+        let ev: serde_json::Value = serde_json::from_str(ev_jsonl.lines().next().unwrap()).unwrap();
+        assert_eq!(ev["class_uid"], 6003);
+        assert_eq!(ev["blocked"], true);
+        assert_eq!(
+            ev["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+        assert_eq!(
+            ev["xdr"]["attributes"]["sink_category"],
+            "client_ip_blocklist"
+        );
+        assert_eq!(ev["xdr"]["attributes"]["xdr.ext.ip_trust"], "direct_socket");
+        assert_eq!(ev["xdr"]["attributes"]["client.address"], "127.0.0.1");
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+}
+
+#[tokio::test]
+async fn scoped_dsse_service_and_group_policy_hot_apply_and_cli_group_fail_closed() {
+    let (up_addr, _captured) = spawn_mock_http_upstream().await;
+    let (sk, trust_json) = test_trust_and_key();
+
+    let mut cfg = GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", &up_addr);
+    cfg.service_name = "crm/espocrm".to_string();
+    cfg.group = Some("dmz-web".to_string());
+    cfg.trust_state_json = trust_json;
+    cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+    cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+    let mut rasp_cfg = cfg.to_rasp_config().unwrap();
+    assert_eq!(
+        rasp_cfg.labels.get("group").map(String::as_str),
+        Some("dmz-web")
+    );
+    assert_eq!(rasp_cfg.trusted_proxies, "127.0.0.1/32,10.0.0.0/8");
+    rasp_cfg.data_sink = "none".to_string();
+    let rt = RaspRuntime::new(rasp_cfg).unwrap();
+    assert_eq!(rt.effective_group(), "dmz-web");
+
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = ln.local_addr().unwrap().to_string();
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let srv = tokio::spawn(serve_http_listener(
+        ln,
+        Arc::new(cfg),
+        Arc::clone(&rt),
+        shut_rx,
+    ));
+
+    // 1. Mismatched `service:` and `group:` DSSE bundles MUST be rejected fail-closed!
+    let wrong_svc = sign_scoped_app_policy_with_blocked_cidrs(
+        &sk,
+        "service:other/app",
+        20,
+        AppProtectionMode::Enforcing,
+        &["198.51.100.0/24"],
+    );
+    assert!(
+        rt.apply_policy_dsse(&wrong_svc, None).is_err(),
+        "mismatched service scope must be rejected"
+    );
+    let wrong_grp = sign_scoped_app_policy_with_blocked_cidrs(
+        &sk,
+        "group:other-group",
+        20,
+        AppProtectionMode::Enforcing,
+        &["198.51.100.0/24"],
+    );
+    assert!(
+        rt.apply_policy_dsse(&wrong_grp, None).is_err(),
+        "mismatched group scope must be rejected"
+    );
+    assert_eq!(rt.applied_app_policy_version(), 0);
+
+    // 2. Matching `service:crm/espocrm` DSSE bundle hot-applies and immediately enforces blocklist.
+    let match_svc = sign_scoped_app_policy_with_blocked_cidrs(
+        &sk,
+        "service:crm/espocrm",
+        20,
+        AppProtectionMode::Compatible,
+        &["198.51.100.0/24"],
+    );
+    assert_eq!(rt.apply_policy_dsse(&match_svc, None).unwrap(), 20);
+    let r_svc = send_raw_http(
+        &gw_addr,
+        b"GET /crm HTTP/1.1\r\nHost: crm.local\r\nX-Forwarded-For: 198.51.100.77, 10.0.0.9\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        r_svc.starts_with("HTTP/1.1 403 Forbidden"),
+        "service-scoped DSSE hot-apply failed to block: {r_svc}"
+    );
+    let _ = rt.pop_events_jsonl(8);
+
+    // 3. Matching `group:dmz-web` DSSE bundle (v21) hot-applies and updates policy to ObserveOnly
+    //    blocking 203.0.113.0/24.
+    let match_grp = sign_scoped_app_policy_with_blocked_cidrs(
+        &sk,
+        "group:dmz-web",
+        21,
+        AppProtectionMode::ObserveOnly,
+        &["203.0.113.0/24"],
+    );
+    assert_eq!(rt.apply_policy_dsse(&match_grp, None).unwrap(), 21);
+    let r_grp = send_raw_http(
+        &gw_addr,
+        b"GET /crm HTTP/1.1\r\nHost: crm.local\r\nX-Forwarded-For: 203.0.113.5, 10.0.0.9\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        r_grp.starts_with("HTTP/1.1 200 OK"),
+        "group-scoped ObserveOnly DSSE hot-apply must forward: {r_grp}"
+    );
+    let grp_jsonl = rt.pop_events_jsonl(8);
+    let grp_ev: serde_json::Value =
+        serde_json::from_str(grp_jsonl.lines().next().unwrap()).unwrap();
+    assert_eq!(grp_ev["class_uid"], 6003);
+    assert_eq!(grp_ev["blocked"], false);
+    assert_eq!(
+        grp_ev["xdr"]["attributes"]["enforcement_action"],
+        "would_block"
+    );
+    assert_eq!(
+        grp_ev["xdr"]["attributes"]["sink_category"],
+        "client_ip_blocklist"
+    );
+    assert_eq!(grp_ev["xdr"]["attributes"]["client.address"], "203.0.113.5");
+
+    let _ = shut_tx.send(true);
+    let _ = srv.await;
+
+    // 4. Real CLI binary fails closed on invalid `XDR_GROUP` environment values.
+    for bad_group in ["fleet", "bad*group", "a:b", " padded "] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_xdr-gateway-guard"))
+            .env("XDR_GROUP", bad_group)
+            .env("XDR_CONTROL_MODE", "static")
+            .env("XDR_DATA_SINK", "jsonl")
+            .output()
+            .expect("spawn xdr-gateway-guard");
+        assert!(
+            !out.status.success(),
+            "xdr-gateway-guard MUST fail closed on invalid XDR_GROUP={bad_group:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r2b_high_01_gateway_single_snapshot_audit_only_ip_block_plus_enforcing_vpatch() {
+    let build_audit_ip_runtime = |runtime_kind: &str| -> Arc<RaspRuntime> {
+        let (sk, trust_json) = test_trust_and_key();
+        let rt = RaspRuntime::new(RaspConfig {
+            agent_id: "gw-r2b-agent".to_string(),
+            service_name: "retail/catalog".to_string(),
+            service_version: "0.1.0".to_string(),
+            runtime_kind: runtime_kind.to_string(),
+            hostname: "gw-node-r2b".to_string(),
+            control_mode: "static".to_string(),
+            data_sink: "none".to_string(),
+            trust_state_json: trust_json,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let raw_policy = serde_json::json!({
+            "version": 10,
+            "mode": "compatible",
+            "blocked_client_cidrs": ["198.51.100.0/24"],
+            "sinks": {
+                "sql": true,
+                "command": true,
+                "file_path": true,
+                "ssrf": true,
+                "virtual_patches": true
+            },
+            "runtime_overrides": {
+                "detector_modes": {
+                    "appsec.client_ip_blocked": "audit_only"
+                }
+            },
+            "virtual_patches": [
+                {
+                    "id": "vp-vpatch-test",
+                    "ioa_id": "IOA-APP-VPATCH-TEST",
+                    "enabled": true,
+                    "targets": ["path", "query", "header", "param"],
+                    "literals": ["__xdr_vpatch_test__"],
+                    "block_in_compatible": true,
+                    "http_status": 403
+                }
+            ]
+        })
+        .to_string();
+        let bundle = PolicyBundlePayload {
+            scope: "fleet".to_string(),
+            policy_kind: POLICY_KIND_APP.to_string(),
+            policy_version: 10,
+            key_epoch: 1,
+            raw_policy,
+        };
+        let env = seal_policy_bundle(&bundle, &sk).unwrap();
+        let dsse_json = DsseDoc::from_pb(&env).to_json_string().unwrap();
+        rt.apply_policy_dsse(&dsse_json, None).unwrap();
+        rt
+    };
+
+    // 1. HTTP gateway: AuditOnly IP block + enforcing virtual patch -> 403 + BOTH events!
+    {
+        let (up_addr, captured) = spawn_mock_http_upstream().await;
+        let rt = build_audit_ip_runtime("gateway-http");
+        let mut cfg = GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", &up_addr);
+        cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+        cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_http_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let resp = send_raw_http(
+            &gw_addr,
+            b"POST /api/search HTTP/1.1\r\n\
+              Host: shop.local\r\n\
+              X-Forwarded-For: 198.51.100.77, 10.0.0.9\r\n\
+              Content-Type: application/json\r\n\
+              Content-Length: 31\r\n\
+              Connection: close\r\n\
+              \r\n\
+              {\"query\":\"__xdr_vpatch_test__\"}",
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "HTTP AuditOnly IP + enforcing vpatch must return 403: {resp}"
+        );
+        assert!(resp.contains("vp-vpatch-test"), "resp={resp}");
+        assert!(
+            captured.lock().await.is_empty(),
+            "blocked request must never reach upstream"
+        );
+
+        let events_jsonl = rt.pop_events_jsonl(16);
+        let events: Vec<serde_json::Value> = events_jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "HTTP must emit BOTH IP audit and virtual-patch block events: {events_jsonl}"
+        );
+        let ip_ev = events
+            .iter()
+            .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "client_ip_blocklist")
+            .expect("missing HTTP client_ip_blocklist audit event");
+        assert_eq!(ip_ev["class_uid"], 6003);
+        assert_eq!(ip_ev["blocked"], false);
+        assert_eq!(ip_ev["xdr"]["attributes"]["enforcement_action"], "audit");
+        assert_eq!(
+            ip_ev["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+
+        let vp_ev = events
+            .iter()
+            .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "virtual_patch")
+            .expect("missing HTTP virtual_patch block event");
+        assert_eq!(vp_ev["class_uid"], 6003);
+        assert_eq!(vp_ev["blocked"], true);
+        assert_eq!(
+            vp_ev["xdr"]["attributes"]["enforcement_action"],
+            "block_request"
+        );
+        assert_eq!(vp_ev["xdr"]["attributes"]["rule_id"], "vp-vpatch-test");
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+
+    // 2. FastCGI gateway: AuditOnly IP block + enforcing virtual patch -> 403 + BOTH events!
+    {
+        let (up_addr, up_hits) = spawn_mock_fastcgi_upstream().await;
+        let rt = build_audit_ip_runtime("gateway-fastcgi");
+        let mut cfg = GuardConfig::standalone(GuardMode::FastCgi, "127.0.0.1:0", &up_addr);
+        cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+        cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+        let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = ln.local_addr().unwrap().to_string();
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let srv = tokio::spawn(serve_fastcgi_listener(
+            ln,
+            Arc::new(cfg),
+            Arc::clone(&rt),
+            shut_rx,
+        ));
+
+        let mut conn = TcpStream::connect(&gw_addr).await.unwrap();
+        write_fcgi_record(
+            &mut conn,
+            FCGI_BEGIN_REQUEST,
+            1,
+            &[0, 1, 0, 0, 0, 0, 0, 0],
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut p = Vec::new();
+        encode_fcgi_kv(&mut p, "REQUEST_METHOD", "POST");
+        encode_fcgi_kv(&mut p, "REQUEST_URI", "/api/run.php");
+        encode_fcgi_kv(&mut p, "CONTENT_TYPE", "application/json");
+        encode_fcgi_kv(&mut p, "REMOTE_ADDR", "10.0.0.5");
+        encode_fcgi_kv(&mut p, "HTTP_X_FORWARDED_FOR", "198.51.100.77, 10.0.0.9");
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &p, Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(&mut conn, FCGI_PARAMS, 1, &[], Duration::from_secs(3))
+            .await
+            .unwrap();
+        write_fcgi_record(
+            &mut conn,
+            FCGI_STDIN,
+            1,
+            br#"{"cmd":"__xdr_vpatch_test__"}"#,
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        write_fcgi_record(&mut conn, FCGI_STDIN, 1, &[], Duration::from_secs(3))
+            .await
+            .unwrap();
+        let (out, st) = read_fcgi_response_stdout(&mut conn, 1).await;
+        assert_eq!(st, FCGI_REQUEST_COMPLETE);
+        assert!(
+            out.contains("Status: 403 Forbidden") && out.contains("vp-vpatch-test"),
+            "FastCGI AuditOnly IP + enforcing vpatch must return 403: {out}"
+        );
+        assert_eq!(up_hits.load(Ordering::Relaxed), 0);
+
+        let events_jsonl = rt.pop_events_jsonl(16);
+        let events: Vec<serde_json::Value> = events_jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "FastCGI must emit BOTH IP audit and virtual-patch block events: {events_jsonl}"
+        );
+        let ip_ev = events
+            .iter()
+            .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "client_ip_blocklist")
+            .expect("missing FastCGI client_ip_blocklist audit event");
+        assert_eq!(ip_ev["class_uid"], 6003);
+        assert_eq!(ip_ev["blocked"], false);
+        assert_eq!(ip_ev["xdr"]["attributes"]["enforcement_action"], "audit");
+        assert_eq!(
+            ip_ev["xdr"]["attributes"]["rule_id"],
+            "appsec.client_ip_blocked"
+        );
+
+        let vp_ev = events
+            .iter()
+            .find(|ev| ev["xdr"]["attributes"]["sink_category"] == "virtual_patch")
+            .expect("missing FastCGI virtual_patch block event");
+        assert_eq!(vp_ev["class_uid"], 6003);
+        assert_eq!(vp_ev["blocked"], true);
+        assert_eq!(
+            vp_ev["xdr"]["attributes"]["enforcement_action"],
+            "block_request"
+        );
+        assert_eq!(vp_ev["xdr"]["attributes"]["rule_id"], "vp-vpatch-test");
+
+        let _ = shut_tx.send(true);
+        let _ = srv.await;
+    }
+}

@@ -9,7 +9,9 @@ use xdr_netsec_engine::{
 use xdr_proto::topology::{
     control_endpoint_from_env, otlp_endpoint_from_env, try_community_id_seed_from_env,
 };
-use xdr_proto::{ControlMode, DataSinkKind, UpstreamMode, keepalive_interval_secs_from_env};
+use xdr_proto::{
+    ControlMode, DataSinkKind, UpstreamMode, group_from_env, keepalive_interval_secs_from_env,
+};
 
 pub const NDR_IFACE_ENV: &str = "XDR_NDR_IFACE";
 pub const NDR_WORKERS_ENV: &str = "XDR_NDR_WORKERS";
@@ -94,6 +96,9 @@ pub struct SensorConfig {
     pub keepalive_interval_secs: u64,
     pub self_audit_interval_secs: u64,
     pub allow_insecure_artifact_http: bool,
+    /// Optional explicit probe group from `XDR_GROUP` (defaults to `None`; effective group
+    /// falls back to [`xdr_proto::DEFAULT_GROUP`] via [`Self::effective_group`]).
+    pub group: Option<String>,
 }
 
 impl SensorConfig {
@@ -130,8 +135,16 @@ impl SensorConfig {
             keepalive_interval_secs: xdr_proto::DEFAULT_KEEPALIVE_INTERVAL_SECS,
             self_audit_interval_secs: 60,
             allow_insecure_artifact_http: false,
+            group: None,
             data_dir,
         }
+    }
+
+    /// Returns the effective probe group (`XDR_GROUP` when explicitly configured,
+    /// otherwise [`xdr_proto::DEFAULT_GROUP`] = `"default"`).
+    #[must_use]
+    pub fn effective_group(&self) -> &str {
+        self.group.as_deref().unwrap_or(xdr_proto::DEFAULT_GROUP)
     }
 
     /// Parses sensor configuration from `XDR_*` environment variables with fail-closed validation.
@@ -143,6 +156,7 @@ impl SensorConfig {
         let control_endpoint = control_endpoint_from_env();
         let keepalive_interval_secs = keepalive_interval_secs_from_env()?;
         let community_id_seed = try_community_id_seed_from_env()?;
+        let group = group_from_env()?;
 
         let data_dir = std::env::var_os(NDR_DATA_DIR_ENV)
             .filter(|v| !v.is_empty())
@@ -269,6 +283,7 @@ impl SensorConfig {
             keepalive_interval_secs,
             self_audit_interval_secs: 60,
             allow_insecure_artifact_http,
+            group,
         })
     }
 
@@ -385,5 +400,21 @@ pub fn default_baseline_policy(community_id_seed: u16) -> NetSecPolicy {
             },
         ],
         ..NetSecPolicy::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensor_config_effective_group_defaults_to_default_and_honors_explicit_value() {
+        let mut cfg = SensorConfig::for_data_dir(PathBuf::from("/tmp/xdr-ndr-group-test"));
+        assert!(cfg.group.is_none());
+        assert_eq!(cfg.effective_group(), xdr_proto::DEFAULT_GROUP);
+        assert_eq!(cfg.effective_group(), "default");
+
+        cfg.group = Some("dmz-net".to_string());
+        assert_eq!(cfg.effective_group(), "dmz-net");
     }
 }

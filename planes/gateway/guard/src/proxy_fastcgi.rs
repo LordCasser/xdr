@@ -13,7 +13,9 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
-use xdr_appsec_engine::{AppProtectionMode, OCSF_CLASS_ENTRY_PATCH, RequestContext, VerdictAction};
+use xdr_appsec_engine::{
+    AppProtectionMode, ClientIpTrust, OCSF_CLASS_ENTRY_PATCH, RequestContext, VerdictAction,
+};
 use xdr_appsec_ffi::{GatewaySecurityEvent, RaspRuntime};
 use xdr_proto::topology::sanitize_xff_claim;
 use xdr_proto::{ClientIpResult, IpTrust};
@@ -103,6 +105,19 @@ pub struct FcgiRecord {
     pub content: Vec<u8>,
 }
 
+struct ParsedFcgiHead {
+    kv: BTreeMap<String, String>,
+    ip_res: ClientIpResult,
+    mapped_trust: ClientIpTrust,
+    raw_path: String,
+    canonical_route: String,
+    raw_query: String,
+    method: String,
+    trace_id: String,
+    span_id: String,
+    request_id: String,
+}
+
 async fn handle_fastcgi_conn(
     mut client: TcpStream,
     peer_addr: SocketAddr,
@@ -153,7 +168,10 @@ async fn handle_fastcgi_conn(
         let mut upstream_begin_body = begin_rec.content.clone();
         upstream_begin_body[2] &= !FCGI_KEEP_CONN;
 
-        let mode = runtime.protection_mode();
+        // Capture a single engine snapshot for the entire FastCGI request so pre-body client IP
+        // checks, mode gates, and post-body virtual patches evaluate the exact same policy.
+        let engine = runtime.engine_snapshot();
+        let mode = engine.policy().mode;
         let max_body = cfg.max_inspect_body_bytes;
 
         let mut params_buf = Vec::new();
@@ -167,6 +185,8 @@ async fn handle_fastcgi_conn(
         let mut stdin_done = false;
         let mut oversize_observe = false;
         let mut aborted = false;
+        let mut early_responded = false;
+        let mut parsed_head: Option<ParsedFcgiHead> = None;
 
         while !params_done || (!stdin_done && !oversize_observe) {
             let Some(rec) = read_fcgi_record_opt(&mut client, io_timeout).await? else {
@@ -220,8 +240,228 @@ async fn handle_fastcgi_conn(
                     break;
                 }
                 FCGI_PARAMS => {
+                    if params_done {
+                        // Additional FCGI_PARAMS after empty stream terminator: protocol violation.
+                        return Ok(());
+                    }
                     if rec.content.is_empty() {
                         params_done = true;
+
+                        // Parse FCGI_PARAMS, enforce DSSE workload isolation, and run pre-body
+                        // trusted client IP blocklist gate BEFORE reading/buffering FCGI_STDIN.
+                        let kv = match parse_fcgi_params(&params_buf) {
+                            Ok(kv) => kv,
+                            Err(err) => {
+                                let ip_res = ClientIpResult {
+                                    client_ip: peer_ip,
+                                    trust: IpTrust::DirectSocket,
+                                    untrusted_xff_claim: None,
+                                };
+                                let (_, tid, sid) = generate_traceparent();
+                                record_fcgi_gateway_event(
+                                    &runtime,
+                                    "protocol_guard",
+                                    "gateway.fastcgi.malformed_params",
+                                    "block_request",
+                                    3,
+                                    &format!("malformed FastCGI FCGI_PARAMS encoding: {err}"),
+                                    "FASTCGI",
+                                    "/",
+                                    "/",
+                                    &ip_res,
+                                    &tid,
+                                    &sid,
+                                    &format!("fcgi-{active_req_id}"),
+                                    None,
+                                );
+                                let _ = write_fcgi_inline_response(
+                                    &mut client,
+                                    active_req_id,
+                                    400,
+                                    "Bad Request",
+                                    "block_request",
+                                    "gateway.fastcgi.malformed_params",
+                                    "",
+                                    "malformed FastCGI FCGI_PARAMS encoding",
+                                    io_timeout,
+                                )
+                                .await;
+                                let (mut cli_r, mut cli_w) = client.split();
+                                lingering_close_stream(&mut cli_r, &mut cli_w).await;
+                                return Ok(());
+                            }
+                        };
+                        let ip_res =
+                            resolve_fastcgi_client_ip(&cfg.trusted_proxies, peer_ip, &kv, &runtime);
+                        let (raw_path, canonical_route, raw_query) = extract_fcgi_uri(&kv);
+                        let method = kv
+                            .get("REQUEST_METHOD")
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| "GET".to_string());
+                        let (trace_id, span_id) = kv
+                            .get("HTTP_TRACEPARENT")
+                            .and_then(|v| parse_traceparent(v))
+                            .unwrap_or_else(|| {
+                                let (_, tid, sid) = generate_traceparent();
+                                (tid, sid)
+                            });
+                        let request_id = kv
+                            .get("HTTP_X_REQUEST_ID")
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .unwrap_or_else(|| format!("gw-fcgi-{}", uuid::Uuid::new_v4()));
+
+                        // DSSE-only workload isolation gate.
+                        if runtime.is_workload_isolated() {
+                            record_fcgi_gateway_event(
+                                &runtime,
+                                "workload_isolation",
+                                "workload.circuit_isolated",
+                                "circuit_isolated",
+                                4,
+                                "FastCGI workload isolated by DSSE control plane",
+                                &method,
+                                &raw_path,
+                                &canonical_route,
+                                &ip_res,
+                                &trace_id,
+                                &span_id,
+                                &request_id,
+                                None,
+                            );
+                            write_fcgi_inline_response(
+                                &mut client,
+                                active_req_id,
+                                503,
+                                "Service Unavailable",
+                                "circuit_isolated",
+                                "workload.circuit_isolated",
+                                "IOA-APP-ISOLATE-001",
+                                "service temporarily isolated by XDR security control plane",
+                                io_timeout,
+                            )
+                            .await?;
+                            if !stdin_done || !client_keep_conn {
+                                let (mut cli_r, mut cli_w) = client.split();
+                                lingering_close_stream(&mut cli_r, &mut cli_w).await;
+                                return Ok(());
+                            }
+                            early_responded = true;
+                            break;
+                        }
+
+                        // Pre-body trusted client IP blocklist gate: runs before buffering
+                        // FCGI_STDIN or firing 413 on oversize request bodies.
+                        let mapped_trust = map_ip_trust(ip_res.trust);
+                        let pre_ctx = RequestContext {
+                            request_id: request_id.clone(),
+                            trace_id: trace_id.clone(),
+                            span_id: span_id.clone(),
+                            client_ip: ip_res.client_ip.to_string(),
+                            peer_ip: peer_ip.to_string(),
+                            client_ip_trust: mapped_trust,
+                            method: method.clone(),
+                            path: raw_path.clone(),
+                            route: canonical_route.clone(),
+                            query: raw_query.clone(),
+                            user_id: String::new(),
+                            headers: Vec::new(),
+                            param_values: Vec::new(),
+                        };
+                        let ip_verdict = engine.check_client_ip(&pre_ctx);
+                        match ip_verdict.action {
+                            VerdictAction::BlockRequest | VerdictAction::CircuitIsolated => {
+                                let status = if ip_verdict.http_status == 0 {
+                                    403
+                                } else {
+                                    ip_verdict.http_status
+                                };
+                                let sink_category =
+                                    if ip_verdict.action == VerdictAction::CircuitIsolated {
+                                        "workload_isolation"
+                                    } else if !ip_verdict.category.is_empty() {
+                                        ip_verdict.category.as_str()
+                                    } else {
+                                        "client_ip_blocklist"
+                                    };
+                                record_fcgi_gateway_event(
+                                    &runtime,
+                                    sink_category,
+                                    &ip_verdict.rule_id,
+                                    ip_verdict.enforcement_action,
+                                    4,
+                                    &ip_verdict.detail,
+                                    &method,
+                                    &raw_path,
+                                    &canonical_route,
+                                    &ip_res,
+                                    &trace_id,
+                                    &span_id,
+                                    &request_id,
+                                    Some((&ip_verdict.ioa_id, &ip_verdict.evidence)),
+                                );
+                                write_fcgi_inline_response(
+                                    &mut client,
+                                    active_req_id,
+                                    status,
+                                    status_text(status),
+                                    ip_verdict.enforcement_action,
+                                    &ip_verdict.rule_id,
+                                    &ip_verdict.ioa_id,
+                                    "request blocked by XDR client IP policy",
+                                    io_timeout,
+                                )
+                                .await?;
+                                if !stdin_done || !client_keep_conn {
+                                    let (mut cli_r, mut cli_w) = client.split();
+                                    lingering_close_stream(&mut cli_r, &mut cli_w).await;
+                                    return Ok(());
+                                }
+                                early_responded = true;
+                                break;
+                            }
+                            VerdictAction::AuditWouldBlock => {
+                                let sink_category = if !ip_verdict.category.is_empty() {
+                                    ip_verdict.category.as_str()
+                                } else {
+                                    "client_ip_blocklist"
+                                };
+                                record_fcgi_gateway_event(
+                                    &runtime,
+                                    sink_category,
+                                    &ip_verdict.rule_id,
+                                    ip_verdict.enforcement_action,
+                                    3,
+                                    &ip_verdict.detail,
+                                    &method,
+                                    &raw_path,
+                                    &canonical_route,
+                                    &ip_res,
+                                    &trace_id,
+                                    &span_id,
+                                    &request_id,
+                                    Some((&ip_verdict.ioa_id, &ip_verdict.evidence)),
+                                );
+                            }
+                            VerdictAction::FailOpenBudget => {
+                                runtime.record_budget_exceeded();
+                            }
+                            VerdictAction::Allow => {}
+                        }
+
+                        parsed_head = Some(ParsedFcgiHead {
+                            kv,
+                            ip_res,
+                            mapped_trust,
+                            raw_path,
+                            canonical_route,
+                            raw_query,
+                            method,
+                            trace_id,
+                            span_id,
+                            request_id,
+                        });
                     } else {
                         if params_buf.len().saturating_add(rec.content.len())
                             > MAX_FCGI_PARAMS_BYTES
@@ -267,8 +507,8 @@ async fn handle_fastcgi_conn(
                     }
                 }
                 FCGI_STDIN => {
-                    if oversize_observe {
-                        // Additional STDIN arrived before FCGI_PARAMS terminated: protocol violation.
+                    if oversize_observe || stdin_done {
+                        // Additional STDIN arrived before FCGI_PARAMS terminated or after STDIN EOF: protocol violation.
                         return Ok(());
                     }
                     if rec.content.is_empty() {
@@ -277,43 +517,64 @@ async fn handle_fastcgi_conn(
                         stdin_total = stdin_total.saturating_add(rec.content.len());
                         if stdin_total > max_body {
                             if mode != AppProtectionMode::ObserveOnly {
-                                let kv = parse_fcgi_params(&params_buf).unwrap_or_default();
-                                let ip_res = resolve_fastcgi_client_ip(
-                                    &cfg.trusted_proxies,
-                                    peer_ip,
-                                    &kv,
-                                    &runtime,
-                                );
-                                let (raw_path, canonical_route, _) = extract_fcgi_uri(&kv);
-                                let method = kv
-                                    .get("REQUEST_METHOD")
-                                    .map(|s| s.trim())
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| "FASTCGI".to_string());
-                                let (_, tid, sid) = kv
-                                    .get("HTTP_TRACEPARENT")
-                                    .and_then(|v| parse_traceparent(v))
-                                    .map(|(t, s)| (String::new(), t, s))
-                                    .unwrap_or_else(generate_traceparent);
-                                record_fcgi_gateway_event(
-                                    &runtime,
-                                    "protocol_guard",
-                                    "gateway.fastcgi.body_too_large",
-                                    "block_request",
-                                    3,
-                                    &format!(
-                                        "FastCGI FCGI_STDIN ({stdin_total} bytes) exceeds max_inspect_body_bytes {max_body}"
-                                    ),
-                                    &method,
-                                    &raw_path,
-                                    &canonical_route,
-                                    &ip_res,
-                                    &tid,
-                                    &sid,
-                                    &format!("fcgi-{active_req_id}"),
-                                    None,
-                                );
+                                if let Some(ref head) = parsed_head {
+                                    record_fcgi_gateway_event(
+                                        &runtime,
+                                        "protocol_guard",
+                                        "gateway.fastcgi.body_too_large",
+                                        "block_request",
+                                        3,
+                                        &format!(
+                                            "FastCGI FCGI_STDIN ({stdin_total} bytes) exceeds max_inspect_body_bytes {max_body}"
+                                        ),
+                                        &head.method,
+                                        &head.raw_path,
+                                        &head.canonical_route,
+                                        &head.ip_res,
+                                        &head.trace_id,
+                                        &head.span_id,
+                                        &head.request_id,
+                                        None,
+                                    );
+                                } else {
+                                    let kv = parse_fcgi_params(&params_buf).unwrap_or_default();
+                                    let ip_res = resolve_fastcgi_client_ip(
+                                        &cfg.trusted_proxies,
+                                        peer_ip,
+                                        &kv,
+                                        &runtime,
+                                    );
+                                    let (raw_path, canonical_route, _) = extract_fcgi_uri(&kv);
+                                    let method = kv
+                                        .get("REQUEST_METHOD")
+                                        .map(|s| s.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| "FASTCGI".to_string());
+                                    let (_, tid, sid) = kv
+                                        .get("HTTP_TRACEPARENT")
+                                        .and_then(|v| parse_traceparent(v))
+                                        .map(|(t, s)| (String::new(), t, s))
+                                        .unwrap_or_else(generate_traceparent);
+                                    record_fcgi_gateway_event(
+                                        &runtime,
+                                        "protocol_guard",
+                                        "gateway.fastcgi.body_too_large",
+                                        "block_request",
+                                        3,
+                                        &format!(
+                                            "FastCGI FCGI_STDIN ({stdin_total} bytes) exceeds max_inspect_body_bytes {max_body}"
+                                        ),
+                                        &method,
+                                        &raw_path,
+                                        &canonical_route,
+                                        &ip_res,
+                                        &tid,
+                                        &sid,
+                                        &format!("fcgi-{active_req_id}"),
+                                        None,
+                                    );
+                                }
                                 let _ = write_fcgi_inline_response(
                                     &mut client,
                                     active_req_id,
@@ -369,108 +630,28 @@ async fn handle_fastcgi_conn(
             }
         }
 
-        if aborted {
+        if aborted || early_responded {
             if client_keep_conn {
                 continue;
             }
             return Ok(());
         }
 
-        let kv = match parse_fcgi_params(&params_buf) {
-            Ok(kv) => kv,
-            Err(err) => {
-                let ip_res = ClientIpResult {
-                    client_ip: peer_ip,
-                    trust: IpTrust::DirectSocket,
-                    untrusted_xff_claim: None,
-                };
-                let (_, tid, sid) = generate_traceparent();
-                record_fcgi_gateway_event(
-                    &runtime,
-                    "protocol_guard",
-                    "gateway.fastcgi.malformed_params",
-                    "block_request",
-                    3,
-                    &format!("malformed FastCGI FCGI_PARAMS encoding: {err}"),
-                    "FASTCGI",
-                    "/",
-                    "/",
-                    &ip_res,
-                    &tid,
-                    &sid,
-                    &format!("fcgi-{active_req_id}"),
-                    None,
-                );
-                let _ = write_fcgi_inline_response(
-                    &mut client,
-                    active_req_id,
-                    400,
-                    "Bad Request",
-                    "block_request",
-                    "gateway.fastcgi.malformed_params",
-                    "",
-                    "malformed FastCGI FCGI_PARAMS encoding",
-                    io_timeout,
-                )
-                .await;
-                return Ok(());
-            }
+        let Some(ParsedFcgiHead {
+            kv,
+            ip_res,
+            mapped_trust,
+            raw_path,
+            canonical_route,
+            raw_query,
+            method,
+            trace_id,
+            span_id,
+            request_id,
+        }) = parsed_head
+        else {
+            return Ok(());
         };
-        let ip_res = resolve_fastcgi_client_ip(&cfg.trusted_proxies, peer_ip, &kv, &runtime);
-        let (raw_path, canonical_route, raw_query) = extract_fcgi_uri(&kv);
-        let method = kv
-            .get("REQUEST_METHOD")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| "GET".to_string());
-        let (trace_id, span_id) = kv
-            .get("HTTP_TRACEPARENT")
-            .and_then(|v| parse_traceparent(v))
-            .unwrap_or_else(|| {
-                let (_, tid, sid) = generate_traceparent();
-                (tid, sid)
-            });
-        let request_id = kv
-            .get("HTTP_X_REQUEST_ID")
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| format!("gw-fcgi-{}", uuid::Uuid::new_v4()));
-
-        // DSSE-only workload isolation gate.
-        if runtime.is_workload_isolated() {
-            record_fcgi_gateway_event(
-                &runtime,
-                "workload_isolation",
-                "workload.circuit_isolated",
-                "circuit_isolated",
-                4,
-                "FastCGI workload isolated by DSSE control plane",
-                &method,
-                &raw_path,
-                &canonical_route,
-                &ip_res,
-                &trace_id,
-                &span_id,
-                &request_id,
-                None,
-            );
-            write_fcgi_inline_response(
-                &mut client,
-                active_req_id,
-                503,
-                "Service Unavailable",
-                "circuit_isolated",
-                "workload.circuit_isolated",
-                "IOA-APP-ISOLATE-001",
-                "service temporarily isolated by XDR security control plane",
-                io_timeout,
-            )
-            .await?;
-            if !stdin_done || !client_keep_conn {
-                return Ok(());
-            }
-            continue;
-        }
 
         if oversize_observe {
             record_fcgi_gateway_event(
@@ -641,6 +822,8 @@ async fn handle_fastcgi_conn(
             trace_id: trace_id.clone(),
             span_id: span_id.clone(),
             client_ip: ip_res.client_ip.to_string(),
+            peer_ip: peer_ip.to_string(),
+            client_ip_trust: mapped_trust,
             method: method.clone(),
             path: raw_path.clone(),
             route: canonical_route.clone(),
@@ -650,8 +833,7 @@ async fn handle_fastcgi_conn(
             param_values: param_report.params,
         };
 
-        let engine = runtime.engine_snapshot();
-        let verdict = engine.check_entry(&req_ctx);
+        let verdict = engine.check_entry_patches(&req_ctx);
         match verdict.action {
             VerdictAction::FailOpenBudget => {
                 runtime.record_budget_exceeded();
@@ -711,8 +893,15 @@ async fn handle_fastcgi_conn(
                 };
                 let sink_category = if verdict.action == VerdictAction::CircuitIsolated {
                     "workload_isolation"
+                } else if !verdict.category.is_empty() {
+                    verdict.category.as_str()
                 } else {
                     "virtual_patch"
+                };
+                let error_msg = if sink_category == "client_ip_blocklist" {
+                    "request blocked by XDR client IP policy"
+                } else {
+                    "request blocked by XDR gateway virtual patch"
                 };
                 record_fcgi_gateway_event(
                     &runtime,
@@ -738,7 +927,7 @@ async fn handle_fastcgi_conn(
                     verdict.enforcement_action,
                     &verdict.rule_id,
                     &verdict.ioa_id,
-                    "request blocked by XDR gateway virtual patch",
+                    error_msg,
                     io_timeout,
                 )
                 .await?;
@@ -748,9 +937,14 @@ async fn handle_fastcgi_conn(
                 continue;
             }
             VerdictAction::AuditWouldBlock => {
+                let sink_category = if !verdict.category.is_empty() {
+                    verdict.category.as_str()
+                } else {
+                    "virtual_patch"
+                };
                 record_fcgi_gateway_event(
                     &runtime,
-                    "virtual_patch",
+                    sink_category,
                     &verdict.rule_id,
                     verdict.enforcement_action,
                     3,
@@ -1038,6 +1232,39 @@ fn extract_fcgi_uri(kv: &BTreeMap<String, String>) -> (String, String, String) {
     (raw_path.to_string(), route, query.to_string())
 }
 
+fn map_ip_trust(trust: IpTrust) -> ClientIpTrust {
+    match trust {
+        IpTrust::DirectSocket => ClientIpTrust::DirectSocket,
+        IpTrust::TrustedProxy => ClientIpTrust::TrustedProxy,
+        IpTrust::UntrustedClaim => ClientIpTrust::Untrusted,
+    }
+}
+
+async fn lingering_close_stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+) {
+    const MAX_DRAIN_BYTES: usize = 64 * 1024;
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, writer.shutdown()).await;
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let mut scratch = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_BYTES {
+        let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, reader.read(&mut scratch)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_fcgi_gateway_event(
     runtime: &RaspRuntime,
@@ -1061,6 +1288,11 @@ fn record_fcgi_gateway_event(
         stripped_path
     } else {
         route.split(['?', '#']).next().unwrap_or("").trim()
+    };
+    let dedup_key = if sink_category == "client_ip_blocklist" {
+        client_addr.clone()
+    } else {
+        format!("{method}:{route}")
     };
     let mut extra_attrs = vec![
         ("sink_category".to_string(), sink_category.to_string()),
@@ -1110,7 +1342,7 @@ fn record_fcgi_gateway_event(
         rule_id: rule_id.to_string(),
         action: action.to_string(),
         message: message.to_string(),
-        dedup_key: format!("{method}:{route}"),
+        dedup_key,
         extra_attrs,
     });
 }

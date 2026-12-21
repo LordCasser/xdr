@@ -18,6 +18,9 @@ const fn default_block_http_status() -> u16 {
     403
 }
 
+/// Maximum number of client IP/CIDR entries allowed in [`AppSecPolicy::blocked_client_cidrs`].
+pub const MAX_BLOCKED_CLIENT_CIDRS: usize = 4_096;
+
 /// Application runtime enforcement mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -229,6 +232,8 @@ pub struct AppSecPolicy {
     #[serde(default)]
     pub sql_policy: SqlPolicy,
     pub virtual_patches: Vec<VirtualPatchRule>,
+    #[serde(default)]
+    pub blocked_client_cidrs: Vec<String>,
     pub exemptions: Vec<ExemptionRule>,
     pub runtime_overrides: RuntimePolicyOverrides,
 }
@@ -250,6 +255,7 @@ impl AppSecPolicy {
             ssrf_policy: SsrfPolicy::default(),
             sql_policy: SqlPolicy::default(),
             virtual_patches: Vec::new(),
+            blocked_client_cidrs: Vec::new(),
             exemptions: Vec::new(),
             runtime_overrides: RuntimePolicyOverrides::default(),
         }

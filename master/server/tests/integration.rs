@@ -3171,3 +3171,1464 @@ async fn admin_commands_endpoint_rejects_non_uuid_command_id_with_400_before_per
     node.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn sign_policy_bundle_scoped(
+    sk: &SigningKey,
+    scope: &str,
+    kind: &str,
+    version: u64,
+    key_epoch: u64,
+    raw_policy: &str,
+) -> DsseDoc {
+    let payload = PolicyBundlePayload {
+        scope: scope.into(),
+        policy_kind: kind.into(),
+        policy_version: version,
+        key_epoch,
+        raw_policy: raw_policy.into(),
+    };
+    let env = dsse::sign(
+        PAYLOAD_TYPE_POLICY_BUNDLE,
+        serde_json::to_vec(&payload).unwrap(),
+        sk,
+    );
+    DsseDoc::from_pb(&env)
+}
+
+#[tokio::test]
+async fn admin_command_receipt_query_single_and_batch_with_artifact_and_auth_guards() {
+    let dir = test_dir("cmd-query");
+    let sk = SigningKey::from_bytes(&[79u8; 32]);
+    let bearer = "0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let mut cfg = MasterConfig::ephemeral_loopback("master-cmd-query", dir.clone());
+    cfg.initial_trust_state = Some(trust_for_key(&sk));
+    cfg.admin_bearer_token = Some(bearer.to_string());
+    let node = MasterNode::start(cfg).await.unwrap();
+
+    let mut ctl = AgentServiceClient::connect(format!("http://{}", node.addrs.control_grpc))
+        .await
+        .unwrap();
+    let target_id = ctl
+        .register(pb::RegisterRequest {
+            hostname: "forensics-host".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            agent_version: "0.1.2".into(),
+            probe_layer: pb::ProbeLayer::Host as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+
+    let completed_id = uuid::Uuid::new_v4().to_string();
+    let pending_id = uuid::Uuid::new_v4().to_string();
+    let unknown_id = uuid::Uuid::new_v4().to_string();
+
+    for cid in [&completed_id, &pending_id] {
+        let doc = sign_openc2_cmd(&sk, cid, &target_id, 1);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/admin/commands")
+            .header(HOST, node.addrs.admin_api.to_string())
+            .header(AUTHORIZATION, format!("Bearer {bearer}"))
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&doc).unwrap())))
+            .unwrap();
+        let (st, _) = send_raw_http1(node.addrs.admin_api, None, req).await;
+        assert_eq!(st, 200);
+    }
+
+    // Complete first command with FETCH_ARTIFACT receipt metadata via gRPC ReportCommandResult
+    let expected_sha = "b".repeat(64);
+    ctl.report_command_result(pb::CommandResult {
+        agent_id: target_id.clone(),
+        command_id: completed_id.clone(),
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "uploaded artifact".into(),
+        artifact: Some(pb::ArtifactReceipt {
+            sha256: expected_sha.clone(),
+            raw_bytes: 8192,
+            uploaded_bytes: 2048,
+            codec: "gzip".into(),
+            http_status: 200,
+            resolved_origin: "/etc/hosts".into(),
+            deduplicated: true,
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Missing Bearer auth MUST return 401 on BOTH new query endpoints
+    for (method, uri, body) in [
+        (
+            Method::GET,
+            format!("/v1/admin/commands/{completed_id}"),
+            Vec::new(),
+        ),
+        (
+            Method::POST,
+            "/v1/admin/commands/query".to_string(),
+            serde_json::json!({ "command_ids": [&completed_id] })
+                .to_string()
+                .into_bytes(),
+        ),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(HOST, node.addrs.admin_api.to_string())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap();
+        let (st, _) = send_raw_http1(node.addrs.admin_api, None, req).await;
+        assert_eq!(st, 401);
+    }
+
+    let admin_call = |method: Method, uri: String, body: Vec<u8>| {
+        let addr = node.addrs.admin_api;
+        let auth = format!("Bearer {bearer}");
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(HOST, addr.to_string())
+                .header(AUTHORIZATION, auth)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            send_raw_http1(addr, None, req).await
+        }
+    };
+
+    // Single GET: 200 with full terminal_receipt.artifact
+    let (st, body) = admin_call(
+        Method::GET,
+        format!("/v1/admin/commands/{completed_id}"),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let dc: xdr_master::rollout::DispatchedCommand = serde_json::from_slice(&body).unwrap();
+    let art = dc
+        .terminal_receipt
+        .expect("terminal_receipt must be present")
+        .artifact
+        .expect("artifact metadata must be present");
+    assert_eq!(art.sha256, expected_sha);
+    assert_eq!(art.raw_bytes, 8192);
+    assert_eq!(art.uploaded_bytes, 2048);
+    assert!(art.deduplicated);
+
+    // Single GET negative & path-boundary cases
+    assert_eq!(
+        admin_call(Method::GET, "/v1/admin/commands/query".into(), Vec::new())
+            .await
+            .0,
+        405
+    );
+    assert_eq!(
+        admin_call(Method::GET, "/v1/admin/commands/".into(), Vec::new())
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        admin_call(
+            Method::GET,
+            format!("/v1/admin/commands/{completed_id}/extra"),
+            Vec::new()
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        admin_call(
+            Method::GET,
+            "/v1/admin/commands/not-a-uuid".into(),
+            Vec::new()
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        admin_call(
+            Method::GET,
+            format!("/v1/admin/commands/{unknown_id}"),
+            Vec::new()
+        )
+        .await
+        .0,
+        404
+    );
+
+    // Batch POST: duplicates + terminal + in-flight + missing
+    let (st, body) = admin_call(
+        Method::POST,
+        "/v1/admin/commands/query".into(),
+        serde_json::json!({
+            "command_ids": [&completed_id, &completed_id, &pending_id, &unknown_id]
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let q_resp: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(q_resp["commands"].as_object().unwrap().len(), 2);
+    assert_eq!(
+        q_resp["commands"][&completed_id]["terminal_receipt"]["artifact"]["sha256"].as_str(),
+        Some(expected_sha.as_str())
+    );
+    assert!(q_resp["commands"][&pending_id]["terminal_receipt"].is_null());
+    assert_eq!(
+        q_resp["missing_command_ids"],
+        serde_json::json!([unknown_id])
+    );
+
+    // Batch POST negative cases: empty (400), >256 (400), invalid UUID (400), >64KiB (413)
+    assert_eq!(
+        admin_call(
+            Method::POST,
+            "/v1/admin/commands/query".into(),
+            br#"{"command_ids":[]}"#.to_vec()
+        )
+        .await
+        .0,
+        400
+    );
+    let ids_257: Vec<String> = (0..257).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+    assert_eq!(
+        admin_call(
+            Method::POST,
+            "/v1/admin/commands/query".into(),
+            serde_json::json!({ "command_ids": ids_257 })
+                .to_string()
+                .into_bytes()
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        admin_call(
+            Method::POST,
+            "/v1/admin/commands/query".into(),
+            serde_json::json!({ "command_ids": [&completed_id, "not-a-uuid"] })
+                .to_string()
+                .into_bytes()
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        admin_call(
+            Method::POST,
+            "/v1/admin/commands/query".into(),
+            vec![b'x'; 64 * 1024 + 32]
+        )
+        .await
+        .0,
+        413
+    );
+
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn scoped_policy_persistence_restart_emergency_fleet_clear_and_multitier_cascade() {
+    let sk = SigningKey::from_bytes(&[89u8; 32]);
+    let trust = trust_for_key(&sk);
+    let app_json = |v: u64| format!(r#"{{"version":{v},"mode":"observe_only"}}"#);
+
+    let app_fleet_v1 = sign_policy_bundle_scoped(&sk, "fleet", POLICY_KIND_APP, 1, 1, &app_json(1));
+    let app_crm_v2 = sign_policy_bundle_scoped(
+        &sk,
+        "service:crm/espocrm",
+        POLICY_KIND_APP,
+        2,
+        1,
+        &app_json(2),
+    );
+    let app_fleet_v5 = sign_policy_bundle_scoped(&sk, "fleet", POLICY_KIND_APP, 5, 1, &app_json(5));
+
+    let extract_pb_ver = |opt: Option<pb::DsseEnvelope>| -> Option<u64> {
+        let env = opt?;
+        let p: PolicyBundlePayload = serde_json::from_slice(&env.payload).ok()?;
+        Some(p.policy_version)
+    };
+
+    // -------------------------------------------------------------------------
+    // PART A: Single-Master scoped isolation, restart persistence, container
+    // recreate, emergency global v5 > stale service v2 (R1-CRIT-02), and clear
+    // -------------------------------------------------------------------------
+    let dir_a = test_dir("scoped-single");
+    let make_cfg_a = || {
+        let mut cfg = MasterConfig::ephemeral_loopback("M-SCOPED", dir_a.clone());
+        cfg.initial_trust_state = Some(trust.clone());
+        cfg.backcheck.watchdog_tick_ms = 60_000;
+        cfg
+    };
+
+    let id_agent_a;
+    let id_pay;
+    {
+        let node = MasterNode::start(make_cfg_a()).await.unwrap();
+        let mut ctl = AgentServiceClient::connect(format!("http://{}", node.addrs.control_grpc))
+            .await
+            .unwrap();
+        id_agent_a = ctl
+            .register(pb::RegisterRequest {
+                hostname: "crm-pod-1".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                app_name: "crm/espocrm".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .agent_id;
+        id_pay = ctl
+            .register(pb::RegisterRequest {
+                hostname: "pay-pod-1".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                app_name: "payments-api".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .agent_id;
+
+        let drive_single = |node_state: &Arc<xdr_master::state::MasterState>, rid: &str| {
+            for _ in 0..8 {
+                node_state.evaluate_rollouts_tick(unix_now_ms() + 10_000);
+                if matches!(
+                    node_state
+                        .rollout
+                        .lock()
+                        .unwrap()
+                        .get_rollout(rid)
+                        .unwrap()
+                        .state,
+                    RolloutState::Completed { .. }
+                ) {
+                    return;
+                }
+            }
+            panic!("rollout {rid} failed to complete");
+        };
+
+        // Complete fleet v1
+        node.state
+            .submit_rollout(RolloutSubmission {
+                rollout_id: Some("a-fleet-v1".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: app_fleet_v1.clone(),
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        for aid in [&id_agent_a, &id_pay] {
+            ctl.report_health(pb::HealthRequest {
+                agent_id: aid.clone(),
+                health_json: r#"{"appliedAppPolicyVersion":1}"#.into(),
+            })
+            .await
+            .unwrap();
+        }
+        drive_single(&node.state, "a-fleet-v1");
+
+        // Complete service:crm/espocrm v2
+        node.state
+            .submit_rollout(RolloutSubmission {
+                rollout_id: Some("a-crm-v2".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: app_crm_v2.clone(),
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        ctl.report_health(pb::HealthRequest {
+            agent_id: id_agent_a.clone(),
+            health_json: r#"{"appliedAppPolicyVersion":2}"#.into(),
+        })
+        .await
+        .unwrap();
+        drive_single(&node.state, "a-crm-v2");
+
+        // Complete single-agent scope=id_agent_a v3
+        let app_agent_a_v3 =
+            sign_policy_bundle_scoped(&sk, &id_agent_a, POLICY_KIND_APP, 3, 1, &app_json(3));
+        node.state
+            .submit_rollout(RolloutSubmission {
+                rollout_id: Some("a-agent-v3".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: app_agent_a_v3,
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        ctl.report_health(pb::HealthRequest {
+            agent_id: id_agent_a.clone(),
+            health_json: r#"{"appliedAppPolicyVersion":3}"#.into(),
+        })
+        .await
+        .unwrap();
+        drive_single(&node.state, "a-agent-v3");
+
+        // Verify global fleet baseline was NOT overwritten by v2 or v3!
+        assert_eq!(
+            node.state
+                .rollout
+                .lock()
+                .unwrap()
+                .latest_fleet_bundle(POLICY_KIND_APP),
+            Some(&app_fleet_v1)
+        );
+        node.shutdown().await;
+    }
+
+    // Restart MasterNode on same dir_a
+    {
+        let node = MasterNode::start(make_cfg_a()).await.unwrap();
+        let mut ctl = AgentServiceClient::connect(format!("http://{}", node.addrs.control_grpc))
+            .await
+            .unwrap();
+
+        // Recreated crm/espocrm container pod (brand-new UUID!) receives persisted service v2!
+        let crm_new_resp = ctl
+            .register(pb::RegisterRequest {
+                hostname: "crm-pod-recreated".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                app_name: "crm/espocrm".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_ne!(crm_new_resp.agent_id, id_agent_a);
+        assert_eq!(
+            extract_pb_ver(crm_new_resp.app_policy_bundle_dsse),
+            Some(2),
+            "recreated crm/espocrm pod must inherit persisted service_bundles v2 across restart"
+        );
+
+        // Other service payments-api receives global fleet v1!
+        let pay_new_resp = ctl
+            .register(pb::RegisterRequest {
+                hostname: "pay-pod-recreated".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                app_name: "payments-api".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(extract_pb_ver(pay_new_resp.app_policy_bundle_dsse), Some(1));
+
+        // Complete emergency global fleet v5 -> beats stale service v2 for new pods (R1-CRIT-02)!
+        node.state
+            .submit_rollout(RolloutSubmission {
+                rollout_id: Some("a-fleet-v5".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: app_fleet_v5.clone(),
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        for aid in [&crm_new_resp.agent_id, &pay_new_resp.agent_id] {
+            ctl.report_health(pb::HealthRequest {
+                agent_id: aid.clone(),
+                health_json: r#"{"appliedAppPolicyVersion":5}"#.into(),
+            })
+            .await
+            .unwrap();
+        }
+        for _ in 0..8 {
+            node.state.evaluate_rollouts_tick(unix_now_ms() + 10_000);
+            if matches!(
+                node.state
+                    .rollout
+                    .lock()
+                    .unwrap()
+                    .get_rollout("a-fleet-v5")
+                    .unwrap()
+                    .state,
+                RolloutState::Completed { .. }
+            ) {
+                break;
+            }
+        }
+        assert!(matches!(
+            node.state
+                .rollout
+                .lock()
+                .unwrap()
+                .get_rollout("a-fleet-v5")
+                .unwrap()
+                .state,
+            RolloutState::Completed { .. }
+        ));
+
+        let crm_v5_resp = ctl
+            .register(pb::RegisterRequest {
+                hostname: "crm-pod-v5".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                app_name: "crm/espocrm".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            extract_pb_ver(crm_v5_resp.app_policy_bundle_dsse),
+            Some(5),
+            "R1-CRIT-02: emergency global fleet v5 must beat stale service:crm/espocrm v2"
+        );
+
+        // Verify POST /v1/admin/policy-scopes/clear rejects "fleet" (400) and clears service:crm/espocrm (200)
+        let (st_fleet, _) = send_raw_http1(
+            node.addrs.admin_api,
+            None,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/policy-scopes/clear")
+                .header(HOST, node.addrs.admin_api.to_string())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(br#"{"scope":"fleet"}"#)))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_fleet, 400);
+
+        let (st_clr, body_clr) = send_raw_http1(
+            node.addrs.admin_api,
+            None,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/admin/policy-scopes/clear")
+                .header(HOST, node.addrs.admin_api.to_string())
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"scope":"service:crm/espocrm","policy_kind":"app_policy"}"#,
+                )))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_clr, 200);
+        let clr_json: serde_json::Value = serde_json::from_slice(&body_clr).unwrap();
+        assert_eq!(clr_json["cleared"], true);
+        assert_eq!(clr_json["removed_count"], 1);
+        assert_eq!(clr_json["cleared_version"], 2);
+
+        node.shutdown().await;
+    }
+
+    // -------------------------------------------------------------------------
+    // PART B: Multi-tier Leaf -> Sub-Master B -> Parent Master C cascade:
+    // - SubtreeNodeSummary propagates app_name & group
+    // - Parent C selects scoped ring members behind B (no explicit ring_targets)
+    // - MasterRingDispatchPayload passes B's preflight & delivers ONLY to crm leaf
+    // - Completion persists on B & clears stale agent_policy_overrides on B
+    // - Offline sub-Master B_offline catches up on reconnect (R1-HIGH-03)
+    // - POST /v1/admin/policy-scopes/clear on C cascades clear to B & B_offline!
+    // -------------------------------------------------------------------------
+    let dir_c = test_dir("scoped-cas-c");
+    let dir_b = test_dir("scoped-cas-b");
+    let dir_b_off = test_dir("scoped-cas-b-off");
+
+    let mut cfg_c = MasterConfig::ephemeral_loopback("SC-C", dir_c.clone());
+    cfg_c.initial_trust_state = Some(trust.clone());
+    cfg_c.keepalive_interval_secs = 1800;
+    cfg_c.backcheck.watchdog_tick_ms = 60_000;
+    for sm_id in ["SC-B", "SC-B-OFF"] {
+        cfg_c.allowed_sub_masters.push(SubMasterAllowEntry {
+            cert_sha256: String::new(),
+            master_node_id: sm_id.into(),
+            allowed_zone_scope: String::new(),
+            max_descendants: 500,
+        });
+    }
+    let node_c = MasterNode::start(cfg_c).await.unwrap();
+
+    let make_sub_cfg = |id: &str, dir: std::path::PathBuf| {
+        let mut cfg = MasterConfig::ephemeral_loopback(id, dir);
+        cfg.initial_trust_state = Some(trust.clone());
+        cfg.keepalive_interval_secs = 1800;
+        cfg.backcheck.watchdog_tick_ms = 60_000;
+        cfg.upstream_parent = Some(UpstreamParentConfig {
+            control_grpc_endpoint: format!("http://{}", node_c.addrs.control_grpc),
+            control_http_endpoint: None,
+            data_otlp_endpoint: format!("http://{}", node_c.addrs.data_otlp_grpc),
+            data_sink: "otlp-grpc".into(),
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            zone_scope: "zone-sc".into(),
+        });
+        cfg
+    };
+    let node_b = MasterNode::start(make_sub_cfg("SC-B", dir_b.clone()))
+        .await
+        .unwrap();
+
+    // Wait for SC-B to register on SC-C
+    for _ in 0..40 {
+        if node_c.state.fleet.lock().unwrap().get("SC-B").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Register crm-leaf-1 (app_name="crm/espocrm", group="dmz-web") and pay-leaf-1 (app_name="payments-api", group="other") on SC-B
+    let mut ctl_b = AgentServiceClient::connect(format!("http://{}", node_b.addrs.control_grpc))
+        .await
+        .unwrap();
+    let mut crm_labels = HashMap::new();
+    crm_labels.insert("group".into(), "dmz-web".into());
+    let id_crm_leaf = ctl_b
+        .register(pb::RegisterRequest {
+            hostname: "crm-leaf-1".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "crm/espocrm".into(),
+            labels: crm_labels,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+    let mut pay_labels = HashMap::new();
+    pay_labels.insert("group".into(), "other".into());
+    let id_pay_leaf = ctl_b
+        .register(pb::RegisterRequest {
+            hostname: "pay-leaf-1".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "payments-api".into(),
+            labels: pay_labels,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+
+    // Wait for SubtreeNodeSummary to propagate app_name & group to SC-C!
+    let mut routes_propagated = false;
+    for _ in 0..60 {
+        {
+            let cas = node_c.state.cascade.lock().unwrap();
+            if let (Some(rc), Some(rp)) = (cas.get_route(&id_crm_leaf), cas.get_route(&id_pay_leaf))
+                && rc.app_name == "crm/espocrm"
+                && rc.group == "dmz-web"
+                && rp.app_name == "payments-api"
+                && rp.group == "other"
+            {
+                routes_propagated = true;
+            }
+        }
+        if routes_propagated {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        routes_propagated,
+        "SubtreeNodeSummary must propagate app_name and group from SC-B to SC-C"
+    );
+
+    // Complete global fleet v1 on SC-C first so fallback baseline exists
+    node_c
+        .state
+        .submit_rollout(RolloutSubmission {
+            rollout_id: Some("cas-fleet-v1".into()),
+            policy_kind: POLICY_KIND_APP.into(),
+            target_bundle: app_fleet_v1.clone(),
+            rollback_bundle: None,
+            circuit_breaker: CircuitBreakerPolicy {
+                bake_secs: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    for aid in [&id_crm_leaf, &id_pay_leaf] {
+        ctl_b
+            .report_health(pb::HealthRequest {
+                agent_id: aid.clone(),
+                health_json: r#"{"appliedAppPolicyVersion":1}"#.into(),
+            })
+            .await
+            .unwrap();
+    }
+    for _ in 0..60 {
+        node_c.state.evaluate_rollouts_tick(unix_now_ms() + 10_000);
+        if matches!(
+            node_c
+                .state
+                .rollout
+                .lock()
+                .unwrap()
+                .get_rollout("cas-fleet-v1")
+                .unwrap()
+                .state,
+            RolloutState::Completed { .. }
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(matches!(
+        node_c
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .get_rollout("cas-fleet-v1")
+            .unwrap()
+            .state,
+        RolloutState::Completed { .. }
+    ));
+    // Wait for SC-B to persist fleet v1
+    for _ in 0..40 {
+        if node_b
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .latest_fleet_bundle(POLICY_KIND_APP)
+            == Some(&app_fleet_v1)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Attach live Commands streams on SC-B for BOTH leaves (drain any pending v1 first)
+    let (crm_tx, crm_rx) = mpsc::channel::<pb::CommandResult>(8);
+    crm_tx
+        .send(pb::CommandResult {
+            agent_id: id_crm_leaf.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut crm_stream = ctl_b
+        .commands(ReceiverStream::new(crm_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let (pay_tx, pay_rx) = mpsc::channel::<pb::CommandResult>(8);
+    pay_tx
+        .send(pb::CommandResult {
+            agent_id: id_pay_leaf.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut pay_stream = ctl_b
+        .commands(ReceiverStream::new(pay_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    // Drain any already-queued v1 envelopes before submitting v2
+    while let Ok(Ok(Some(_))) =
+        tokio::time::timeout(Duration::from_millis(150), crm_stream.message()).await
+    {}
+    while let Ok(Ok(Some(_))) =
+        tokio::time::timeout(Duration::from_millis(150), pay_stream.message()).await
+    {}
+
+    // Submit service:crm/espocrm v2 on SC-C WITHOUT explicit ring_targets!
+    let crm_rec = node_c
+        .state
+        .submit_rollout(RolloutSubmission {
+            rollout_id: Some("cas-crm-v2".into()),
+            policy_kind: POLICY_KIND_APP.into(),
+            target_bundle: app_crm_v2.clone(),
+            rollback_bundle: None,
+            circuit_breaker: CircuitBreakerPolicy {
+                bake_secs: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        crm_rec.active_ring_members,
+        vec![id_crm_leaf.clone()],
+        "SC-C must select ONLY matching crm/espocrm descendant behind SC-B"
+    );
+
+    // crm-leaf-1 MUST receive v2 via MasterRingDispatchPayload -> SC-B; pay-leaf-1 MUST NOT!
+    let crm_env = tokio::time::timeout(Duration::from_secs(5), crm_stream.message())
+        .await
+        .expect("timed out waiting for scoped v2 on crm-leaf-1")
+        .unwrap()
+        .expect("stream closed");
+    let crm_payload: PolicyBundlePayload = serde_json::from_slice(&crm_env.payload).unwrap();
+    assert_eq!(crm_payload.policy_version, 2);
+    assert_eq!(crm_payload.scope, "service:crm/espocrm");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), pay_stream.message())
+            .await
+            .is_err(),
+        "payments-api leaf MUST NOT receive service:crm/espocrm dispatch"
+    );
+
+    // crm-leaf-1 applies v2 -> propagates SC-B -> SC-C -> SC-C completes & broadcasts v2 to SC-B!
+    ctl_b
+        .report_health(pb::HealthRequest {
+            agent_id: id_crm_leaf.clone(),
+            health_json: r#"{"appliedAppPolicyVersion":2}"#.into(),
+        })
+        .await
+        .unwrap();
+
+    let mut completed_and_synced_on_b = false;
+    for _ in 0..80 {
+        node_c.state.evaluate_rollouts_tick(unix_now_ms() + 10_000);
+        let c_done = matches!(
+            node_c
+                .state
+                .rollout
+                .lock()
+                .unwrap()
+                .get_rollout("cas-crm-v2")
+                .unwrap()
+                .state,
+            RolloutState::Completed { .. }
+        );
+        let b_persisted = node_b
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .scoped_service_bundle("crm/espocrm", POLICY_KIND_APP)
+            == Some(&app_crm_v2);
+        let b_override_cleared = node_b
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .agent_override_for(&id_crm_leaf, POLICY_KIND_APP)
+            .is_none();
+        if c_done && b_persisted && b_override_cleared {
+            completed_and_synced_on_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed_and_synced_on_b,
+        "SC-C completion must persist service:crm/espocrm v2 on SC-B and clear stale agent_policy_overrides"
+    );
+
+    // New crm pod registering on SC-B gets v2 directly from SC-B's persisted service_bundles!
+    let crm_new_on_b = ctl_b
+        .register(pb::RegisterRequest {
+            hostname: "crm-leaf-new".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "crm/espocrm".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(extract_pb_ver(crm_new_on_b.app_policy_bundle_dsse), Some(2));
+
+    // Previously-offline sub-Master SC-B-OFF starts up & registers on SC-C -> automatically catches up v1 & v2 (R1-HIGH-03)!
+    let node_b_off = MasterNode::start(make_sub_cfg("SC-B-OFF", dir_b_off.clone()))
+        .await
+        .unwrap();
+    let mut b_off_caught_up = false;
+    for _ in 0..80 {
+        {
+            let r = node_b_off.state.rollout.lock().unwrap();
+            if r.latest_fleet_bundle(POLICY_KIND_APP) == Some(&app_fleet_v1)
+                && r.scoped_service_bundle("crm/espocrm", POLICY_KIND_APP) == Some(&app_crm_v2)
+            {
+                b_off_caught_up = true;
+            }
+        }
+        if b_off_caught_up {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        b_off_caught_up,
+        "R1-HIGH-03: offline sub-Master SC-B-OFF must automatically catch up persisted fleet & service bundles on connect"
+    );
+
+    // Clear service:crm/espocrm on Parent SC-C -> cascades PAYLOAD_TYPE_MASTER_SCOPE_CLEAR to SC-B and SC-B-OFF!
+    let (clr_st, clr_body) = send_raw_http1(
+        node_c.addrs.admin_api,
+        None,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/admin/policy-scopes/clear")
+            .header(HOST, node_c.addrs.admin_api.to_string())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"scope":"service:crm/espocrm","policy_kind":"app_policy"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(clr_st, 200);
+    let clr_val: serde_json::Value = serde_json::from_slice(&clr_body).unwrap();
+    assert_eq!(clr_val["cleared"], true);
+    assert_eq!(clr_val["cleared_version"], 2);
+
+    let mut both_cleared = false;
+    for _ in 0..60 {
+        let b_cleared = node_b
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .scoped_service_bundle("crm/espocrm", POLICY_KIND_APP)
+            .is_none();
+        let b_off_cleared = node_b_off
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .scoped_service_bundle("crm/espocrm", POLICY_KIND_APP)
+            .is_none();
+        if b_cleared && b_off_cleared {
+            both_cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        both_cleared,
+        "scope clear on Parent SC-C must cascade to both SC-B and SC-B-OFF"
+    );
+
+    // After cascading clear, a newly registering crm pod on SC-B falls back cleanly to fleet v1!
+    let crm_after_clear = ctl_b
+        .register(pb::RegisterRequest {
+            hostname: "crm-leaf-after-clear".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "crm/espocrm".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        extract_pb_ver(crm_after_clear.app_policy_bundle_dsse),
+        Some(1)
+    );
+
+    node_b_off.shutdown().await;
+    node_b.shutdown().await;
+    node_c.shutdown().await;
+    for d in [dir_a, dir_c, dir_b, dir_b_off] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[tokio::test]
+async fn offline_submaster_catches_up_scope_clear_tombstones_and_blocks_stale_ring_override_resurrection()
+ {
+    let sk = SigningKey::from_bytes(&[97u8; 32]);
+    let trust = TrustState {
+        root: None,
+        command_signer: Some(RoleKey {
+            pubkey: sk.verifying_key().to_bytes(),
+            key_epoch: 1,
+            min_valid_key_epoch: 1,
+        }),
+        policy_signer: None,
+        release_signer: None,
+    };
+
+    let sign_app = |scope: &str, v: u64| {
+        let payload = PolicyBundlePayload {
+            scope: scope.into(),
+            policy_kind: POLICY_KIND_APP.into(),
+            policy_version: v,
+            key_epoch: 1,
+            raw_policy: format!(r#"{{"version":{v},"mode":"observe_only"}}"#),
+        };
+        DsseDoc::from_pb(&dsse::sign(
+            PAYLOAD_TYPE_POLICY_BUNDLE,
+            serde_json::to_vec(&payload).unwrap(),
+            &sk,
+        ))
+    };
+    let extract_pb_ver = |env: Option<pb::DsseEnvelope>| -> Option<u64> {
+        let e = env?;
+        serde_json::from_slice::<PolicyBundlePayload>(&e.payload)
+            .ok()
+            .map(|p| p.policy_version)
+    };
+
+    let app_fleet_v1 = sign_app("fleet", 1);
+    let app_crm_v2 = sign_app("service:crm/espocrm", 2);
+    let app_subset_v2 = sign_app("fleet", 2);
+    let app_fleet_v5 = sign_app("fleet", 5);
+
+    let dir_c = test_dir("r2a-tomb-c");
+    let dir_b_off = test_dir("r2a-tomb-boff");
+
+    let mut cfg_c = MasterConfig::ephemeral_loopback("R2C", dir_c.clone());
+    cfg_c.initial_trust_state = Some(trust.clone());
+    cfg_c.keepalive_interval_secs = 1800;
+    cfg_c.backcheck.watchdog_tick_ms = 60_000;
+    cfg_c.allowed_sub_masters.push(SubMasterAllowEntry {
+        cert_sha256: String::new(),
+        master_node_id: "R2B".into(),
+        allowed_zone_scope: String::new(),
+        max_descendants: 500,
+    });
+    let node_c = MasterNode::start(cfg_c).await.unwrap();
+
+    let make_sub_cfg = |dir: std::path::PathBuf| {
+        let mut cfg = MasterConfig::ephemeral_loopback("R2B", dir);
+        cfg.initial_trust_state = Some(trust.clone());
+        cfg.keepalive_interval_secs = 1800;
+        cfg.backcheck.watchdog_tick_ms = 60_000;
+        cfg.upstream_parent = Some(UpstreamParentConfig {
+            control_grpc_endpoint: format!("http://{}", node_c.addrs.control_grpc),
+            control_http_endpoint: None,
+            data_otlp_endpoint: format!("http://{}", node_c.addrs.data_otlp_grpc),
+            data_sink: "otlp-grpc".into(),
+            ca_pem: None,
+            client_cert_pem: None,
+            client_key_pem: None,
+            zone_scope: "zone-r2".into(),
+        });
+        cfg
+    };
+
+    // 1. Start sub-Master R2B, register leaf crm-leaf-r2, persist fleet v1 & service:crm/espocrm v2 on R2C -> R2B!
+    let node_b_1 = MasterNode::start(make_sub_cfg(dir_b_off.clone()))
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if node_c.state.fleet.lock().unwrap().get("R2B").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut ctl_b1 = AgentServiceClient::connect(format!("http://{}", node_b_1.addrs.control_grpc))
+        .await
+        .unwrap();
+    let leaf_id = ctl_b1
+        .register(pb::RegisterRequest {
+            hostname: "crm-leaf-r2".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "crm/espocrm".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+
+    // Wait for leaf_id route propagation to R2C
+    for _ in 0..60 {
+        if node_c
+            .state
+            .cascade
+            .lock()
+            .unwrap()
+            .get_route(&leaf_id)
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Complete fleet v1 & service:crm/espocrm v2 on R2C
+    for (rid, doc, ver) in [
+        ("r2-fleet-v1", app_fleet_v1.clone(), 1u64),
+        ("r2-crm-v2", app_crm_v2.clone(), 2u64),
+    ] {
+        node_c
+            .state
+            .submit_rollout(RolloutSubmission {
+                rollout_id: Some(rid.into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: doc,
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        ctl_b1
+            .report_health(pb::HealthRequest {
+                agent_id: leaf_id.clone(),
+                health_json: format!(r#"{{"appliedAppPolicyVersion":{ver}}}"#),
+            })
+            .await
+            .unwrap();
+        for _ in 0..60 {
+            node_c.state.evaluate_rollouts_tick(unix_now_ms() + 10_000);
+            if matches!(
+                node_c
+                    .state
+                    .rollout
+                    .lock()
+                    .unwrap()
+                    .get_rollout(rid)
+                    .unwrap()
+                    .state,
+                RolloutState::Completed { .. }
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // Confirm R2B persisted BOTH fleet v1 and service:crm/espocrm v2 to disk!
+    let mut b1_has_v2 = false;
+    for _ in 0..60 {
+        {
+            let r = node_b_1.state.rollout.lock().unwrap();
+            if r.latest_fleet_bundle(POLICY_KIND_APP) == Some(&app_fleet_v1)
+                && r.scoped_service_bundle("crm/espocrm", POLICY_KIND_APP) == Some(&app_crm_v2)
+            {
+                b1_has_v2 = true;
+            }
+        }
+        if b1_has_v2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        b1_has_v2,
+        "R2B must persist fleet v1 & service:crm/espocrm v2"
+    );
+
+    // 2. Take R2B completely OFFLINE!
+    node_b_1.shutdown().await;
+
+    // 3. While R2B is OFFLINE, clear service:crm/espocrm on Parent R2C -> persists tombstone v2!
+    let (st_clr, _) = send_raw_http1(
+        node_c.addrs.admin_api,
+        None,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/admin/policy-scopes/clear")
+            .header(HOST, node_c.addrs.admin_api.to_string())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(
+                br#"{"scope":"service:crm/espocrm","policy_kind":"app_policy"}"#,
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_clr, 200);
+    assert_eq!(
+        node_c
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .persisted_cleared_scope_tombstones(),
+        vec![(
+            "service:crm/espocrm".to_string(),
+            POLICY_KIND_APP.to_string(),
+            2
+        )]
+    );
+
+    // 4. Restart R2B from the SAME dir_b_off (still holding persisted service:crm/espocrm v2 on disk!):
+    //    R2C MUST replay the persisted tombstone BEFORE active bundles so R2B deletes stale v2!
+    let node_b_2 = MasterNode::start(make_sub_cfg(dir_b_off.clone()))
+        .await
+        .unwrap();
+    let mut b2_tombstone_applied = false;
+    for _ in 0..80 {
+        {
+            let r = node_b_2.state.rollout.lock().unwrap();
+            if r.scoped_service_bundle("crm/espocrm", POLICY_KIND_APP)
+                .is_none()
+                && r.latest_fleet_bundle(POLICY_KIND_APP) == Some(&app_fleet_v1)
+            {
+                b2_tombstone_applied = true;
+            }
+        }
+        if b2_tombstone_applied {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        b2_tombstone_applied,
+        "R2A-HIGH-03: offline/restarted sub-Master R2B must clean cleared service:crm/espocrm v2 via replayed tombstone on reconnect"
+    );
+
+    let mut ctl_b2 = AgentServiceClient::connect(format!("http://{}", node_b_2.addrs.control_grpc))
+        .await
+        .unwrap();
+    let crm_after_tombstone = ctl_b2
+        .register(pb::RegisterRequest {
+            hostname: "crm-after-offline-clear".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "crm/espocrm".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        extract_pb_ver(crm_after_tombstone.app_policy_bundle_dsse),
+        Some(1),
+        "R2A-HIGH-03: new crm pod on reconnected R2B must fall back to fleet v1"
+    );
+    let leaf_r2_id = crm_after_tombstone.agent_id;
+
+    // Wait for leaf_r2_id to propagate to R2C
+    for _ in 0..60 {
+        if node_c
+            .state
+            .cascade
+            .lock()
+            .unwrap()
+            .get_route(&leaf_r2_id)
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 5. R2A-CRIT-01: Complete an explicit ring_targets subset v2 targeting leaf_r2_id (persisting
+    //    agent_bundles[leaf_r2_id] = v2), THEN complete emergency Fleet v5 on R2C -> R2B.
+    let mut rt = BTreeMap::new();
+    rt.insert(RolloutRing::Canary, vec![leaf_r2_id.clone()]);
+    node_c
+        .state
+        .submit_rollout(RolloutSubmission {
+            rollout_id: Some("r2-subset-v2".into()),
+            policy_kind: POLICY_KIND_APP.into(),
+            target_bundle: app_subset_v2.clone(),
+            rollback_bundle: None,
+            circuit_breaker: CircuitBreakerPolicy {
+                ring_targets: rt,
+                bake_secs: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    ctl_b2
+        .report_health(pb::HealthRequest {
+            agent_id: leaf_r2_id.clone(),
+            health_json: r#"{"appliedAppPolicyVersion":2}"#.into(),
+        })
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        node_c.state.evaluate_rollouts_tick(unix_now_ms() + 10_000);
+        if matches!(
+            node_c
+                .state
+                .rollout
+                .lock()
+                .unwrap()
+                .get_rollout("r2-subset-v2")
+                .unwrap()
+                .state,
+            RolloutState::Completed { .. }
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Complete emergency global Fleet v5 on R2C -> broadcasts v5 to R2B
+    node_c
+        .state
+        .submit_rollout(RolloutSubmission {
+            rollout_id: Some("r2-fleet-v5".into()),
+            policy_kind: POLICY_KIND_APP.into(),
+            target_bundle: app_fleet_v5.clone(),
+            rollback_bundle: None,
+            circuit_breaker: CircuitBreakerPolicy {
+                bake_secs: 0,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    ctl_b2
+        .report_health(pb::HealthRequest {
+            agent_id: leaf_r2_id.clone(),
+            health_json: r#"{"appliedAppPolicyVersion":5}"#.into(),
+        })
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        node_c.state.evaluate_rollouts_tick(unix_now_ms() + 10_000);
+        if matches!(
+            node_c
+                .state
+                .rollout
+                .lock()
+                .unwrap()
+                .get_rollout("r2-fleet-v5")
+                .unwrap()
+                .state,
+            RolloutState::Completed { .. }
+        ) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for _ in 0..60 {
+        if node_b_2
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .latest_fleet_bundle(POLICY_KIND_APP)
+            == Some(&app_fleet_v5)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Restart R2B so it triggers full reconnect catch-up from R2C (which STILL holds stale agent_bundles[leaf_r2_id]=v2 alongside latest_bundles=v5!).
+    node_b_2.shutdown().await;
+    let node_b_3 = MasterNode::start(make_sub_cfg(dir_b_off.clone()))
+        .await
+        .unwrap();
+    let mut ctl_b3 = AgentServiceClient::connect(format!("http://{}", node_b_3.addrs.control_grpc))
+        .await
+        .unwrap();
+    // Re-register the same leaf_r2_id on R2B (triggers subtree propagation + newly_added_descendants catch-up)
+    // and verify it resolves Fleet v5 (NEVER resurrected stale v2!)
+    let leaf_peer =
+        xdr_master::conduits::tls_util::PeerIdentity::plaintext("10.0.19.5:50000".parse().unwrap());
+    let mut leaf_reg_ok = false;
+    for _ in 0..40 {
+        let bundle = node_b_3
+            .state
+            .handle_register(
+                &leaf_peer,
+                xdr_master::fleet::RegistrationInput {
+                    requested_agent_id: Some(leaf_r2_id.clone()),
+                    hostname: "crm-after-offline-clear".into(),
+                    probe_layer: pb::ProbeLayer::Application as i32,
+                    app_name: "crm/espocrm".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let ver = bundle
+            .app_policy_bundle_dsse
+            .and_then(|d| d.to_pb().ok())
+            .and_then(|e| extract_pb_ver(Some(e)));
+        if ver == Some(5) {
+            leaf_reg_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        leaf_reg_ok,
+        "R2A-CRIT-01: reconnecting sub-Master must NOT resurrect stale agent_bundles v2 over emergency Fleet v5"
+    );
+
+    // Wait briefly for R2B -> R2C subtree report & any newly_added_descendants catch-up to settle
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        node_b_3
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .agent_override_for(&leaf_r2_id, POLICY_KIND_APP)
+            .is_none(),
+        "R2A-CRIT-01: newly_added_descendants catch-up must NOT resurrect stale v2 override over Fleet v5"
+    );
+
+    // Even if a stale MasterRingDispatchPayload(v2) is explicitly pushed from R2C to R2B over the live
+    // gRPC stream, R2B MUST ignore it (neither setting agent_policy_overrides nor pushing v2 to leaf_r2_id)!
+    let (leaf_tx, leaf_rx) = mpsc::channel::<pb::CommandResult>(8);
+    leaf_tx
+        .send(pb::CommandResult {
+            agent_id: leaf_r2_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut leaf_stream = ctl_b3
+        .commands(ReceiverStream::new(leaf_rx))
+        .await
+        .unwrap()
+        .into_inner();
+    while let Ok(Ok(Some(_))) =
+        tokio::time::timeout(Duration::from_millis(150), leaf_stream.message()).await
+    {}
+
+    let stale_ring_doc = DsseDoc::from_pb(&pb::DsseEnvelope {
+        payload_type: xdr_master::state::PAYLOAD_TYPE_MASTER_RING_DISPATCH.to_string(),
+        payload: serde_json::to_vec(&serde_json::json!({
+            "target_agent_ids": [&leaf_r2_id],
+            "policy_bundle_dsse": &app_subset_v2,
+        }))
+        .unwrap(),
+        signatures: Vec::new(),
+    });
+    node_c
+        .state
+        .rollout
+        .lock()
+        .unwrap()
+        .enqueue_envelope("R2B", stale_ring_doc);
+    node_c.state.push_live_if_connected("R2B");
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(400), leaf_stream.message())
+            .await
+            .is_err(),
+        "R2A-CRIT-01: sub-Master R2B must NOT push stale MasterRingDispatchPayload(v2) over emergency Fleet v5"
+    );
+    assert!(
+        node_b_3
+            .state
+            .rollout
+            .lock()
+            .unwrap()
+            .agent_override_for(&leaf_r2_id, POLICY_KIND_APP)
+            .is_none(),
+        "R2A-CRIT-01: sub-Master R2B must NOT store stale v2 override over Fleet v5"
+    );
+
+    node_b_3.shutdown().await;
+    node_c.shutdown().await;
+    for d in [dir_c, dir_b_off] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

@@ -138,8 +138,11 @@ func TestEndToEndHTTPMiddlewareTraceparentCircuitIsolationAndSurgicalBlock(t *te
 	if capturedBody != `{"note":"fast-shipping"}` {
 		t.Fatalf("request body was not restored losslessly: got %q", capturedBody)
 	}
-	if capturedScope == nil || capturedScope.TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" || capturedScope.ClientIP != "198.51.100.7" {
-		t.Fatalf("unexpected extracted RequestScope: %+v", capturedScope)
+	if capturedScope == nil ||
+		capturedScope.TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" ||
+		capturedScope.ClientIP != "192.0.2.1" ||
+		capturedScope.PeerIP != "192.0.2.1" {
+		t.Fatalf("unexpected extracted RequestScope (must refuse spoofed XFF without TrustedProxies): %+v", capturedScope)
 	}
 
 	// 3. Surgical 403 block on SQL injection inside handler (no server crash).
@@ -1052,6 +1055,546 @@ func TestEndToEndTemplateVariableNodeAndCustomDelims(t *testing.T) {
 	if err := detectors.CheckTemplateWithDelims(ctx, eng, `Hello <% $name := .Name %><% $name %>`, "<%", "%>"); err != nil {
 		t.Fatalf("expected safe custom-delim template to pass, got err=%v", err)
 	}
+}
+
+func TestEndToEndClientIPBlockTrustedProxyXFFRetentionAndHealthDegrade(t *testing.T) {
+	ctx := t.Context()
+
+	const blockPolicy = `{
+		"version": 1,
+		"mode": "compatible",
+		"blocked_client_cidrs": ["198.51.100.0/24"]
+	}`
+	const observePolicy = `{
+		"version": 1,
+		"mode": "observe_only",
+		"blocked_client_cidrs": ["198.51.100.0/24"]
+	}`
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	// 1. Public direct peer 192.0.2.1 + forged XFF 198.51.100.7 (no TrustedProxies) -> 200 OK, active.
+	t.Run("public_peer_forged_xff_ignored", func(t *testing.T) {
+		eng := newTestEngine(t, rasp.Config{
+			AgentID:                  "e2e-ipblock-pub",
+			ServiceName:              "shop-api",
+			AllowUnsignedLocalPolicy: true,
+			InitialPolicyJSON:        blockPolicy,
+		})
+		h := eng.Middleware()(okHandler)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/catalog", nil)
+		req.RemoteAddr = "192.0.2.1:41234"
+		req.Header.Set("X-Forwarded-For", "198.51.100.7")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for public peer with forged XFF, got %d (%s)", rr.Code, rr.Body.String())
+		}
+		snap, err := eng.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health failed: %v", err)
+		}
+		if snap.HealthState != "active" || snap.DegradeReason != "" {
+			t.Fatalf("expected active health with empty DegradeReason, got %+v", snap)
+		}
+	})
+
+	// 2. Private peer 10.0.0.5 + forged XFF 198.51.100.7 (no TrustedProxies) -> 200 OK + degraded health (R1-HIGH-07).
+	t.Run("private_peer_forged_xff_degrades_health", func(t *testing.T) {
+		eng := newTestEngine(t, rasp.Config{
+			AgentID:                  "e2e-ipblock-priv",
+			ServiceName:              "shop-api",
+			AllowUnsignedLocalPolicy: true,
+			InitialPolicyJSON:        blockPolicy,
+		})
+		h := eng.Middleware()(okHandler)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/catalog", nil)
+		req.RemoteAddr = "10.0.0.5:51234"
+		req.Header.Set("X-Forwarded-For", "198.51.100.7")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK for unconfigured private proxy, got %d (%s)", rr.Code, rr.Body.String())
+		}
+		snap, err := eng.Health(ctx)
+		if err != nil {
+			t.Fatalf("Health failed: %v", err)
+		}
+		if snap.HealthState != "degraded" || snap.DegradeReason != "untrusted_xff_proxy_unconfigured" {
+			t.Fatalf("expected degraded health with degradeReason=untrusted_xff_proxy_unconfigured, got %+v", snap)
+		}
+		rawHealth, err := eng.HealthJSON(ctx)
+		if err != nil {
+			t.Fatalf("HealthJSON failed: %v", err)
+		}
+		if !strings.Contains(string(rawHealth), `"degradeReason":"untrusted_xff_proxy_unconfigured"`) {
+			t.Fatalf("expected degradeReason in HealthJSON, got %s", string(rawHealth))
+		}
+	})
+
+	// 3. TrustedProxies + 65 dummy headers before XFF (R1-CRIT-01) -> HTTP 403 + OCSF 6003 client_ip_blocklist.
+	t.Run("trusted_proxy_65_dummy_headers_and_oversized_xff_blocked", func(t *testing.T) {
+		eng := newTestEngine(t, rasp.Config{
+			AgentID:                  "e2e-ipblock-trusted",
+			ServiceName:              "shop-api",
+			TrustedProxies:           "192.0.2.0/24,10.0.0.0/8",
+			AllowUnsignedLocalPolicy: true,
+			InitialPolicyJSON:        blockPolicy,
+		})
+		h := eng.Middleware()(okHandler)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		req.RemoteAddr = "192.0.2.9:43210"
+		for i := range 65 {
+			req.Header.Add("X-Dummy-"+strconv.Itoa(i), "padding-value-"+strconv.Itoa(i))
+		}
+		req.Header.Add("X-Forwarded-For", "203.0.113.9, 198.51.100.7, 10.0.0.1")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected HTTP 403 for trusted XFF blocked client IP, got %d (%s)", rr.Code, rr.Body.String())
+		}
+		if rr.Header().Get("X-XDR-RASP-Rule") != "appsec.client_ip_blocked" {
+			t.Fatalf("unexpected X-XDR-RASP-Rule: %q", rr.Header().Get("X-XDR-RASP-Rule"))
+		}
+
+		jsonl, err := eng.PopEventsJSONL(ctx, 16)
+		if err != nil {
+			t.Fatalf("PopEventsJSONL failed: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(jsonl), "\n")
+		if len(lines) == 0 || lines[0] == "" {
+			t.Fatalf("expected OCSF 6003 event after client IP block, got empty JSONL")
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(lines[0]), &ev); err != nil {
+			t.Fatalf("unmarshal OCSF JSONL: %v\nline=%s", err, lines[0])
+		}
+		if gotClass, _ := ev["class_uid"].(float64); uint32(gotClass) != raspctx.OCSFClassEntryPatch {
+			t.Fatalf("expected class_uid=6003, got %v (event=%s)", ev["class_uid"], lines[0])
+		}
+		if blocked, _ := ev["blocked"].(bool); !blocked {
+			t.Fatalf("expected blocked=true, got %v (event=%s)", ev["blocked"], lines[0])
+		}
+		raspObj, _ := ev["xdr_rasp"].(map[string]any)
+		if raspObj["rule_id"] != "appsec.client_ip_blocked" || raspObj["sink_category"] != "client_ip_blocklist" {
+			t.Fatalf("unexpected xdr_rasp fields: %+v", raspObj)
+		}
+
+		// Oversized > 4 KiB adversarial XFF prefix must trim from LEFT so rightmost hops stay intact.
+		hugeXFF := strings.Repeat("198.18.0.1, ", 450) + "203.0.113.9, 198.51.100.8, 10.0.0.1"
+		reqHuge := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		reqHuge.RemoteAddr = "192.0.2.9:43211"
+		reqHuge.Header.Add("X-Forwarded-For", hugeXFF)
+		rrHuge := httptest.NewRecorder()
+		h.ServeHTTP(rrHuge, reqHuge)
+		if rrHuge.Code != http.StatusForbidden {
+			t.Fatalf("expected HTTP 403 for oversized XFF with blocked rightmost hop, got %d (%s)", rrHuge.Code, rrHuge.Body.String())
+		}
+	})
+
+	// 4. observe_only mode -> 200 OK + would_block (blocked=false, sink_category="client_ip_blocklist").
+	t.Run("observe_only_allows_and_emits_would_block", func(t *testing.T) {
+		eng := newTestEngine(t, rasp.Config{
+			AgentID:                  "e2e-ipblock-obs",
+			ServiceName:              "shop-api",
+			TrustedProxies:           "192.0.2.0/24,10.0.0.0/8",
+			AllowUnsignedLocalPolicy: true,
+			InitialPolicyJSON:        observePolicy,
+		})
+		h := eng.Middleware()(okHandler)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		req.RemoteAddr = "192.0.2.9:43212"
+		for i := range 65 {
+			req.Header.Add("X-Dummy-"+strconv.Itoa(i), "v")
+		}
+		req.Header.Add("X-Forwarded-For", "203.0.113.9, 198.51.100.7, 10.0.0.1")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK in observe_only mode, got %d (%s)", rr.Code, rr.Body.String())
+		}
+
+		jsonl, err := eng.PopEventsJSONL(ctx, 16)
+		if err != nil {
+			t.Fatalf("PopEventsJSONL failed: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(jsonl), "\n")
+		if len(lines) == 0 || lines[0] == "" {
+			t.Fatalf("expected OCSF 6003 would_block event, got empty JSONL")
+		}
+		var ev map[string]any
+		if err := json.Unmarshal([]byte(lines[0]), &ev); err != nil {
+			t.Fatalf("unmarshal OCSF JSONL: %v", err)
+		}
+		if gotClass, _ := ev["class_uid"].(float64); uint32(gotClass) != raspctx.OCSFClassEntryPatch {
+			t.Fatalf("expected class_uid=6003, got %v", ev["class_uid"])
+		}
+		if blocked, ok := ev["blocked"].(bool); !ok || blocked {
+			t.Fatalf("expected blocked=false in observe_only, got %v (event=%s)", ev["blocked"], lines[0])
+		}
+		raspObj, _ := ev["xdr_rasp"].(map[string]any)
+		if raspObj["enforcement_action"] != "would_block" ||
+			raspObj["rule_id"] != "appsec.client_ip_blocked" ||
+			raspObj["sink_category"] != "client_ip_blocklist" {
+			t.Fatalf("unexpected observe_only xdr_rasp fields: %+v", raspObj)
+		}
+	})
+}
+
+func signScopedDSSEPolicy(t *testing.T, priv ed25519.PrivateKey, scope string, version uint64, rawPolicy string) []byte {
+	t.Helper()
+	const payloadType = "application/vnd.xdr.policy-bundle.v1+json"
+	pub := priv.Public().(ed25519.PublicKey)
+	keyID := sha256.Sum256(pub)
+
+	bundle, err := json.Marshal(map[string]any{
+		"scope":          scope,
+		"policy_kind":    "app_policy",
+		"policy_version": version,
+		"key_epoch":      1,
+		"raw_policy":     rawPolicy,
+	})
+	if err != nil {
+		t.Fatalf("marshal bundle: %v", err)
+	}
+
+	var pae bytes.Buffer
+	pae.WriteString("DSSEv1 ")
+	pae.WriteString(strconv.Itoa(len(payloadType)))
+	pae.WriteByte(' ')
+	pae.WriteString(payloadType)
+	pae.WriteByte(' ')
+	pae.WriteString(strconv.Itoa(len(bundle)))
+	pae.WriteByte(' ')
+	pae.Write(bundle)
+
+	sig := ed25519.Sign(priv, pae.Bytes())
+	doc, err := json.Marshal(map[string]any{
+		"payloadType": payloadType,
+		"payload":     base64.StdEncoding.EncodeToString(bundle),
+		"signatures": []map[string]any{
+			{
+				"keyid": hex.EncodeToString(keyID[:]),
+				"sig":   base64.StdEncoding.EncodeToString(sig),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal dsse: %v", err)
+	}
+	return doc
+}
+
+func TestEndToEndEnvPropagationTrustedProxiesGroupHostnameAndPeerIPPresent(t *testing.T) {
+	ctx := t.Context()
+
+	// R1-HIGH-02: RequestScope with only PeerIP must report IsPresent() == true.
+	if !(&raspctx.RequestScope{PeerIP: "10.0.0.1"}).IsPresent() {
+		t.Fatalf("RequestScope{PeerIP} must report IsPresent() == true")
+	}
+
+	// Invalid XDR_GROUP (spaces / forbidden chars) must fail closed in Wasm init.
+	t.Run("invalid_xdr_group_fails_closed", func(t *testing.T) {
+		t.Setenv("XDR_GROUP", "bad group!")
+		if eng, err := rasp.New(ctx, rasp.Config{ServiceName: "env-fail-svc"}); err == nil {
+			_ = eng.Close(ctx)
+			t.Fatalf("expected invalid XDR_GROUP to fail closed")
+		}
+	})
+
+	// Valid XDR_TRUSTED_PROXIES, XDR_GROUP, and XDR_HOSTNAME propagate into Wasm sandbox.
+	t.Run("valid_env_propagation", func(t *testing.T) {
+		t.Setenv("XDR_TRUSTED_PROXIES", "10.0.0.0/8")
+		t.Setenv("XDR_GROUP", "canary-eu")
+		t.Setenv("XDR_HOSTNAME", "pod-rasp-go-01")
+
+		seed := bytes.Repeat([]byte{0x61}, ed25519.SeedSize)
+		priv := ed25519.NewKeyFromSeed(seed)
+		pub := priv.Public().(ed25519.PublicKey)
+		trustJSON, _ := json.Marshal(map[string]any{
+			"policy_signer": map[string]any{
+				"pubkey":              hex.EncodeToString(pub),
+				"key_epoch":           1,
+				"min_valid_key_epoch": 1,
+			},
+		})
+
+		eng := newTestEngine(t, rasp.Config{
+			AgentID:        "env-agent-01",
+			ServiceName:    "checkout-svc",
+			TrustStateJSON: string(trustJSON),
+		})
+
+		// Mismatched group scope must be rejected; matching group:canary-eu must succeed.
+		badGroup := signScopedDSSEPolicy(t, priv, "group:prod-us", 2, `{"version":2,"mode":"enforcing"}`)
+		if err := eng.ApplyPolicyDSSE(ctx, badGroup, nil); err == nil {
+			t.Fatalf("expected mismatched group:prod-us DSSE policy to be rejected")
+		}
+
+		goodGroup := signScopedDSSEPolicy(t, priv, "group:canary-eu", 2, `{
+			"version": 2,
+			"mode": "compatible",
+			"blocked_client_cidrs": ["198.51.100.0/24"]
+		}`)
+		if err := eng.ApplyPolicyDSSE(ctx, goodGroup, nil); err != nil {
+			t.Fatalf("expected matching group:canary-eu DSSE policy to apply, got: %v", err)
+		}
+
+		// Verify XDR_TRUSTED_PROXIES from env enabled trusted proxy extraction AND XDR_HOSTNAME reached OCSF JSONL.
+		v, err := eng.CheckEntry(ctx, &raspctx.RequestScope{
+			PeerIP: "10.0.0.1",
+			Headers: []raspctx.HeaderKV{
+				{Name: "X-Forwarded-For", Value: "198.51.100.42"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckEntry failed: %v", err)
+		}
+		if !v.ShouldBlock() || v.EffectiveHTTPStatus() != http.StatusForbidden || v.RuleID != "appsec.client_ip_blocked" {
+			t.Fatalf("expected 403 client IP block via XDR_TRUSTED_PROXIES env, got %+v", v)
+		}
+
+		jsonl, err := eng.PopEventsJSONL(ctx, 8)
+		if err != nil {
+			t.Fatalf("PopEventsJSONL failed: %v", err)
+		}
+		if !strings.Contains(jsonl, `"hostname":"pod-rasp-go-01"`) {
+			t.Fatalf("expected XDR_HOSTNAME in OCSF event JSONL, got:\n%s", jsonl)
+		}
+	})
+}
+
+func TestEndToEndFailClosedXFFTruncationAndGroupLabelFallback(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. R2B-HIGH-02: Multi-header XFF where newer header consumes 4086 bytes (remaining = 10)
+	//    and older header is "1.2.3.4, 198.51.100.7" MUST drop the older header cleanly
+	//    (NEVER slice mid-IP to "8.51.100.7"!).
+	t.Run("multi_header_drops_unaligned_older_xff_never_mid_ip_slices", func(t *testing.T) {
+		newer4086 := "10.0.0.1," + strings.Repeat(" ", 4069) + "10.0.0.1"
+		if len(newer4086) != 4086 {
+			t.Fatalf("expected newer4086 len 4086, got %d", len(newer4086))
+		}
+		bounded := raspctx.BoundHeaders([]raspctx.HeaderKV{
+			{Name: "X-Forwarded-For", Value: "1.2.3.4, 198.51.100.7"},
+			{Name: "X-Forwarded-For", Value: newer4086},
+		})
+		if len(bounded) != 1 || bounded[0].Value != newer4086 {
+			t.Fatalf("expected older XFF dropped cleanly, got %+v", bounded)
+		}
+		for _, h := range bounded {
+			if strings.Contains(h.Value, "8.51.100.7") {
+				t.Fatalf("older XFF was sliced mid-IP into %q", h.Value)
+			}
+		}
+
+		// End-to-end: blocking 8.51.100.0/24 MUST NOT fire on the multi-header request!
+		eng := newTestEngine(t, rasp.Config{
+			AgentID:                  "e2e-r2b-high02",
+			ServiceName:              "shop-api",
+			TrustedProxies:           "10.0.0.0/8",
+			AllowUnsignedLocalPolicy: true,
+			InitialPolicyJSON:        `{"version":1,"mode":"compatible","sinks":{"virtual_patches":false},"blocked_client_cidrs":["8.51.100.0/24"]}`,
+		})
+		v, err := eng.CheckEntry(ctx, &raspctx.RequestScope{
+			PeerIP: "10.0.0.5",
+			Method: http.MethodGet,
+			Path:   "/api/orders",
+			Headers: []raspctx.HeaderKV{
+				{Name: "X-Forwarded-For", Value: "1.2.3.4, 198.51.100.7"},
+				{Name: "X-Forwarded-For", Value: newer4086},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CheckEntry failed: %v", err)
+		}
+		if v.ShouldBlock() {
+			t.Fatalf("expected ALLOW (older header dropped, never sliced to 8.51.100.7), got %+v", v)
+		}
+	})
+
+	// 2. R2B-MED-01: Single-header "198.51.100.7," + " "*4096, oversized trailing comma,
+	//    and "garbage" + " "*4085 + "203.0.113.1" MUST fail closed to Untrusted.
+	t.Run("single_header_trailing_comma_and_malformed_prefix_fail_closed_untrusted", func(t *testing.T) {
+		trailingCommaSpaces := "198.51.100.7," + strings.Repeat(" ", 4096)
+		oversizedTrailingComma := strings.Repeat("198.18.0.1, ", 500) + "198.51.100.7," + strings.Repeat(" ", 4096)
+		malformedPrefix := "garbage" + strings.Repeat(" ", 4085) + "203.0.113.1"
+
+		gotTC := raspctx.BoundHeaders([]raspctx.HeaderKV{{Name: "X-Forwarded-For", Value: trailingCommaSpaces}})
+		if len(gotTC) != 1 || gotTC[0].Value != "198.51.100.7," {
+			t.Fatalf("expected trimmed trailing-comma header intact, got %+v", gotTC)
+		}
+		gotOTC := raspctx.BoundHeaders([]raspctx.HeaderKV{{Name: "X-Forwarded-For", Value: oversizedTrailingComma}})
+		if len(gotOTC) != 1 || gotOTC[0].Value != raspctx.XFFTruncatedSentinel {
+			t.Fatalf("expected sentinel %q for oversized trailing-comma XFF, got %+v", raspctx.XFFTruncatedSentinel, gotOTC)
+		}
+		gotMP := raspctx.BoundHeaders([]raspctx.HeaderKV{{Name: "X-Forwarded-For", Value: malformedPrefix}})
+		if len(gotMP) != 1 || gotMP[0].Value != raspctx.XFFTruncatedSentinel {
+			t.Fatalf("expected sentinel %q for malformed-prefix XFF, got %+v", raspctx.XFFTruncatedSentinel, gotMP)
+		}
+
+		// Block all three CIDRs so DirectSocket (10.0.0.5), trailing-comma strip (198.51.100.7),
+		// or fabricated TrustedProxy (203.0.113.1) would immediately fail with 403.
+		allBlockedPolicy := `{"version":1,"mode":"compatible","sinks":{"virtual_patches":false},"blocked_client_cidrs":["10.0.0.0/8","198.51.100.0/24","203.0.113.0/24"]}`
+
+		cases := []struct {
+			name string
+			xff  string
+		}{
+			{name: "trailing_comma_spaces", xff: trailingCommaSpaces},
+			{name: "oversized_trailing_comma", xff: oversizedTrailingComma},
+			{name: "malformed_prefix_ip", xff: malformedPrefix},
+		}
+		for _, tc := range cases {
+			t.Run("unconfigured/"+tc.name, func(t *testing.T) {
+				eng := newTestEngine(t, rasp.Config{
+					AgentID:                  "e2e-r2b-unconf-" + tc.name,
+					ServiceName:              "shop-api",
+					AllowUnsignedLocalPolicy: true,
+					InitialPolicyJSON:        allBlockedPolicy,
+				})
+				v, err := eng.CheckEntry(ctx, &raspctx.RequestScope{
+					PeerIP:  "10.0.0.5",
+					Method:  http.MethodGet,
+					Path:    "/api/orders",
+					Headers: []raspctx.HeaderKV{{Name: "X-Forwarded-For", Value: tc.xff}},
+				})
+				if err != nil {
+					t.Fatalf("CheckEntry failed: %v", err)
+				}
+				if v.Action != raspctx.VerdictAllow || v.ShouldBlock() {
+					t.Fatalf("expected ALLOW (Untrusted) without trusted_proxies, got %+v", v)
+				}
+				snap, err := eng.Health(ctx)
+				if err != nil {
+					t.Fatalf("Health failed: %v", err)
+				}
+				if snap.HealthState != "degraded" || snap.DegradeReason != "untrusted_xff_proxy_unconfigured" {
+					t.Fatalf("expected degraded health with untrusted_xff_proxy_unconfigured, got %+v", snap)
+				}
+			})
+
+			t.Run("trusted_proxy/"+tc.name, func(t *testing.T) {
+				eng := newTestEngine(t, rasp.Config{
+					AgentID:                  "e2e-r2b-trusted-" + tc.name,
+					ServiceName:              "shop-api",
+					TrustedProxies:           "10.0.0.0/8",
+					AllowUnsignedLocalPolicy: true,
+					InitialPolicyJSON:        allBlockedPolicy,
+				})
+				v, err := eng.CheckEntry(ctx, &raspctx.RequestScope{
+					PeerIP:  "10.0.0.5",
+					Method:  http.MethodGet,
+					Path:    "/api/orders",
+					Headers: []raspctx.HeaderKV{{Name: "X-Forwarded-For", Value: tc.xff}},
+				})
+				if err != nil {
+					t.Fatalf("CheckEntry failed: %v", err)
+				}
+				if v.Action != raspctx.VerdictAllow || v.ShouldBlock() {
+					t.Fatalf("expected ALLOW (Untrusted) with trusted_proxies, got %+v", v)
+				}
+			})
+		}
+	})
+
+	// 3. R2B-LOW-01: Empty Labels["group"] falls back to Config.Group / XDR_GROUP (verified via
+	//    "group:canary" DSSE policy), whitespace TrustedProxies falls back to XDR_TRUSTED_PROXIES,
+	//    and duplicate/dirty group keys still fail closed.
+	t.Run("empty_group_label_falls_back_to_group_and_env", func(t *testing.T) {
+		seed := bytes.Repeat([]byte{0x62}, ed25519.SeedSize)
+		priv := ed25519.NewKeyFromSeed(seed)
+		pub := priv.Public().(ed25519.PublicKey)
+		trustJSON, _ := json.Marshal(map[string]any{
+			"policy_signer": map[string]any{
+				"pubkey":              hex.EncodeToString(pub),
+				"key_epoch":           1,
+				"min_valid_key_epoch": 1,
+			},
+		})
+		canaryPolicy := signScopedDSSEPolicy(t, priv, "group:canary", 2, `{"version":2,"mode":"enforcing"}`)
+		defaultPolicy := signScopedDSSEPolicy(t, priv, "group:default", 2, `{"version":2,"mode":"enforcing"}`)
+
+		// (a) Config{Labels: {"group": ""}, Group: "canary"} resolves to "canary".
+		callerLabels := map[string]string{"group": "", "env": "prod"}
+		engCfgGroup := newTestEngine(t, rasp.Config{
+			AgentID:        "r2b-low01-cfg-group",
+			ServiceName:    "checkout-svc",
+			TrustStateJSON: string(trustJSON),
+			Labels:         callerLabels,
+			Group:          "canary",
+		})
+		if callerLabels["group"] != "" {
+			t.Fatalf("caller Labels map was mutated: %+v", callerLabels)
+		}
+		if err := engCfgGroup.ApplyPolicyDSSE(ctx, defaultPolicy, nil); err == nil {
+			t.Fatalf("expected group:default policy to be rejected when resolved group is canary")
+		}
+		if err := engCfgGroup.ApplyPolicyDSSE(ctx, canaryPolicy, nil); err != nil {
+			t.Fatalf("expected group:canary policy to succeed for empty Labels[group] + Config.Group, got: %v", err)
+		}
+
+		// (b) XDR_GROUP=canary with empty Labels["group"] (and uppercase Labels["GROUP"]) resolves to "canary",
+		//     and whitespace TrustedProxies falls back to XDR_TRUSTED_PROXIES.
+		t.Setenv("XDR_GROUP", "canary")
+		t.Setenv("XDR_TRUSTED_PROXIES", "10.0.0.0/8")
+
+		for _, key := range []string{"group", "GROUP"} {
+			engEnv := newTestEngine(t, rasp.Config{
+				AgentID:        "r2b-low01-env-" + key,
+				ServiceName:    "checkout-svc",
+				TrustStateJSON: string(trustJSON),
+				TrustedProxies: "   \t ",
+				Labels:         map[string]string{key: ""},
+			})
+			if err := engEnv.ApplyPolicyDSSE(ctx, defaultPolicy, nil); err == nil {
+				t.Fatalf("key=%q: expected group:default policy to be rejected", key)
+			}
+			canaryBlockPolicy := signScopedDSSEPolicy(t, priv, "group:canary", 2, `{"version":2,"mode":"compatible","blocked_client_cidrs":["198.51.100.0/24"]}`)
+			if err := engEnv.ApplyPolicyDSSE(ctx, canaryBlockPolicy, nil); err != nil {
+				t.Fatalf("key=%q: expected group:canary policy to succeed via XDR_GROUP, got: %v", key, err)
+			}
+			v, err := engEnv.CheckEntry(ctx, &raspctx.RequestScope{
+				PeerIP:  "10.0.0.1",
+				Headers: []raspctx.HeaderKV{{Name: "X-Forwarded-For", Value: "198.51.100.42"}},
+			})
+			if err != nil {
+				t.Fatalf("key=%q: CheckEntry failed: %v", key, err)
+			}
+			if !v.ShouldBlock() || v.RuleID != "appsec.client_ip_blocked" {
+				t.Fatalf("key=%q: expected whitespace TrustedProxies to fall back to XDR_TRUSTED_PROXIES and block, got %+v", key, v)
+			}
+		}
+
+		// (c) Duplicate case variants or dirty keys MUST still fail closed in Rust.
+		if engDup, err := rasp.New(ctx, rasp.Config{
+			ServiceName: "r2b-low01-dup",
+			Labels:      map[string]string{"group": "", "GROUP": ""},
+			Group:       "canary",
+		}); err == nil {
+			_ = engDup.Close(ctx)
+			t.Fatalf("expected duplicate group/GROUP keys to fail closed")
+		}
+		if engDirty, err := rasp.New(ctx, rasp.Config{
+			ServiceName: "r2b-low01-dirty",
+			Labels:      map[string]string{" group ": ""},
+			Group:       "canary",
+		}); err == nil {
+			_ = engDirty.Close(ctx)
+			t.Fatalf("expected dirty whitespace group key to fail closed")
+		}
+	})
 }
 
 // --- Test Helpers: Minimal In-Memory database/sql/driver & Archive Builders ---

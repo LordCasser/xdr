@@ -31,6 +31,7 @@ XDR 将**数据面遥测出口（`XDR_DATA_SINK`）**、**控制面接入协议�
 | `XDR_KEEPALIVE_INTERVAL_SECS` | `1..=86400`（秒） | 级联看门狗零事件定时双通路保活周期（默认 `1800` = 30 分钟，含 `±10%` 抖动）；非法或 `0` 值 fail-closed；无业务事件时仍按周期发送控制心跳与数据面 `xdr.keepalive=true` 保活事件 |
 | `XDR_COMMUNITY_ID_SEED` | `0..=65535` | 跨防护面 Corelight `Community ID v1` 一致哈希种子（默认 `0`；非法值启动 fail-closed） |
 | `XDR_HOSTNAME` | 有效主机名字符串（清洗后 `<= 253`B） | 全仓唯一解析源 `xdr_proto::resolve_effective_hostname` / `sanitize_hostname`（剥离全部 ASCII 控制字符、修剪首尾空白并按 UTF-8 字符边界截断至 `<= 253` 字节 `MAX_HOSTNAME_BYTES`，为空时回退清洗后的系统 `gethostname()`，仍为空回退 `"localhost"`）；由主机、网络、应用/RASP、协议网关与 Master 五类组件在控制面注册 `hostname` 与数据面 OTLP `Resource.attributes["host.name"]` 统一调用，彻底消除控制面与数据面身份分裂 |
+| `XDR_GROUP` | 有效分组名（`1..=128`B UTF-8） | 全仓唯一解析源 `crates/xdr-proto`（`GROUP_ENV = "XDR_GROUP"`、`DEFAULT_GROUP = "default"`、`MAX_SCOPE_TARGET_BYTES = 128`、`parse_scope_target_name`、`parse_group_name`、`group_from_env`）：未设置或为空串 `""` 返回 `None`（调用方回落至 `"default"`）；任意非空非法值（首尾空白、超 `128`B、保留字 `"fleet"`、通配符 `*`、分隔符 `:`、ASCII/Unicode 空白、控制/零宽/BiDi 字符或非 UTF-8）启动即 fail-closed 拒收；显式配置值仅写入控制面注册 `labels["group"]` 与本机 `PolicyScopeContext.group`，并大小写不敏感地排除出 OTLP `Resource.attributes` 工作负载提升集合 |
 | `XDR_TRUSTED_PROXIES` | 逗号分隔 IPv4/IPv6 CIDR 或单 IP | 反 `X-Forwarded-For` 投毒信任链，由 Tier 1 纯 Rust `xdr_proto::TrustedProxyExtractor::parse` / `from_env`（支持 `--no-default-features` 与 `wasm32`）fail-closed 解析：自动将 IPv4 映射 IPv6（`::ffff:a.b.c.d`）解包归一化为 IPv4，空/未设置表示零可信代理，畸形 IP、非法前缀、空项或 `%zone` ID 均启动拒绝；遵循 RFC 9110 §5.3 跨多条 `X-Forwarded-For` 头从右向左剥离（支持 `ipv4` / `ipv4:port` / `ipv6` / `[ipv6]` / `[ipv6]:port`，拒绝 `%zone` 与空片段，最多扫描 `MAX_XFF_HOPS = 64` 跳，中途遇畸形项 fail-closed 回退至上一已核实跳数），输出 `IpTrust`（`direct_socket` \| `trusted_proxy` \| `untrusted_claim`），并在告警与 OTLP 属性中透传 `xdr.ext.ip_trust` 与清洗截断至 `<= 256`B（`MAX_XFF_CLAIM_BYTES`）的审计展示字段 `xdr.ext.untrusted_xff_claim` |
 
 ### 1.2 主机防护面专属环境变量（`planes/host`）
@@ -48,18 +49,18 @@ XDR 将**数据面遥测出口（`XDR_DATA_SINK`）**、**控制面接入协议�
 
 | 环境变量 | 适用语言 / 模块 | 默认值与行为 |
 | --- | --- | --- |
-| `XDR_RASP_CONFIG_JSON` | Java（`RaspPremain`）/ Node（`register.mjs`） | 完整 `RaspConfig` JSON 配置字符串（含 `agent_id`、`service_name`、`control_mode`、`data_sink`、`otlp_endpoint`、`tls_*_pem`、`allow_unsigned_local_policy`、`keepalive_interval_secs` 等） |
+| `XDR_RASP_CONFIG_JSON` | Java（`RaspPremain`）/ Node（`register.mjs`） | 完整 `RaspConfig` JSON 配置字符串（含 `agent_id`、`service_name`、`control_mode`、`data_sink`、`otlp_endpoint`、`tls_*_pem`、`trusted_proxies`、`allow_unsigned_local_policy`、`keepalive_interval_secs` 等） |
 | `XDR_RASP_LIB_PATH` | Python（`native.py`）/ Java（`NativeBridge.java`） | 显式指定 `libxdr_appsec_ffi.{so,dylib,dll}` 动态库路径（Java 另支持 `-Dxdr.rasp.lib=...` 与 `-Dxdr.rasp.spy.jar=...` JVM 系统属性） |
 | `XDR_RASP_NODE_ADDON` | Node（`native.mjs`） | 显式指定预编译 Node-API v8 插件 `xdr_rasp.node` 路径（未设置时默认探测 `target/node-addon/xdr_rasp.node`） |
 | `XDR_RASP_ADDON_OUT` | Node 构建脚本（`build-addon.mjs`） | 构建隔离 Node-API 插件时的自定义输出文件路径 |
 | `XDR_RASP_ENABLED` / `XDR_RASP_AUTO_INIT` | Node（`register.mjs`） | 设为 `0` / `false` / `off` / `no` 可关闭零代码启动时的自动初始化（默认开启） |
 | `XDR_RASP_DUMP_DIR` | Node（`register.mjs`） | 映射至 `RaspConfig.dump_dir`（`RUNTIME_CLASS_DUMP` 本地 64 MiB 去重 LRU 暂存目录） |
-| `XDR_AGENT_ID` / `XDR_SERVICE_NAME` / `XDR_SERVICE_VERSION` / `XDR_HOSTNAME` / `XDR_STATIC_POLICY_DSSE_PATH` | Node（`register.mjs`） | 当 `XDR_RASP_CONFIG_JSON` 未显式指定对应字段时自动回退填充（其中 `XDR_HOSTNAME` 统一经 1.1 节 `xdr_proto::resolve_effective_hostname` 清洗截断；同时继承 1.1 节共享的 `XDR_UPSTREAM_MODE` / `XDR_CONTROL_MODE` / `XDR_CONTROL_ENDPOINT` / `XDR_DATA_SINK` / `XDR_OTLP_ENDPOINT` / `XDR_JSONL_PATH` / `XDR_STATE_DIR` / `XDR_TRUSTED_PROXIES`）；`RaspConfig.labels` 同步透传至控制面注册 `labels` 与 OTLP `ResourceMeta.extra_attributes`（自动规范映射 K8s/工作负载标准键） |
+| `XDR_AGENT_ID` / `XDR_SERVICE_NAME` / `XDR_SERVICE_VERSION` / `XDR_HOSTNAME` / `XDR_STATIC_POLICY_DSSE_PATH` | Node（`register.mjs`） | 当 `XDR_RASP_CONFIG_JSON` 未显式指定对应字段时自动回退填充（其中 `XDR_HOSTNAME` 统一经 1.1 节 `xdr_proto::resolve_effective_hostname` 清洗截断；同时继承 1.1 节共享的 `XDR_UPSTREAM_MODE` / `XDR_CONTROL_MODE` / `XDR_CONTROL_ENDPOINT` / `XDR_DATA_SINK` / `XDR_OTLP_ENDPOINT` / `XDR_JSONL_PATH` / `XDR_STATE_DIR` / `XDR_GROUP` / `XDR_TRUSTED_PROXIES`）；`RaspConfig.labels` 先于 64 标签截断校验大小写不敏感的 `"group"`（拒绝大小写冲突并预留 1 槽）仅透传至控制面注册 `labels`，其余非保留标签同步透传至 OTLP `ResourceMeta.extra_attributes`（自动规范映射 K8s/工作负载标准键并排除 `"group"`） |
 | `XDR_WEAVER_VERBOSE` | Go（`cmd/xdr-go-weaver`） | 设为 `1` 时打印 `-toolexec` 编译期 AST 织入调试日志 |
 
 ### 1.4 协议网关防护面环境变量与有界门控（`planes/gateway/guard`）
 
-`xdr-gateway-guard` 直接复用 `crates/xdr-appsec-ffi` 与 `crates/xdr-proto` 共享 3×3 零信任控制/数据底座，完整继承 1.1 节全部共享变量（`XDR_UPSTREAM_MODE`、`XDR_CONTROL_MODE`、`XDR_DATA_SINK`、`XDR_CONTROL_ENDPOINT`、`XDR_OTLP_ENDPOINT`、`XDR_JSONL_PATH`、`XDR_CA`/`XDR_CERT`/`XDR_KEY`、`XDR_ROOT_TRUST_{JSON,PATH}`、`XDR_STATE_DIR` [Linux 默认 `/var/lib/xdr/gateway`、Windows 默认 `%ProgramData%\XDR\gateway`]、`XDR_KEEPALIVE_INTERVAL_SECS`、`XDR_HOSTNAME`、`XDR_TRUSTED_PROXIES`），所有默认配置/状态路径均使用品牌中性路径（`/etc/xdr/...`、`/var/lib/xdr/...`），并按运行模式规范化上报 `runtime_kind` 为 `gateway-http`、`gateway-fastcgi` 或 `gateway-mysql`：
+`xdr-gateway-guard` 直接复用 `crates/xdr-appsec-ffi` 与 `crates/xdr-proto` 共享 3×3 零信任控制/数据底座，完整继承 1.1 节全部共享变量（`XDR_UPSTREAM_MODE`、`XDR_CONTROL_MODE`、`XDR_DATA_SINK`、`XDR_CONTROL_ENDPOINT`、`XDR_OTLP_ENDPOINT`、`XDR_JSONL_PATH`、`XDR_CA`/`XDR_CERT`/`XDR_KEY`、`XDR_ROOT_TRUST_{JSON,PATH}`、`XDR_STATE_DIR` [Linux 默认 `/var/lib/xdr/gateway`、Windows 默认 `%ProgramData%\XDR\gateway`]、`XDR_KEEPALIVE_INTERVAL_SECS`、`XDR_HOSTNAME`、`XDR_GROUP`、`XDR_TRUSTED_PROXIES`），所有默认配置/状态路径均使用品牌中性路径（`/etc/xdr/...`、`/var/lib/xdr/...`），并按运行模式规范化上报 `runtime_kind` 为 `gateway-http`、`gateway-fastcgi` 或 `gateway-mysql`：
 
 | 环境变量 / 有界门控参数 | 允许值 / 格式 | 默认值与行为 |
 | --- | --- | --- |
@@ -126,7 +127,7 @@ XDR 将**数据面遥测出口（`XDR_DATA_SINK`）**、**控制面接入协议�
 - **`Resource.attributes`**：`service.name`（`"xdr-agent"` / `"xdr-ndr-sensor"` / `"xdr-master"` / RASP 或协议网关服务名）、`service.version`、`host.name`（由全仓唯一 `xdr_proto::resolve_effective_hostname` 生成，与控制面注册 `hostname` 严格一致）、`host.id`（`agent_id`）、`os.type`、`host.arch`、`xdr.agent.id`、`xdr.upstream.mode`（`direct` / `master`）、**`xdr.probe_layer`**（`"host"` / `"application"` / `"network"` / `"cloud"` / `"master"`，由 `ResourceMeta.probe_layer` 显式写入，为空时按批内事件 `xdr.probe_layer` 或 `service.name` 规范推断），以及经 **`ResourceMeta.extra_attributes`**（`xdr_proto::sanitize_extra_attributes`）清洗后的非核心工作负载扩展属性：
   - 清洗与限额：移除全部 ASCII 控制字符、修剪首尾空白、跳过空键、按键去重（保留首次出现值）、上限 **`MAX_EXTRA_RESOURCE_ATTRS = 64`** 项、单键 `<= 128` 字节（`MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES`）、单值 `<= 512` 字节（`MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES`，UTF-8 字符边界截断）；
   - 核心保留身份键保护（`RESERVED_RESOURCE_ATTRS`）：严禁覆盖或重复追加 `xdr.agent.id`、`xdr.agent_id`、`host.id`、`host.name`、`os.type`、`host.arch`、`xdr.probe_layer`、`service.name`、`service.version`、`xdr.upstream.mode`；
-  - K8s / 工作负载标签透传：`xdr-appsec-ffi` 在 `sanitize_labels` 阶段先丢弃清洗后为空的值，并在 `labels_to_resource_extra_attrs` 按大小写不敏感方式优先解析 4 组规范键与短别名（`k8s.namespace.name` / `namespace`、`k8s.pod.name` / `pod_name`、`k8s.pod.uid` / `pod_uid`、`workload_name` / `workload`，确保空白规范键绝不遮蔽非空短别名），并按同规格透传其余非空非保留标签至 `ResourceMeta.extra_attributes`；
+  - K8s / 工作负载标签透传：`xdr-appsec-ffi` 在 `sanitize_labels` 阶段先丢弃清洗后为空的值，并在 `labels_to_resource_extra_attrs` 大小写不敏感剔除控制面运营分组键 `"group"` 后，按大小写不敏感方式优先解析 4 组规范键与短别名（`k8s.namespace.name` / `namespace`、`k8s.pod.name` / `pod_name`、`k8s.pod.uid` / `pod_uid`、`workload_name` / `workload`，确保空白规范键绝不遮蔽非空短别名），并按同规格透传其余非空非保留标签至 `ResourceMeta.extra_attributes`；
   - 在 `XDR_CONTROL_MODE=static` + `XDR_UPSTREAM_MODE=master`（或首次注册前首批 OTLP 上报）场景下，`xdr-master` 数据通路凭合法探针 CA mTLS 证书与 `Resource.attributes["xdr.probe_layer"]` 自动完成非 `MASTER` 叶探针的 `(agent_id <-> cert_fp, probe_layer)` 首次绑定（严禁 `MASTER` 层级通过数据通路自绑定）。
 - **`InstrumentationScope`**：`name = "xdr.telemetry"`、`version = <agent_version>`。
 - **`LogRecord` 核心字段**：
@@ -152,7 +153,7 @@ XDR 将**数据面遥测出口（`XDR_DATA_SINK`）**、**控制面接入协议�
   - `event_to_log_record(meta, ev)` 在 `meta.upstream_mode` 为 `"direct"` 或默认空字符串 `""`（且非 Master 非保活记录）时同步复用同一 Tier 1 定型器合入上述属性至 `LogRecord.attributes`，保障 `direct + otlp`、`direct + jsonl` 与 `master` 北向导出在记录级工作负载属性上 100% 同构；`upstream_mode == "master"` 的叶探针发往 `xdr-master` 的南向 OTLP 保持精简不重复冗余，由 `xdr-master` 单次受控提升；Master 北向导出完整保留中继叶探针的 `xdr.origin_service_name` 与工作负载标签，绝不注入 `"xdr-master"`。
 - **应用层 RASP 与协议网关标准安全事件 Schema 对齐（`crates/xdr-appsec-ffi` + `planes/gateway/guard`）**：
   - **顶层布尔 `"blocked"`**：RASP 安全事件（`maybe_enqueue_event`）、协议网关事件（`record_gateway_event`，阻断动作集合覆盖 `"block"` / `"blocked"` / `"block_request"` / `"circuit_isolated"` / `"deny"`）与策略完整性篡改告警（`push_integrity_tamper_event`，固定 `"blocked": false`、`"status": "audited"`）均在 `raw_json` 顶层输出布尔字段 `"blocked"`（与既有 `"status": "blocked"|"audited"` 共存），与主机内核引擎布尔阻断语义保持全平面一致。
-  - **统一 `sink_category` 分类语义**：同步写入 `LogRecord.attributes["sink_category"]` 与 `raw_json.xdr_rasp.sink_category` / `raw_json.xdr_gateway.sink_category`（及 `raw_json.xdr_gateway.attributes["sink_category"]`）。RASP 按实际 Sink 输出 `sql`、`command_exec`、`file_access`、`ssrf_connect`、`jvm_class_load`、`python_pickle`、`deserialization`、`http_entry` 等；协议网关显式输出 **`uri_path`**（HTTP/FastCGI URI 遍历校验）、**`virtual_patch`**（HTTP/FastCGI `OCSF 6003` 线性 DFA 虚拟补丁）、**`sql`**（MySQL/MariaDB `OCSF 6002` 真实 SQL 词法检测）、**`workload_isolation`**（DSSE 熔断隔离）与 **`protocol_guard`**（协议走私/超限/帧畸形/禁位/`COM_MULTI`/燃料预算）；`record_gateway_event` 缺省或为空时按 `circuit_isolated -> "workload_isolation"`、`6002 -> "sql"`、`6003 -> "virtual_patch"`、其余 -> `"protocol_guard"` 确定性回退。
+  - **统一 `sink_category` 分类语义**：同步写入 `LogRecord.attributes["sink_category"]` 与 `raw_json.xdr_rasp.sink_category` / `raw_json.xdr_gateway.sink_category`（及 `raw_json.xdr_gateway.attributes["sink_category"]`）。RASP 按实际 Sink 输出 `sql`、`command_exec`、`file_access`、`ssrf_connect`、`jvm_class_load`、`python_pickle`、`deserialization`、`http_entry`、`client_ip_blocklist` 等；协议网关显式输出 **`uri_path`**（HTTP/FastCGI URI 遍历校验）、**`virtual_patch`**（HTTP/FastCGI `OCSF 6003` 线性 DFA 虚拟补丁）、**`client_ip_blocklist`**（HTTP/FastCGI `OCSF 6003` 可信源 IP/CIDR 阻断）、**`sql`**（MySQL/MariaDB `OCSF 6002` 真实 SQL 词法检测）、**`workload_isolation`**（DSSE 熔断隔离）与 **`protocol_guard`**（协议走私/超限/帧畸形/禁位/`COM_MULTI`/燃料预算）；`record_gateway_event` 缺省或为空时按 `circuit_isolated -> "workload_isolation"`、`6002 -> "sql"`、`6003 -> "virtual_patch"`、其余 -> `"protocol_guard"` 确定性回退。
   - **增量 OTel Semantic Conventions 属性（零破坏性兼容）**：在完整保留既有 `http_method` / `http.method` / `http_route` / `http.route` / `http.path` / `client_ip` / `client.ip` 的同时，增量输出经控制字符剥离与 `<= 512` 字节有界截断的 **`http.request.method`**（仅 HTTP 与已解析 HTTP 方法的 FastCGI 事件；先清洗再校验，严禁对 MySQL 或含控制字节填充的 `"MYSQL"` / `"FASTCGI"` 哨兵及未解析/畸形 `FCGI_PARAMS` 超限错误输出）、**`url.path`**（先剥离 `?query` 与 `#fragment` 防凭据泄漏，再剥离控制字符并截断至 `<= 512` 字节，MySQL 为规范命令路径如 `/mysql/query`）与 **`client.address`**；`record_gateway_event` 在清洗全部 `extra_attrs` 后自动执行缺省/空值回填并同步镜像至 `raw_json.xdr_gateway.attributes`。
 - **Corelight Community ID v1 跨防护面流关联坐标**：
   - `crates/xdr-proto` 提供纯 Rust 零外部依赖的 `community_id_v1` / `community_id_v1_icmp` / `community_id_v1_ip`（遵循 Corelight Community ID v1 规范，`seed = 0` 默认，输出 `"1:" + Base64(SHA-1)`，方向对称，兼容 Zeek / Suricata / SIEM）。
@@ -195,9 +196,9 @@ Linux 主机 SSH 授权公钥盘点不再使用私有 RPC，而是封装为标�
 | `payloadType` | 校验角色公钥 | 防重放与撤销边界 |
 | --- | --- | --- |
 | `application/vnd.xdr.openc2-command.v1+json` | `command_signer` | 必须绑定单机 `target_agent_id`、本机时钟 `> 0`、`issued_unix > 0`、`issued_unix <= now + 300s`、`0 <= expires_unix - issued_unix <= 24h`、`now <= expires_unix <= now + 24h`、`min_valid_key_epoch <= key_epoch <= command_signer.key_epoch` |
-| `application/vnd.xdr.policy-bundle.v1+json` | `policy_signer`（未单独委派时平滑继承 `command_signer`） | 无短 TTL（离线数月重启仍可本地复验）；校验 `scope`（`"fleet"` 或本机 `agent_id`）、`policy_kind`（`"lsm_policy"` / `"agent_config"` / `"app_policy"` / `"network_policy"`，对应常量 `POLICY_KIND_LSM` / `POLICY_KIND_AGENT_CONFIG` / `POLICY_KIND_APP` / `POLICY_KIND_NETWORK`）、各自独立单调 `policy_version` 与 `min_valid_key_epoch <= key_epoch <= signer.key_epoch` |
+| `application/vnd.xdr.policy-bundle.v1+json` | `policy_signer`（未单独委派时平滑继承 `command_signer`） | 无短 TTL（离线数月重启仍可本地复验）；经 `parse_policy_scope` 与 `TrustState::verify_policy_bundle_with_context` 按本地 `PolicyScopeContext { agent_id, service_name, group }` 端到端校验密码学 `PolicyBundlePayload.scope`（四类合法形态：`"fleet"`、`"<agent_id>"` / `"agent:<agent_id>"`、`"service:<service_name>"` [仅允许 `policy_kind == "app_policy"`]、`"group:<group_name>"`；未注册冷启动 `agent_id` 传 `""` 而非 `"fleet"`；对未知 `<prefix>:`、保留目标值 `"fleet"`、通配符 `*`、额外 `:`、首尾空白、超 `128`B 及 ASCII/Unicode 空白/控制/BiDi/零宽字符一律 fail-closed 拒收，绝不静默降级为裸 `agent_id`）、`policy_kind`（`"lsm_policy"` / `"agent_config"` / `"app_policy"` / `"network_policy"`，对应常量 `POLICY_KIND_LSM` / `POLICY_KIND_AGENT_CONFIG` / `POLICY_KIND_APP` / `POLICY_KIND_NETWORK`）、各自独立单调 `policy_version` 与 `min_valid_key_epoch <= key_epoch <= signer.key_epoch` |
 | `application/vnd.xdr.release-manifest.v1+json` | `release_signer`（未委派时回退编译期 `XDR_RELEASE_PUBKEY`；两者均未配置时 fail-closed 拒绝升级） | 强制验签绝不跳过；绑定规范平台名（如 `linux-amd64`）、版本号、64 位小写十六进制 `sha256`；固定动态 `release_signer` 时必填 `key_epoch` 且满足 `min_valid_key_epoch <= key_epoch <= release_signer.key_epoch` |
-| `application/vnd.xdr.trust-rotation.v1+json` | `online_rotate` 用旧+新双签；`root_recover` 用 $M$-of-$N$ `RootTrust` 门限验签（更换 `next_root` 时须同时满足新根集合门限联署） | 校验 `scope`、本机时钟与 `issued_unix`/`expires_unix` 时间窗；先验既有受信任密钥再解析新密钥集合；`online_rotate` 最大 TTL `24h`，`root_recover` 最大 TTL `7d` |
+| `application/vnd.xdr.trust-rotation.v1+json` | `online_rotate` 用旧+新双签；`root_recover` 用 $M$-of-$N$ `RootTrust` 门限验签（更换 `next_root` 时须同时满足新根集合门限联署） | `TrustRotationPayload.scope` 严格维持仅接受 `"fleet"` 或精确裸 `agent_id`（绝不开放 `service:` / `group:`）；校验本机时钟与 `issued_unix`/`expires_unix` 时间窗；先验既有受信任密钥再解析新密钥集合；`online_rotate` 最大 TTL `24h`，`root_recover` 最大 TTL `7d` |
 
 ### 3.2 双层 TUF-lite 状态机（`trust-state.json`）与失陷恢复
 
@@ -240,7 +241,7 @@ Linux 主机 SSH 授权公钥盘点不再使用私有 RPC，而是封装为标�
 | `contain` / `restore` | `file { path }` | `QUARANTINE_FILE` / `RESTORE_FILE` | `path` 非空；经 `xdr-safepath` 校验 |
 | `deny` / `allow` | `user_account { account }` | `DISABLE_ACCOUNT` / `ENABLE_ACCOUNT` | `account` 非空 |
 | `contain` / `allow` | `xdr_container { container_id }` | `ISOLATE_CONTAINER` / `UNISOLATE_CONTAINER` | `container_id` 非空 |
-| `deny` / `allow` | `xdr_execution { target }` | `BLOCK_EXECUTION` / `UNBLOCK_EXECUTION` | `target` 非空 |
+| `deny` / `allow` | `xdr_execution { target }` | `BLOCK_EXECUTION` / `UNBLOCK_EXECUTION` | `target` 非空；Linux 未编入 `execblock` 特性时返回 `unsupported`，在非 IMA 内核上经只读 `bpf_ima_file_hash` 探测失败安全返回 `failed` 且绝不修改内核 `ENABLED[0]` 开关也不影响常态 `LsmPolicy` |
 | `delete` | `xdr_agent { target }` | `UNINSTALL_AGENT` | 受控卸载 |
 | `copy` | `xdr_artifact { source_kind, ... }` | `FETCH_ARTIFACT` | 按源类别核验 `path`（`file_path`）/ `pid + process_guid`（`process_executable`）/ `container_id + path`（`container_file`）/ `artifact_id`（`runtime_class_dump`，对应 `ARTIFACT_SOURCE_KIND_RUNTIME_CLASS_DUMP = 4`；`network_pcap`，对应 `ARTIFACT_SOURCE_KIND_NETWORK_PCAP = 5`；`network_extracted_file`，对应 `ARTIFACT_SOURCE_KIND_NETWORK_EXTRACTED_FILE = 6`）；文件字节带外直传，主机守护进程对 `runtime_class_dump`、`network_pcap` 与 `network_extracted_file` 均返回 `Unsupported` |
 | `update` / `set` | `xdr_config { config_json, config_version, bundle_dsse? }` | `APPLY_CONFIG` | 单调版本号（内联要求 `config_version > 0`）；若已委派独立 `policy_signer` 则强制附带 `bundle_dsse` |
@@ -295,9 +296,25 @@ Linux 主机 SSH 授权公钥盘点不再使用私有 RPC，而是封装为标�
 - `upstreamMode`（`direct` / `master`）、`controlMode`（`grpc` / `https-json` / `static`）、`dataSink`（`otlp-grpc` / `otlp-http` / `jsonl`）
 - `signerKeyEpoch`、`rootTrustVersion`
 - `appliedConfigVersion`、`coexistenceMode`（`unified_single_probe` / `modular_selective`）
-- `appliedPolicyVersion`、`protectionMode`（`disabled` / `observe_only` / `compatible` / `enforcing` / `unavailable`）、`configuredProtectionMode`、`activeLsmRules`、`lsmKernelAttached`、`policyIntegrityTampered`、`lsmDegradeReason`
+- `appliedPolicyVersion`、`protectionMode`（`disabled` / `observe_only` / `compatible` / `enforcing` / `unavailable`）、`configuredProtectionMode`、`activeLsmRules`、`lsmKernelAttached`、`imaExecBlockAvailable`（`bool`，主机只读能力探测位：非 Linux 与未启用 `--features execblock` 构建固定为 `false`；Linux `execblock` 构建先执行 `/sys/kernel/security/lsm` 含 `bpf` 与 `/sys/kernel/security/ima` 存在性零副作用预检，常驻 LSM 引擎已加载时复用 `PROBE` map，否则仅临时挂载单探测程序 `probe_hash` 探测 `/proc/self/exe` 后立即卸载释放，绝不在 `ProtectionMode::Disabled` 宿主机常驻挂载 22 个内核钩子，亦绝不修改 `ENABLED[0]`）、`policyIntegrityTampered`、`lsmDegradeReason`
 - 应用/协议网关运行时额外上报 `healthState`（正常 `"healthy"` / 降级 `"degraded"`）与 `degradeReason`（如未配置 `XDR_TRUSTED_PROXIES` 遭遇内网反代 `X-Forwarded-For` 时触发 `L0` 降级上报）
 - `queueBytes`、`queueBatches`、`queueLimitBytes`、`droppedEvents`、`droppedByPriority`、`writeBlocked`、`capabilities`、`receipts`、`stopping`
+
+### 5.5 `xdr-master` 管理通路（Admin Conduit）与多级级联路由契约
+
+`xdr-master` 独立管理通路（默认 `127.0.0.1:8446`，强制受 `XDR_MASTER_ADMIN_CA` 与/或 `XDR_MASTER_ADMIN_TOKEN` 鉴权保护；非回环监听强制 TLS + 鉴权）在既有 `/v1/admin/{rollouts,commands,trust,artifacts/issue-token,fleet/verified-ip,lifecycle/*,fleet,incidents,watchdog,metrics,routes}` 端点基础上，提供 OpenC2 回执只读查询、分作用域策略清理与多级子树路由传播契约：
+
+| 端点 | 请求约束 | 响应与语义 |
+| --- | --- | --- |
+| `GET /v1/admin/commands/{command_id}` | 严格单段非空路径（`/v1/admin/commands/` 或含多余 `/` 段返回 `404`；`GET /v1/admin/commands/query` 返回 `405 Method Not Allowed` 且携带 `Allow: POST`）；路径参数须通过 `xdr_proto::validate_command_id` 校验为规范小写非零 UUID（非法返回 `400`） | 未找到或已超出留存上限被淘汰返回 `404`；克隆前估计与有界流式 JSON 写入双层拦截超 `16 MiB` 响应返回 `413`；命中返回 `200 OK` 及与 `POST /v1/admin/commands` 同构的完整 `DispatchedCommand` JSON（含 `terminal_receipt` 及 `FETCH_ARTIFACT` 回执字段 `sha256` / `raw_bytes` / `uploaded_bytes` / `deduplicated`） |
+| `POST /v1/admin/commands/query` | 请求体上限 `<= 64 KiB`（超限返回 `413 Payload Too Large`）；JSON `{ "command_ids": [...] }` 要求长度 `1..=256` 且全部为规范小写非零 UUID（违反任一项返回 `400`） | 查询前去重，持 `rollout` 锁克隆前按保守字节下界早停、释锁后经 `16 MiB` 有界写入器序列化（超限直接返回 `413 Payload Too Large`），返回 `200 OK` 与确定性有序 `{ "commands": { "<uuid>": <DispatchedCommand>, ... }, "missing_command_ids": [...] }` |
+| `POST /v1/admin/policy-scopes/clear` | 请求体上限 `<= 64 KiB`（超限返回 `413`）；JSON `{ "scope": "<scope>", "policy_kind"?: "<policy_kind>" }`；禁止清除全局 `"fleet"`（返回 `400`）；目标作用域存在 `InProgress` / `PausedAwaitingQuorum` 或**未被更高版本取代的 `Halted` 回滚灰度**时返回 `409 Conflict` | 清理持久化分作用域槽位并记录持久化单调墓碑 `cleared_scopes[canonical_scope][policy_kind] = cleared_max_version`（上限 `4,096`，返回 `200 OK` `{ "cleared", "scope", "removed_count", "cleared_version" }`），同时经内部父子级联控制信封 `application/vnd.xdr.master-scope-clear.v1+json`（携带可选 `cleared_max_version`）向下级直连子 Master 传播清理；已应用更高版本策略的存量探针须由更高前向版本策略包接管 |
+
+- **持久化作用域隔离、单调清理墓碑与版本单调优先解析**：`PersistedRolloutStore` 将分作用域持久化策略拆分存储为嵌套字符串键映射 `latest_bundles`（全局 `"fleet"`）、`group_bundles`（上限 `1,024`，仅由显式签名 `scope = "group:<name>"` 灰度完成写入；提交阶段拒绝无 `ring_targets` 的 `scope = "fleet"` 搭配 `target_group != "*"`，并强制校验每项 `ring_targets` 标识）、`service_bundles`（上限 `1,024`）与 `agent_bundles`（上限 `4,096`，统一以规范裸 `agent_id` 为键），单探针或子集灰度完成绝不覆盖全局 `latest_bundles`。向探针构造期望策略包时，在活跃/未取代熔断回滚内存覆写之后，对命中的全部持久化槽位按**最高 `policy_version` 优先、同版本最窄作用域（`agent > service > group > fleet`）决胜**解析；被 `clear_policy_scope` 清理的局部槽位会持久化记录单调版本墓碑 `cleared_scopes`（新发布严格更高版本 `new_version > cleared_max_version` 时自动解除）。
+- **多级级联信任边界、子树路由归因与离线子 Master 追平**：
+  - `SubtreeNodeSummary` 与 `SubtreeRouteEntry` 增量携带经 fail-closed 校验（`<= 128`B；非法字符/通配符/保留字直接回落为 `""` 或 `"default"`，绝不剥离字符拼出另一分组/服务名）的可选 `app_name` 与 `group` 字段，支撑上级 Master 按 `service:<name>` 与 `group:<name>` 跨级选环；
+  - 内部父子级联控制信封 `application/vnd.xdr.master-ring-dispatch.v1+json` 与 `application/vnd.xdr.master-scope-clear.v1+json` 仅在经 **Master-Peer mTLS** 强认证的父子 Master 长连接内流转：`master-ring-dispatch` 仍强制复验内层 DSSE 策略包签名且按版本单调门控拒绝将低版本覆盖写到更高版本期望策略之上；`master-scope-clear` 携带单调版本号 `cleared_max_version`（仅清理本地版本 `<= cleared_max_version` 的槽位，既防止父子间失序清理误删新策略，也在子 Master 离线/重启重连注册时**先于活跃策略包重放**持久化 `cleared_scopes` 墓碑，确保离线期间被清理的局部策略被可靠收回）。
+- **Zero-Key 威胁情报边界**：`xdr-master` 永不持有任何签名私钥，亦不内置外部 TIP Pull 连接器或外部 API 凭据；外部威胁情报拉取、三平面策略编译（`NetSecPolicy.threat_intel` / `LsmPolicy.networkSets` / `AppSecPolicy.blocked_client_cidrs`）与标准 `PAYLOAD_TYPE_POLICY_BUNDLE` DSSE 签名统一归属上游 SOC `Fleet` 或离线 `xdr-ctl`。
 
 ## 6. 带外按需取件（`FETCH_ARTIFACT`）、内置 CO-RE `BPF-LSM` ABI 与网络策略精确端点排除
 
@@ -341,3 +358,22 @@ Linux 主机 SSH 授权公钥盘点不再使用私有 RPC，而是封装为标�
   - 严格 fail-closed 校验：每项必须解析为合法 `SocketAddr`（IPv4 `a.b.c.d:port` 或 IPv6 `[addr]:port`）且 **`port > 0`**，解析时自动将 IPv4 映射 IPv6（`[::ffff:a.b.c.d]:port`）归一化为 IPv4 `(IpAddr, u16)`；
   - 双向一致性匹配：在 *Whisper* 单流频域评分（`observe_whisper`）与跨流信标追踪器（`CrossFlowBeaconTracker`，含 TCP `Tls`/`Ssh` 与 UDP `Quic` 单流闩锁）中统一按会话规范化服务端端点 `(server_ip, server_port)` 精确匹配，既静默已排除端点的 S2C 回包又阻断客户端伪造源端口逃逸；
   - 端侧传感器 `planes/network/ndr-sensor` 的 `SelfTrafficFilter`（仅匹配非隧道 `frame.tunnel.outer_src.is_none()` 直连流量）与 `PolicyManager`（先校验远端策略再安全去重合并本地精确端点）严格收敛至实际配置的 `control_endpoint` 与 `otlp_endpoint` 精确 `(server_ip, server_port)` 二元组，绝不将网桥 `/32` 自动塞入全局 `hypervision_allowlist_cidrs`。
+
+## 7. 应用层与协议网关可信客户端源 IP 阻断（`blocked_client_cidrs`）与二进制 TLV 扩展
+
+- **`AppSecPolicy.blocked_client_cidrs` 编译与查找契约（`crates/xdr-appsec-engine`）**：
+  - 声明式字段 `AppSecPolicy.blocked_client_cidrs: Vec<String>` 上限为 **`4,096`**（`MAX_BLOCKED_CLIENT_CIDRS = 4096`），支持 IPv4/IPv6 CIDR 与单 IP，并对 IPv4 映射 IPv6（`::ffff:a.b.c.d`）执行双向 IPv4 归一化；
+  - 编译期严格 fail-closed：拒绝超上限、空项、空白字符、IPv6 `%zone` ID、非法前缀，以及任何等价覆盖全网空间的通配条目——包括 `0.0.0.0/0`（含拆分覆盖如 `0.0.0.0/1` + `128.0.0.0/1`）、`::/0`、`::ffff:0.0.0.0/96` 与前缀 `< 96` 的 `::ffff:*`；
+  - 编译产物将 IPv4/IPv6 条目去重并预合并为有序非重叠区间表，运行期以 **`O(log N)` 二分查找**评估（固定有界燃料 `<= 16`，免疫规则规模引发的 Fuel 耗尽 DoS）。
+- **紧凑二进制 TLV（`WIRE_VERSION = 1`）向后兼容扩展**：
+  - 在既有 `"XDRB"` / `"XDRV"` `WIRE_VERSION = 1` 帧格式基础上追加两个可选请求上下文标签（不破坏存量编解码器）：
+    - **`TAG_PEER_IP (0x0C)`**：UTF-8 编码的真实 Socket 对端 IP；
+    - **`TAG_CLIENT_IP_TRUST (0x0D)`**：1 字节无符号枚举（`0 = untrusted`、`1 = direct_socket`、`2 = trusted_proxy`；非法字节值在解码阶段报错拒收）。
+  - `RequestContext.client_ip_trust` 缺省为 `ClientIpTrust::Untrusted`（`RequestContext::is_present()` 同时纳入 `peer_ip`）。
+- **严格 `DirectSocket | TrustedProxy` 门控与标准 `OCSF 6003` 事件**：
+  - `Engine::check_client_ip`（由 `Engine::check_entry` 优先执行，且独立于 `sinks.virtual_patches` 开关；在 `xdr-gateway-guard` HTTP/1.1 与 FastCGI 模式中位于隔离检查之后、**读取 256 KiB 请求体及发送 `100 Continue` 之前**前置判定，明确不适用于 MySQL 模式）仅当 `client_ip_trust` 为 `DirectSocket` 或 `TrustedProxy` 时评估 `blocked_client_cidrs`，对 `Untrusted` 一律跳过，杜绝伪造 `X-Forwarded-For` 诱导自封禁 DoS；
+  - 命中后按规范 `client_ip` 作为豁免目标（支持 `ExemptionRule` 按 `route_prefix` / `target_prefix` 与 `detector_modes` 治理）执行统一裁决：`compatible`/`enforcing` 返回 HTTP `403`，`observe_only` 放行并标记 `would_block`；统一产出 **`OCSF 6003`** 告警/审计事件，固定携带顶层布尔 `raw_json.blocked`、**`rule_id = "appsec.client_ip_blocked"`**、**`ioa_id = "IOA-APP-IPBLOCK-001"`** 与 **`sink_category = "client_ip_blocklist"`**，并以命中规范 `client_ip` 作为突发折叠去重键（防随机 URL 扫描驱逐去重环，也防不同被封 IP 互相折叠）。
+- **四语言 RASP 代理信任链统一收口与 `X-Forwarded-For` 优先保留**：
+  - `planes/app/rasp-{python,node,go,java}` 全面移除对原始 `X-Forwarded-For` / `X-Real-Ip` 首跳的盲信，改为向共享 `RaspRuntime` 上报真实 Socket `peer_ip`（`TAG_PEER_IP`）与原始请求头；
+  - 全部四语言绑定在通用 64 头上限与 Java 通用头截断之外，对 `x-forwarded-for` 实施独立优先保留（上限 **`<= 16` 条 / `<= 4 KiB`**，超限时截断左侧伪造前缀、保留**最右侧**真实反代跳），防攻击者通过头填充驱逐真实代理链绕过阻断；
+  - `RaspRuntime::eval_tlv` 在所有携带 `RequestContext` 的操作码（`CheckEntry` / `EvalLexicalSink` / `ReportVmDetection`）统一经 Tier 1 `TrustedProxyExtractor`（读取 `RaspConfig.trusted_proxies` 或 `XDR_TRUSTED_PROXIES`）权威覆写 `client_ip` 与 `client_ip_trust`，仅在未配置可信反代却收到内网/回环代理携带 XFF（`IpTrust::UntrustedClaim`）时触发 `L0` 降级上报 `degradeReason = "untrusted_xff_proxy_unconfigured"`。

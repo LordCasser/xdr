@@ -205,15 +205,70 @@ public final class RaspPremain {
     }
 
     private static String resolveConfigJson(Map<String, String> parsedArgs) {
-        String fromArg = parsedArgs.get("config");
+        return resolveConfigJson(parsedArgs, System.getenv());
+    }
+
+    /**
+     * Resolves the JSON configuration for {@link RaspRuntimeClient#create(String)} from explicit
+     * {@code config} agent args, {@code XDR_RASP_CONFIG_JSON}, or environment-driven defaults
+     * ({@code XDR_SERVICE_NAME}, {@code XDR_TRUSTED_PROXIES}, {@code XDR_GROUP}).
+     */
+    public static String resolveConfigJson(
+            Map<String, String> parsedArgs, Map<String, String> env) {
+        String fromArg = parsedArgs == null ? null : parsedArgs.get("config");
         if (fromArg != null && !fromArg.isBlank()) {
             return fromArg;
         }
-        String fromEnv = System.getenv("XDR_RASP_CONFIG_JSON");
+        String fromEnv = env == null ? null : env.get("XDR_RASP_CONFIG_JSON");
         if (fromEnv != null && !fromEnv.isBlank()) {
             return fromEnv;
         }
-        return "{\"runtime_kind\":\"jvm\",\"service_name\":\"xdr-rasp-java\"}";
+        String rawService = env == null ? null : env.get("XDR_SERVICE_NAME");
+        String serviceName =
+                (rawService == null || rawService.isBlank())
+                        ? "xdr-rasp-java"
+                        : rawService.trim();
+        String trustedProxies = env == null ? null : env.get("XDR_TRUSTED_PROXIES");
+        String group = env == null ? null : env.get("XDR_GROUP");
+
+        StringBuilder sb = new StringBuilder(128);
+        sb.append("{\"runtime_kind\":\"jvm\",\"service_name\":");
+        appendJsonString(sb, serviceName);
+        if (trustedProxies != null && !trustedProxies.isEmpty()) {
+            sb.append(",\"trusted_proxies\":");
+            appendJsonString(sb, trustedProxies);
+        }
+        if (group != null && !group.isEmpty()) {
+            sb.append(",\"labels\":{\"group\":");
+            appendJsonString(sb, group);
+            sb.append('}');
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private static void appendJsonString(StringBuilder sb, String value) {
+        sb.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> sb.append("\\\"");
+                case '\\' -> sb.append("\\\\");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        sb.append('"');
     }
 
     static Map<String, String> parseAgentArgs(String agentArgs) {

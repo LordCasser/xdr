@@ -1151,7 +1151,7 @@ fn enqueue_pending_receipt(pending: &mut Vec<OpenC2Receipt>, receipt: OpenC2Rece
 
 /// Dispatches a single incoming DSSE envelope by strict `payloadType` domain isolation:
 /// - `PAYLOAD_TYPE_OPENC2_COMMAND`: verifies & executes OpenC2 command (emitting receipt only if authenticated);
-/// - `PAYLOAD_TYPE_POLICY_BUNDLE`: verifies via `TrustState::verify_policy_bundle` (`policy_kind == "app_policy"`) and hot-applies atomically;
+/// - `PAYLOAD_TYPE_POLICY_BUNDLE`: verifies via `TrustState::verify_policy_bundle_with_context` (`policy_kind == "app_policy"`) and hot-applies atomically;
 /// - `PAYLOAD_TYPE_TRUST_ROTATION`: verifies & applies online dual-sign rotation or offline root recovery.
 async fn dispatch_dsse_envelope(
     rt: &RaspRuntime,

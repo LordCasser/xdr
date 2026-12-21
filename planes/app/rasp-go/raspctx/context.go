@@ -172,20 +172,29 @@ type HeaderKV struct {
 	Value string
 }
 
+// ClientIPTrust wire values matching xdr-appsec-engine ClientIpTrust.
+const (
+	ClientIPTrustUntrusted    uint8 = 0
+	ClientIPTrustDirectSocket uint8 = 1
+	ClientIPTrustTrustedProxy uint8 = 2
+)
+
 // RequestScope holds request metadata and user-supplied parameter values propagated
 // through Go's context.Context across goroutines, SQL calls, execs, and dialers.
 type RequestScope struct {
-	RequestID   string
-	TraceID     string
-	SpanID      string
-	ClientIP    string
-	Method      string
-	Path        string
-	Route       string
-	Query       string
-	UserID      string
-	Headers     []HeaderKV
-	ParamValues []string
+	RequestID     string
+	TraceID       string
+	SpanID        string
+	ClientIP      string
+	PeerIP        string
+	ClientIPTrust uint8
+	Method        string
+	Path          string
+	Route         string
+	Query         string
+	UserID        string
+	Headers       []HeaderKV
+	ParamValues   []string
 }
 
 // IsPresent reports whether any request metadata or parameter is populated.
@@ -197,6 +206,7 @@ func (s *RequestScope) IsPresent() bool {
 		s.TraceID != "" ||
 		s.SpanID != "" ||
 		s.ClientIP != "" ||
+		s.PeerIP != "" ||
 		s.Method != "" ||
 		s.Path != "" ||
 		s.Route != "" ||

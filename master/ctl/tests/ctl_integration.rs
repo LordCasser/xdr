@@ -6,7 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::{Signer, SigningKey};
 use uuid::Uuid;
-use xdr_appsec_engine::{AppSecPolicy, CompiledAppPolicy};
+use xdr_appsec_engine::{AppSecPolicy, CompiledAppPolicy, MAX_BLOCKED_CLIENT_CIDRS};
 use xdr_ctl::{
     CommandSignRequest, KeyRole, KeygenRequest, PolicyKind, PolicySignRequest, PolicyVerifyRequest,
     RootCosignRequest, RootInitRequest, RootRecoverRequest, TrustRotateRequest, command_sign,
@@ -20,8 +20,9 @@ use xdr_proto::dsse::{
     PAYLOAD_TYPE_TRUST_ROTATION,
 };
 use xdr_proto::trust::{
-    POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK, TrustRole, TrustRotationMode,
-    TrustRotationPayload, TrustState, seal_trust_rotation,
+    POLICY_KIND_AGENT_CONFIG, POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK,
+    PolicyBundlePayload, PolicyScopeContext, TrustRole, TrustRotationMode, TrustRotationPayload,
+    TrustState, seal_policy_bundle, seal_trust_rotation,
 };
 
 #[cfg(unix)]
@@ -341,6 +342,7 @@ fn policy_verify_and_sign_cover_all_three_planes_and_reject_unsafe_or_drifted_po
             version: 11,
             epoch: 1,
             key: pol_priv.clone(),
+            scope_service: None,
             scope_group: None,
             scope_agent: None,
             protected_exes: vec![],
@@ -356,6 +358,7 @@ fn policy_verify_and_sign_cover_all_three_planes_and_reject_unsafe_or_drifted_po
         version: 10,
         epoch: 1,
         key: pol_priv.clone(),
+        scope_service: None,
         scope_group: None,
         scope_agent: None,
         protected_exes: vec![],
@@ -409,6 +412,7 @@ fn policy_verify_and_sign_cover_all_three_planes_and_reject_unsafe_or_drifted_po
             version: 1,
             epoch: 1,
             key: pol_priv.clone(),
+            scope_service: None,
             scope_group: None,
             scope_agent: None,
             protected_exes: vec![],
@@ -500,6 +504,7 @@ fn policy_verify_and_sign_cover_all_three_planes_and_reject_unsafe_or_drifted_po
         version: 4,
         epoch: 1,
         key: pol_priv.clone(),
+        scope_service: None,
         scope_group: None,
         scope_agent: Some("rasp-node-7".to_string()),
         protected_exes: vec![],
@@ -553,6 +558,7 @@ fn policy_verify_and_sign_cover_all_three_planes_and_reject_unsafe_or_drifted_po
             version: 1,
             epoch: 1,
             key: pol_priv.clone(),
+            scope_service: None,
             scope_group: None,
             scope_agent: None,
             protected_exes: vec![],
@@ -591,6 +597,7 @@ fn policy_verify_and_sign_cover_all_three_planes_and_reject_unsafe_or_drifted_po
         version: 7,
         epoch: 1,
         key: pol_priv.clone(),
+        scope_service: None,
         scope_group: None,
         scope_agent: None,
         protected_exes: vec![],
@@ -1012,6 +1019,7 @@ fn trust_rotate_dual_signed_bundle_applies_cleanly_to_trust_state() {
         version: 2,
         epoch: 2,
         key: pol_new_priv,
+        scope_service: None,
         scope_group: None,
         scope_agent: None,
         protected_exes: vec![],
@@ -1688,8 +1696,8 @@ fn end_to_end_binary_cli_ceremony_exercises_all_seven_subcommands() {
 }
 
 #[test]
-fn policy_sign_rejects_scope_group_and_accepts_fleet_or_exact_agent() {
-    let dir = TestDir::new("policy-scope-regression");
+fn policy_sign_supports_scoped_service_group_agent_and_enforces_exclusivity_and_validation() {
+    let dir = TestDir::new("policy-scope-matrix");
     let (_, r1_pub, _) = gen_key(&dir, KeyRole::Root, "r1");
     let (_, cmd_pub, _) = gen_key(&dir, KeyRole::Command, "cmd");
     let (pol_priv, pol_pub, _) = gen_key(&dir, KeyRole::Policy, "pol");
@@ -1717,76 +1725,97 @@ fn policy_sign_rejects_scope_group_and_accepts_fleet_or_exact_agent() {
     )
     .unwrap();
 
-    // 1. Library API MUST fail closed for any `scope_group` value and emit no bundle file.
-    for rejected_group in ["canary", "group:prod", "fleet"] {
-        let out_path = dir.join(&format!(
-            "rejected-api-{}.dsse.json",
-            rejected_group.replace(':', "-")
-        ));
-        let err = policy_sign(&PolicySignRequest {
-            kind: PolicyKind::Network,
-            input: net_policy_path.clone(),
-            version: 5,
-            epoch: 1,
-            key: pol_priv.clone(),
-            scope_group: Some(rejected_group.to_string()),
-            scope_agent: None,
-            protected_exes: vec![],
-            out: out_path.clone(),
-        })
-        .expect_err("policy_sign must fail closed when scope_group is provided");
-        assert!(
-            err.contains("--scope-group") && err.contains("fleet") && err.contains("--scope-agent"),
-            "unexpected error for scope_group={rejected_group:?}: {err}"
-        );
-        assert!(
-            !out_path.exists(),
-            "rejected --scope-group must not write output file"
-        );
-    }
+    let lsm_policy_path = dir.join("lsm-scope.json");
+    fs::write(
+        &lsm_policy_path,
+        r#"{ "version": 5, "mode": "observe_only", "rules": [] }"#,
+    )
+    .unwrap();
 
-    // 2. CLI `run_cli` and binary MUST reject `--scope-group` (both separate and `=` forms)
-    //    with an actionable error and omit `--scope-group` from `--help`.
+    let app_policy_path = dir.join("app-scope.json");
+    fs::write(
+        &app_policy_path,
+        r#"{ "version": 5, "mode": "compatible", "virtual_patches": [] }"#,
+    )
+    .unwrap();
+
+    // 1. CLI help advertises all three mutually exclusive scope options and default "fleet".
     let help = run_cli(&["policy-sign".to_string(), "--help".to_string()])
         .expect("policy-sign --help must succeed");
     assert!(
-        !help.contains("--scope-group"),
-        "policy-sign help must not advertise unsupported --scope-group: {help}"
+        help.contains("\"fleet\"")
+            && help.contains("--scope-service")
+            && help.contains("--scope-group")
+            && help.contains("--scope-agent")
+            && help.contains("mutually exclusive"),
+        "unexpected policy-sign --help text: {help}"
     );
-    assert!(help.contains("\"fleet\"") && help.contains("--scope-agent"));
 
-    for flag_args in [
-        vec!["--scope-group".to_string(), "canary".to_string()],
-        vec!["--scope-group=group:prod".to_string()],
-        vec!["--scope-group".to_string(), "fleet".to_string()],
-    ] {
-        let out_path = dir.join("rejected-cli.dsse.json");
-        let mut args = vec![
-            "policy-sign".to_string(),
-            "--kind".to_string(),
-            "network".to_string(),
-            "--input".to_string(),
-            net_policy_path.to_string_lossy().into_owned(),
-            "--version".to_string(),
-            "5".to_string(),
-            "--epoch".to_string(),
-            "1".to_string(),
-            "--key".to_string(),
-            pol_priv.to_string_lossy().into_owned(),
-            "--out".to_string(),
-            out_path.to_string_lossy().into_owned(),
-        ];
-        args.extend(flag_args);
-        let err = run_cli(&args).expect_err("CLI --scope-group must fail closed");
+    // 2. `--scope-group dmz-web` signs `scope = "group:dmz-web"` and verifies ONLY for `group = Some("dmz-web")`.
+    let grp_out = dir.join("lsm-group.dsse.json");
+    let grp_cli_out = run_cli(&[
+        "policy-sign".to_string(),
+        "--kind".to_string(),
+        "lsm".to_string(),
+        "--input".to_string(),
+        lsm_policy_path.to_string_lossy().into_owned(),
+        "--version".to_string(),
+        "5".to_string(),
+        "--epoch".to_string(),
+        "1".to_string(),
+        "--key".to_string(),
+        pol_priv.to_string_lossy().into_owned(),
+        "--scope-group".to_string(),
+        "dmz-web".to_string(),
+        "--out".to_string(),
+        grp_out.to_string_lossy().into_owned(),
+    ])
+    .expect("--scope-group dmz-web must succeed");
+    let grp_summary: serde_json::Value = serde_json::from_str(&grp_cli_out).unwrap();
+    assert_eq!(grp_summary["scope"], "group:dmz-web");
+
+    let grp_pb = load_dsse_doc(&grp_out).to_pb().unwrap();
+    let verified_grp = trust
+        .verify_policy_bundle_with_context(
+            &grp_pb,
+            PolicyScopeContext {
+                agent_id: "host-dmz-1",
+                service_name: None,
+                group: Some("dmz-web"),
+            },
+            POLICY_KIND_LSM,
+        )
+        .expect("group:dmz-web bundle must verify for matching group");
+    assert_eq!(verified_grp.scope, "group:dmz-web");
+    assert_eq!(verified_grp.policy_version, 5);
+
+    for bad_group in [Some("default"), Some("other"), None] {
         assert!(
-            err.contains("--scope-group") && err.contains("fleet") && err.contains("--scope-agent"),
-            "unexpected CLI error: {err}"
+            trust
+                .verify_policy_bundle_with_context(
+                    &grp_pb,
+                    PolicyScopeContext {
+                        agent_id: "host-dmz-1",
+                        service_name: None,
+                        group: bad_group,
+                    },
+                    POLICY_KIND_LSM,
+                )
+                .is_err(),
+            "group:dmz-web bundle must be rejected for group={bad_group:?}"
         );
-        assert!(!out_path.exists());
     }
+    assert!(
+        trust
+            .verify_policy_bundle(&grp_pb, "host-dmz-1", POLICY_KIND_LSM)
+            .is_err(),
+        "legacy verify_policy_bundle (group=None) must fail closed on group:dmz-web"
+    );
 
+    // Real binary invocation with `--scope-group=dmz-web` on network policy.
     let bin = env!("CARGO_BIN_EXE_xdr-ctl");
-    let bin_out = Command::new(bin)
+    let bin_grp_out = dir.join("net-group-bin.dsse.json");
+    let bin_grp = Command::new(bin)
         .args([
             "policy-sign",
             "--kind",
@@ -1799,24 +1828,254 @@ fn policy_sign_rejects_scope_group_and_accepts_fleet_or_exact_agent() {
             "1",
             "--key",
             pol_priv.to_str().unwrap(),
-            "--scope-group",
-            "canary",
+            "--scope-group=dmz-web",
             "--out",
-            dir.join("rejected-bin.dsse.json").to_str().unwrap(),
+            bin_grp_out.to_str().unwrap(),
         ])
         .output()
-        .expect("run xdr-ctl policy-sign --scope-group");
-    assert!(!bin_out.status.success());
-    let stderr = String::from_utf8_lossy(&bin_out.stderr);
+        .expect("run xdr-ctl policy-sign --scope-group=dmz-web");
     assert!(
-        stderr.contains("--scope-group")
-            && stderr.contains("fleet")
-            && stderr.contains("--scope-agent"),
-        "unexpected binary stderr: {stderr}"
+        bin_grp.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bin_grp.stderr)
     );
-    assert!(!dir.join("rejected-bin.dsse.json").exists());
+    let bin_grp_pb = load_dsse_doc(&bin_grp_out).to_pb().unwrap();
+    trust
+        .verify_policy_bundle_with_context(
+            &bin_grp_pb,
+            PolicyScopeContext {
+                agent_id: "ndr-dmz-1",
+                service_name: None,
+                group: Some("dmz-web"),
+            },
+            POLICY_KIND_NETWORK,
+        )
+        .expect("network group:dmz-web bundle must verify for matching group");
 
-    // 3. Default `"fleet"` scope signs cleanly and verifies on every probe via TrustState.
+    // 3. `--kind app --scope-service crm/espocrm` signs `scope = "service:crm/espocrm"` and verifies
+    //    ONLY for `service_name = Some("crm/espocrm")` (surviving agent_id rotation).
+    let svc_out = dir.join("app-service.dsse.json");
+    let svc_cli_out = run_cli(&[
+        "policy-sign".to_string(),
+        "--kind".to_string(),
+        "app".to_string(),
+        "--input".to_string(),
+        app_policy_path.to_string_lossy().into_owned(),
+        "--version".to_string(),
+        "5".to_string(),
+        "--epoch".to_string(),
+        "1".to_string(),
+        "--key".to_string(),
+        pol_priv.to_string_lossy().into_owned(),
+        "--scope-service".to_string(),
+        "crm/espocrm".to_string(),
+        "--out".to_string(),
+        svc_out.to_string_lossy().into_owned(),
+    ])
+    .expect("--kind app --scope-service crm/espocrm must succeed");
+    let svc_summary: serde_json::Value = serde_json::from_str(&svc_cli_out).unwrap();
+    assert_eq!(svc_summary["scope"], "service:crm/espocrm");
+
+    let svc_pb = load_dsse_doc(&svc_out).to_pb().unwrap();
+    for agent_id in ["agent-crm-pod-1", "agent-crm-pod-2", ""] {
+        let verified_svc = trust
+            .verify_policy_bundle_with_context(
+                &svc_pb,
+                PolicyScopeContext {
+                    agent_id,
+                    service_name: Some("crm/espocrm"),
+                    group: Some("default"),
+                },
+                POLICY_KIND_APP,
+            )
+            .expect("service:crm/espocrm bundle must verify for matching service_name");
+        assert_eq!(verified_svc.scope, "service:crm/espocrm");
+        assert_eq!(verified_svc.policy_version, 5);
+    }
+    for bad_svc in [Some("payments-api"), Some("crm/other"), None] {
+        assert!(
+            trust
+                .verify_policy_bundle_with_context(
+                    &svc_pb,
+                    PolicyScopeContext {
+                        agent_id: "agent-payments-1",
+                        service_name: bad_svc,
+                        group: Some("default"),
+                    },
+                    POLICY_KIND_APP,
+                )
+                .is_err(),
+            "service:crm/espocrm bundle must be rejected for service_name={bad_svc:?}"
+        );
+    }
+    assert!(
+        trust
+            .verify_policy_bundle(&svc_pb, "agent-crm-pod-1", POLICY_KIND_APP)
+            .is_err(),
+        "legacy verify_policy_bundle (service_name=None) must fail closed on service:crm/espocrm"
+    );
+
+    // 4. Mutual exclusion (`--scope-group` + `--scope-agent`, `--scope-service` + `--scope-group`,
+    //    `--scope-service` + `--scope-agent`, and all three) MUST be rejected before writing output.
+    for (idx, (svc, grp, agt)) in [
+        (None, Some("dmz-web"), Some("agent-1")),
+        (Some("crm/espocrm"), Some("dmz-web"), None),
+        (Some("crm/espocrm"), None, Some("agent-1")),
+        (Some("crm/espocrm"), Some("dmz-web"), Some("agent-1")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_path = dir.join(&format!("mutex-api-{idx}.dsse.json"));
+        let err = policy_sign(&PolicySignRequest {
+            kind: PolicyKind::App,
+            input: app_policy_path.clone(),
+            version: 5,
+            epoch: 1,
+            key: pol_priv.clone(),
+            scope_service: svc.map(String::from),
+            scope_group: grp.map(String::from),
+            scope_agent: agt.map(String::from),
+            protected_exes: vec![],
+            out: out_path.clone(),
+        })
+        .expect_err("mutually exclusive scope options must be rejected");
+        assert!(
+            err.contains("mutually exclusive"),
+            "unexpected mutual exclusion error: {err}"
+        );
+        assert!(!out_path.exists());
+    }
+
+    for (idx, extra_flags) in [
+        vec!["--scope-group", "dmz-web", "--scope-agent", "agent-1"],
+        vec!["--scope-service", "crm/espocrm", "--scope-group", "dmz-web"],
+        vec!["--scope-service", "crm/espocrm", "--scope-agent", "agent-1"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_path = dir.join(&format!("mutex-cli-{idx}.dsse.json"));
+        let mut args = vec![
+            "policy-sign".to_string(),
+            "--kind".to_string(),
+            "app".to_string(),
+            "--input".to_string(),
+            app_policy_path.to_string_lossy().into_owned(),
+            "--version".to_string(),
+            "5".to_string(),
+            "--epoch".to_string(),
+            "1".to_string(),
+            "--key".to_string(),
+            pol_priv.to_string_lossy().into_owned(),
+            "--out".to_string(),
+            out_path.to_string_lossy().into_owned(),
+        ];
+        args.extend(extra_flags.into_iter().map(String::from));
+        let err = run_cli(&args).expect_err("CLI mutually exclusive scope flags must fail");
+        assert!(
+            err.contains("mutually exclusive"),
+            "unexpected error: {err}"
+        );
+        assert!(!out_path.exists());
+    }
+
+    // 5. `--scope-service` on non-`app` policies (`network` and `lsm`) MUST be rejected.
+    for (kind, kind_str, policy_path) in [
+        (PolicyKind::Network, "network", &net_policy_path),
+        (PolicyKind::Lsm, "lsm", &lsm_policy_path),
+    ] {
+        let out_api = dir.join(&format!("bad-svc-kind-api-{kind_str}.dsse.json"));
+        let err_api = policy_sign(&PolicySignRequest {
+            kind,
+            input: policy_path.clone(),
+            version: 5,
+            epoch: 1,
+            key: pol_priv.clone(),
+            scope_service: Some("crm/espocrm".to_string()),
+            scope_group: None,
+            scope_agent: None,
+            protected_exes: vec![],
+            out: out_api.clone(),
+        })
+        .expect_err("--scope-service on non-app policy must fail");
+        assert!(
+            err_api.contains("--scope-service") && err_api.contains("app"),
+            "unexpected error for kind={kind_str}: {err_api}"
+        );
+        assert!(!out_api.exists());
+
+        let out_cli = dir.join(&format!("bad-svc-kind-cli-{kind_str}.dsse.json"));
+        let err_cli = run_cli(&[
+            "policy-sign".to_string(),
+            "--kind".to_string(),
+            kind_str.to_string(),
+            "--input".to_string(),
+            policy_path.to_string_lossy().into_owned(),
+            "--version".to_string(),
+            "5".to_string(),
+            "--epoch".to_string(),
+            "1".to_string(),
+            "--key".to_string(),
+            pol_priv.to_string_lossy().into_owned(),
+            "--scope-service".to_string(),
+            "crm/espocrm".to_string(),
+            "--out".to_string(),
+            out_cli.to_string_lossy().into_owned(),
+        ])
+        .expect_err("CLI --scope-service on non-app policy must fail");
+        assert!(
+            err_cli.contains("--scope-service"),
+            "unexpected error: {err_cli}"
+        );
+        assert!(!out_cli.exists());
+    }
+
+    // 6. Invalid scope target names (reserved "fleet", colon prefixes, wildcards, whitespace/control)
+    //    MUST fail closed (`R1-HIGH-04`).
+    for (idx, (flag, bad_val)) in [
+        ("--scope-agent", "fleet"),
+        ("--scope-agent", "service:foo"),
+        ("--scope-agent", "agent:foo"),
+        ("--scope-agent", "*"),
+        ("--scope-agent", " agent-1"),
+        ("--scope-agent", "agent-1\n"),
+        ("--scope-group", "*"),
+        ("--scope-group", "fleet"),
+        ("--scope-group", "group:dmz-web"),
+        ("--scope-service", "fleet"),
+        ("--scope-service", "*"),
+        ("--scope-service", "service:crm/espocrm"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out_path = dir.join(&format!("bad-scope-target-{idx}.dsse.json"));
+        assert!(
+            run_cli(&[
+                "policy-sign".to_string(),
+                "--kind".to_string(),
+                "app".to_string(),
+                "--input".to_string(),
+                app_policy_path.to_string_lossy().into_owned(),
+                "--version".to_string(),
+                "5".to_string(),
+                "--epoch".to_string(),
+                "1".to_string(),
+                "--key".to_string(),
+                pol_priv.to_string_lossy().into_owned(),
+                flag.to_string(),
+                bad_val.to_string(),
+                "--out".to_string(),
+                out_path.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "{flag} {bad_val:?} must be rejected"
+        );
+        assert!(!out_path.exists());
+    }
+
+    // 7. Default `"fleet"` scope signs cleanly and verifies on every probe via TrustState.
     let fleet_out = dir.join("fleet.dsse.json");
     let fleet_cli_out = run_cli(&[
         "policy-sign".to_string(),
@@ -1846,7 +2105,7 @@ fn policy_sign_rejects_scope_group_and_accepts_fleet_or_exact_agent() {
         assert_eq!(verified.policy_version, 5);
     }
 
-    // 4. `--scope-agent <exact_agent_id>` signs cleanly and verifies ONLY for that exact probe.
+    // 8. `--scope-agent <exact_agent_id>` signs cleanly and verifies ONLY for that exact probe.
     let agent_out = dir.join("agent-exact.dsse.json");
     let agent_cli_out = run_cli(&[
         "policy-sign".to_string(),
@@ -1879,6 +2138,130 @@ fn policy_sign_rejects_scope_group_and_accepts_fleet_or_exact_agent() {
             .verify_policy_bundle(&agent_pb, "agent-other", POLICY_KIND_NETWORK)
             .is_err(),
         "exact --scope-agent bundle must be rejected by non-matching probes"
+    );
+}
+
+#[test]
+fn policy_verify_app_validates_blocked_client_cidrs_bounds_and_rejects_catch_all() {
+    let dir = TestDir::new("app-blocked-cidrs");
+
+    // 1. Valid IPv4 and IPv6 blocked_client_cidrs pass policy-verify --kind app.
+    let valid_path = dir.join("app-cidrs-valid.json");
+    fs::write(
+        &valid_path,
+        r#"{
+            "version": 12,
+            "mode": "compatible",
+            "blocked_client_cidrs": [
+                "203.0.113.10/32",
+                "198.51.100.0/24",
+                "2001:db8:abcd::/48"
+            ],
+            "virtual_patches": []
+        }"#,
+    )
+    .unwrap();
+    let res = policy_verify(&PolicyVerifyRequest {
+        kind: PolicyKind::App,
+        input: valid_path.clone(),
+        protected_exes: vec![],
+    })
+    .expect("valid blocked_client_cidrs must pass policy-verify");
+    assert!(res.verified);
+    assert_eq!(res.policy_version, 12);
+
+    // 2. Catch-all CIDR entries (`0.0.0.0/0`, `::/0`, `::ffff:0.0.0.0/96`) MUST be rejected.
+    for (idx, bad_cidr) in ["0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"]
+        .into_iter()
+        .enumerate()
+    {
+        let bad_path = dir.join(&format!("app-bad-cidr-{idx}.json"));
+        fs::write(
+            &bad_path,
+            serde_json::json!({
+                "version": 13,
+                "mode": "compatible",
+                "blocked_client_cidrs": [bad_cidr],
+                "virtual_patches": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            policy_verify(&PolicyVerifyRequest {
+                kind: PolicyKind::App,
+                input: bad_path.clone(),
+                protected_exes: vec![],
+            })
+            .is_err(),
+            "policy-verify must reject catch-all blocked_client_cidrs entry {bad_cidr:?}"
+        );
+        assert!(
+            run_cli(&[
+                "policy-verify".to_string(),
+                "--kind".to_string(),
+                "app".to_string(),
+                "--input".to_string(),
+                bad_path.to_string_lossy().into_owned(),
+            ])
+            .is_err(),
+            "CLI policy-verify must reject {bad_cidr:?}"
+        );
+    }
+
+    // 3. Exactly MAX_BLOCKED_CLIENT_CIDRS (4096) passes; MAX_BLOCKED_CLIENT_CIDRS + 1 (4097) MUST fail.
+    let make_cidrs = |count: usize| -> Vec<String> {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "10.{}.{}.{}/32",
+                    (i >> 16) & 0xff,
+                    (i >> 8) & 0xff,
+                    i & 0xff
+                )
+            })
+            .collect()
+    };
+
+    let at_limit_path = dir.join("app-cidrs-4096.json");
+    fs::write(
+        &at_limit_path,
+        serde_json::json!({
+            "version": 14,
+            "mode": "compatible",
+            "blocked_client_cidrs": make_cidrs(MAX_BLOCKED_CLIENT_CIDRS),
+            "virtual_patches": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    policy_verify(&PolicyVerifyRequest {
+        kind: PolicyKind::App,
+        input: at_limit_path,
+        protected_exes: vec![],
+    })
+    .expect("4096 blocked_client_cidrs entries must pass policy-verify");
+
+    let over_limit_path = dir.join("app-cidrs-4097.json");
+    fs::write(
+        &over_limit_path,
+        serde_json::json!({
+            "version": 15,
+            "mode": "compatible",
+            "blocked_client_cidrs": make_cidrs(MAX_BLOCKED_CLIENT_CIDRS + 1),
+            "virtual_patches": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        policy_verify(&PolicyVerifyRequest {
+            kind: PolicyKind::App,
+            input: over_limit_path,
+            protected_exes: vec![],
+        })
+        .is_err(),
+        "policy-verify must reject > 4096 blocked_client_cidrs entries"
     );
 }
 
@@ -2079,6 +2462,7 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
         version: 7,
         epoch: 1,
         key: pol_priv,
+        scope_service: None,
         scope_group: None,
         scope_agent: None,
         protected_exes: vec![],
@@ -2221,4 +2605,502 @@ fn command_sign_preflight_checks_inline_policies_across_all_three_planes_and_reu
     trust_delegated
         .open_openc2_command(&del_doc.to_pb().unwrap(), "agent-1", now_unix + 10)
         .expect("delegated bundle_dsse command must verify under delegated TrustState");
+}
+
+#[test]
+fn command_sign_preflight_validates_embedded_bundle_scope_and_target_agent_match() {
+    let dir = TestDir::new("cmd-embedded-scope-preflight");
+    let (_, r1_pub, _) = gen_key(&dir, KeyRole::Root, "r1");
+    let (cmd_priv, cmd_pub, _) = gen_key(&dir, KeyRole::Command, "cmd");
+    let (_, rel_pub, _) = gen_key(&dir, KeyRole::Release, "rel");
+
+    let pol_sk = SigningKey::from_bytes(&[42u8; 32]);
+    let pol_pub = dir.join("pol.pub");
+    fs::write(
+        &pol_pub,
+        dsse::encode_hex(&pol_sk.verifying_key().to_bytes()),
+    )
+    .unwrap();
+
+    let trust_path = dir.join("trust-state.json");
+    root_init(&RootInitRequest {
+        threshold: 1,
+        root_pubs: vec![r1_pub],
+        command_pub: cmd_pub,
+        policy_pub: pol_pub,
+        release_pub: rel_pub,
+        epoch: 1,
+        min_valid_epoch: None,
+        root_version: 1,
+        out: trust_path.clone(),
+    })
+    .unwrap();
+    let trust = load_trust_state(&trust_path);
+
+    let now_unix = 1_700_000_000i64;
+    let now_ms = now_unix * 1_000;
+
+    let seal_raw_bundle = |scope: &str, policy_kind: &str, raw_policy: &str| -> DsseDoc {
+        let payload = PolicyBundlePayload {
+            scope: scope.to_string(),
+            policy_kind: policy_kind.to_string(),
+            policy_version: 3,
+            key_epoch: 1,
+            raw_policy: raw_policy.to_string(),
+        };
+        DsseDoc::from_pb(&seal_policy_bundle(&payload, &pol_sk).unwrap())
+    };
+
+    let lsm_json = r#"{"version":3,"mode":"observe_only","rules":[]}"#;
+    let app_json = r#"{"version":3,"mode":"compatible","virtual_patches":[]}"#;
+    let net_json = r#"{"policy_version":3,"mode":"alerting","rules":[]}"#;
+    let cfg_json = r#"{"version":3,"sample_rate":1}"#;
+
+    let make_target = |target_key: &str, version_key: &str, json_key: &str, doc: DsseDoc| {
+        serde_json::json!({
+            target_key: {
+                version_key: 3,
+                json_key: "",
+                "bundle_dsse": doc
+            }
+        })
+    };
+
+    // 1. Reject invalid scopes (unknown prefix, wildcard, reserved agent:fleet, empty) and
+    //    `service:*` on non-`app_policy` targets.
+    let bad_cases = [
+        (
+            "lsm-unknown-prefix",
+            make_target(
+                "xdr_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("servce:crm/espocrm", POLICY_KIND_LSM, lsm_json),
+            ),
+        ),
+        (
+            "lsm-wildcard-group",
+            make_target(
+                "xdr_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("group:*", POLICY_KIND_LSM, lsm_json),
+            ),
+        ),
+        (
+            "lsm-agent-fleet",
+            make_target(
+                "xdr_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("agent:fleet", POLICY_KIND_LSM, lsm_json),
+            ),
+        ),
+        (
+            "app-empty-scope",
+            make_target(
+                "xdr_app_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("", POLICY_KIND_APP, app_json),
+            ),
+        ),
+        (
+            "lsm-service-scope",
+            make_target(
+                "xdr_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("service:crm/espocrm", POLICY_KIND_LSM, lsm_json),
+            ),
+        ),
+        (
+            "net-service-scope",
+            make_target(
+                "xdr_network_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("service:crm/espocrm", POLICY_KIND_NETWORK, net_json),
+            ),
+        ),
+        (
+            "cfg-service-scope",
+            make_target(
+                "xdr_config",
+                "config_version",
+                "config_json",
+                seal_raw_bundle("service:crm/espocrm", POLICY_KIND_AGENT_CONFIG, cfg_json),
+            ),
+        ),
+        (
+            "cfg-unknown-prefix",
+            make_target(
+                "xdr_config",
+                "config_version",
+                "config_json",
+                seal_raw_bundle("tenant:acme", POLICY_KIND_AGENT_CONFIG, cfg_json),
+            ),
+        ),
+        // 2. Reject mismatched Agent(other_id) (bare and prefixed) on policy and config targets.
+        (
+            "lsm-agent-mismatch-bare",
+            make_target(
+                "xdr_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("agent-other", POLICY_KIND_LSM, lsm_json),
+            ),
+        ),
+        (
+            "app-agent-mismatch-prefixed",
+            make_target(
+                "xdr_app_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("agent:agent-other", POLICY_KIND_APP, app_json),
+            ),
+        ),
+        (
+            "cfg-agent-mismatch",
+            make_target(
+                "xdr_config",
+                "config_version",
+                "config_json",
+                seal_raw_bundle("agent-other", POLICY_KIND_AGENT_CONFIG, cfg_json),
+            ),
+        ),
+    ];
+
+    for (idx, (label, target_val)) in bad_cases.into_iter().enumerate() {
+        let in_path = dir.join(&format!("bad-cmd-{label}.json"));
+        let out_path = dir.join(&format!("bad-cmd-{label}.dsse.json"));
+        fs::write(
+            &in_path,
+            serde_json::json!({
+                "command_id": format!("00000000-0000-4000-8000-{:012}", 700 + idx),
+                "target_agent_id": "agent-1",
+                "action": "update",
+                "target": target_val,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            command_sign(&CommandSignRequest {
+                input: in_path,
+                epoch: 1,
+                ttl_secs: 600,
+                key: cmd_priv.clone(),
+                agent_id: None,
+                now_ms: Some(now_ms),
+                allow_long_ttl: false,
+                out: out_path.clone(),
+            })
+            .is_err(),
+            "command_sign must reject embedded bundle_dsse case {label}"
+        );
+        assert!(!out_path.exists());
+    }
+
+    // 3. Accept matching Agent("agent-1"), prefixed "agent:agent-1", Group, Service (app), and Fleet.
+    let good_cases = [
+        (
+            "lsm-matching-bare-agent",
+            make_target(
+                "xdr_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("agent-1", POLICY_KIND_LSM, lsm_json),
+            ),
+        ),
+        (
+            "lsm-matching-prefixed-agent",
+            make_target(
+                "xdr_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("agent:agent-1", POLICY_KIND_LSM, lsm_json),
+            ),
+        ),
+        (
+            "app-service-scope",
+            make_target(
+                "xdr_app_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("service:crm/espocrm", POLICY_KIND_APP, app_json),
+            ),
+        ),
+        (
+            "net-group-scope",
+            make_target(
+                "xdr_network_policy",
+                "policy_version",
+                "policy_json",
+                seal_raw_bundle("group:dmz-web", POLICY_KIND_NETWORK, net_json),
+            ),
+        ),
+        (
+            "cfg-matching-agent",
+            make_target(
+                "xdr_config",
+                "config_version",
+                "config_json",
+                seal_raw_bundle("agent-1", POLICY_KIND_AGENT_CONFIG, cfg_json),
+            ),
+        ),
+    ];
+
+    for (idx, (label, target_val)) in good_cases.into_iter().enumerate() {
+        let in_path = dir.join(&format!("ok-cmd-{label}.json"));
+        let out_path = dir.join(&format!("ok-cmd-{label}.dsse.json"));
+        fs::write(
+            &in_path,
+            serde_json::json!({
+                "command_id": format!("00000000-0000-4000-8000-{:012}", 800 + idx),
+                "target_agent_id": "agent-1",
+                "action": "update",
+                "target": target_val,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        command_sign(&CommandSignRequest {
+            input: in_path,
+            epoch: 1,
+            ttl_secs: 600,
+            key: cmd_priv.clone(),
+            agent_id: None,
+            now_ms: Some(now_ms),
+            allow_long_ttl: false,
+            out: out_path.clone(),
+        })
+        .unwrap_or_else(|e| {
+            panic!("command_sign must accept valid embedded bundle case {label}: {e}")
+        });
+        let doc = load_dsse_doc(&out_path);
+        trust
+            .open_openc2_command(&doc.to_pb().unwrap(), "agent-1", now_unix + 10)
+            .unwrap_or_else(|e| panic!("TrustState must open signed command case {label}: {e}"));
+    }
+}
+
+#[test]
+fn trust_rotate_and_root_recover_reject_invalid_scope_agent_values() {
+    let dir = TestDir::new("rotation-scope-agent-validation");
+    let (r1_priv, r1_pub, _) = gen_key(&dir, KeyRole::Root, "r1");
+    let (cmd_old_priv, cmd_old_pub, _) = gen_key(&dir, KeyRole::Command, "cmd-old");
+    let (cmd_new_priv, cmd_new_pub, _) = gen_key(&dir, KeyRole::Command, "cmd-new");
+    let (_, cmd_fresh_pub, _) = gen_key(&dir, KeyRole::Command, "cmd-fresh");
+    let (_, pol_pub, _) = gen_key(&dir, KeyRole::Policy, "pol");
+    let (_, rel_pub, _) = gen_key(&dir, KeyRole::Release, "rel");
+
+    let trust_path = dir.join("trust-state.json");
+    root_init(&RootInitRequest {
+        threshold: 1,
+        root_pubs: vec![r1_pub],
+        command_pub: cmd_old_pub,
+        policy_pub: pol_pub,
+        release_pub: rel_pub,
+        epoch: 1,
+        min_valid_epoch: None,
+        root_version: 1,
+        out: trust_path.clone(),
+    })
+    .unwrap();
+
+    let now_unix = 1_700_000_000i64;
+    let now_ms = now_unix * 1_000;
+
+    let bad_scopes = [
+        "agent:foo",
+        "service:bar",
+        "group:dmz",
+        "fleet",
+        "*",
+        "",
+        " agent-1 ",
+        "agent\x07bad",
+        "agent\u{202E}bad",
+    ];
+
+    for (idx, bad) in bad_scopes.iter().enumerate() {
+        let rot_out = dir.join(&format!("bad-rot-{idx}.dsse.json"));
+        assert!(
+            trust_rotate(&TrustRotateRequest {
+                role: TrustRole::Command,
+                new_pub: cmd_new_pub.clone(),
+                new_epoch: 2,
+                min_valid_epoch: 2,
+                old_key: Some(cmd_old_priv.clone()),
+                new_key: cmd_new_priv.clone(),
+                root_key: None,
+                scope_agent: Some((*bad).to_string()),
+                ttl_secs: 3_600,
+                now_ms: Some(now_ms),
+                out: rot_out.clone(),
+            })
+            .is_err(),
+            "trust_rotate must reject invalid --scope-agent {bad:?}"
+        );
+        assert!(
+            !rot_out.exists(),
+            "rejected trust_rotate must not write output file for {bad:?}"
+        );
+
+        let rec_out = dir.join(&format!("bad-rec-{idx}.dsse.json"));
+        assert!(
+            root_recover(&RootRecoverRequest {
+                new_root_version: 2,
+                threshold: None,
+                new_root_pubs: vec![],
+                new_command_pub: Some(cmd_fresh_pub.clone()),
+                new_policy_pub: None,
+                new_release_pub: None,
+                clear_policy_signer: false,
+                clear_release_signer: false,
+                new_epoch: Some(1),
+                min_valid_epoch: 1,
+                key: r1_priv.clone(),
+                scope_agent: Some((*bad).to_string()),
+                ttl_secs: 3_600,
+                now_ms: Some(now_ms),
+                out: rec_out.clone(),
+            })
+            .is_err(),
+            "root_recover must reject invalid --scope-agent {bad:?}"
+        );
+        assert!(
+            !rec_out.exists(),
+            "rejected root_recover must not write output file for {bad:?}"
+        );
+    }
+
+    // Verify CLI path also rejects prefixed/reserved/wildcard --scope-agent values.
+    for (idx, bad) in ["agent:foo", "service:bar", "fleet", "*"]
+        .iter()
+        .enumerate()
+    {
+        let rot_cli_out = dir.join(&format!("bad-rot-cli-{idx}.dsse.json"));
+        let rot_args: Vec<String> = [
+            "trust-rotate",
+            "--role",
+            "command",
+            "--new-pub",
+            cmd_new_pub.to_str().unwrap(),
+            "--new-epoch",
+            "2",
+            "--min-valid-epoch",
+            "2",
+            "--old-key",
+            cmd_old_priv.to_str().unwrap(),
+            "--new-key",
+            cmd_new_priv.to_str().unwrap(),
+            "--scope-agent",
+            bad,
+            "--now-ms",
+            &now_ms.to_string(),
+            "--out",
+            rot_cli_out.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(
+            run_cli(&rot_args).is_err(),
+            "CLI trust-rotate must reject --scope-agent {bad:?}"
+        );
+        assert!(!rot_cli_out.exists());
+
+        let rec_cli_out = dir.join(&format!("bad-rec-cli-{idx}.dsse.json"));
+        let rec_args: Vec<String> = [
+            "root-recover",
+            "--new-root-version",
+            "2",
+            "--new-command-pub",
+            cmd_fresh_pub.to_str().unwrap(),
+            "--min-valid-epoch",
+            "1",
+            "--key",
+            r1_priv.to_str().unwrap(),
+            "--scope-agent",
+            bad,
+            "--now-ms",
+            &now_ms.to_string(),
+            "--out",
+            rec_cli_out.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(
+            run_cli(&rec_args).is_err(),
+            "CLI root-recover must reject --scope-agent {bad:?}"
+        );
+        assert!(!rec_cli_out.exists());
+    }
+
+    // Positive control: a valid bare agent ID succeeds and matches TrustState::apply_rotation.
+    let valid_agent = "550e8400-e29b-41d4-a716-446655440000";
+    let ok_rot_out = dir.join("ok-scoped-rot.dsse.json");
+    let rot_res = trust_rotate(&TrustRotateRequest {
+        role: TrustRole::Command,
+        new_pub: cmd_new_pub,
+        new_epoch: 2,
+        min_valid_epoch: 2,
+        old_key: Some(cmd_old_priv),
+        new_key: cmd_new_priv,
+        root_key: None,
+        scope_agent: Some(valid_agent.to_string()),
+        ttl_secs: 3_600,
+        now_ms: Some(now_ms),
+        out: ok_rot_out.clone(),
+    })
+    .expect("valid bare --scope-agent must succeed for trust_rotate");
+    assert_eq!(rot_res.scope, valid_agent);
+
+    let rot_pb = load_dsse_doc(&ok_rot_out).to_pb().unwrap();
+    let mut trust_other = load_trust_state(&trust_path);
+    assert!(
+        trust_other
+            .apply_rotation(&rot_pb, "other-agent", now_unix + 5)
+            .is_err(),
+        "agent-scoped rotation must be rejected by non-matching agent"
+    );
+    let mut trust_target = load_trust_state(&trust_path);
+    trust_target
+        .apply_rotation(&rot_pb, valid_agent, now_unix + 5)
+        .expect("agent-scoped rotation must apply to matching agent");
+
+    let ok_rec_out = dir.join("ok-scoped-rec.dsse.json");
+    let rec_res = root_recover(&RootRecoverRequest {
+        new_root_version: 2,
+        threshold: None,
+        new_root_pubs: vec![],
+        new_command_pub: Some(cmd_fresh_pub),
+        new_policy_pub: None,
+        new_release_pub: None,
+        clear_policy_signer: false,
+        clear_release_signer: false,
+        new_epoch: Some(1),
+        min_valid_epoch: 1,
+        key: r1_priv,
+        scope_agent: Some(valid_agent.to_string()),
+        ttl_secs: 3_600,
+        now_ms: Some(now_ms),
+        out: ok_rec_out.clone(),
+    })
+    .expect("valid bare --scope-agent must succeed for root_recover");
+    assert_eq!(rec_res.scope, valid_agent);
+
+    let rec_pb = load_dsse_doc(&ok_rec_out).to_pb().unwrap();
+    assert!(
+        trust_other
+            .apply_rotation(&rec_pb, "other-agent", now_unix + 5)
+            .is_err(),
+        "agent-scoped root recovery must be rejected by non-matching agent"
+    );
+    trust_target
+        .apply_rotation(&rec_pb, valid_agent, now_unix + 5)
+        .expect("agent-scoped root recovery must apply to matching agent");
 }

@@ -20,6 +20,19 @@ const (
 	defaultMaxBodyInspectBytes int64 = 64 * 1024
 	defaultMaxParamValues      int   = 64
 	maxJSONDepth               int   = 8
+
+	// Header retention caps: general (non-XFF) headers are capped at 64 while
+	// X-Forwarded-For headers are exempted and retained in wire order up to
+	// 16 headers / 4096 UTF-8 bytes total (retaining rightmost comma-delimited hops).
+	MaxGeneralHeaders int = 64
+	MaxXFFHeaders     int = 16
+	MaxXFFTotalBytes  int = 4096
+
+	// XFFTruncatedSentinel is emitted (or "_" when remaining < 19) when the
+	// rightmost X-Forwarded-For header exceeds the byte budget with no valid
+	// comma-delimited rightmost suffix, forcing TrustedProxyExtractor to fail
+	// closed to IpTrust::UntrustedClaim rather than slicing mid-IP or spaces.
+	XFFTruncatedSentinel string = "_xdr_xff_truncated_"
 )
 
 var requestSeq atomic.Uint64
@@ -219,45 +232,188 @@ func extractRequestScope(r *http.Request, cfg *middlewareConfig) *RequestScope {
 		userID = cfg.userIDResolver(r)
 	}
 
-	headers := make([]HeaderKV, 0, len(r.Header))
-	for name, vals := range r.Header {
-		for _, v := range vals {
-			headers = append(headers, HeaderKV{Name: name, Value: v})
-		}
-	}
-
+	headers := extractBoundedHeadersFromHTTP(r.Header)
 	params := extractParamValues(r, cfg.maxBodyInspectBytes, cfg.maxParamValues)
+	peerIP := extractPeerIP(r)
 
 	return &RequestScope{
-		RequestID:   reqID,
-		TraceID:     traceID,
-		SpanID:      spanID,
-		ClientIP:    extractClientIP(r),
-		Method:      r.Method,
-		Path:        r.URL.Path,
-		Route:       route,
-		Query:       r.URL.RawQuery,
-		UserID:      userID,
-		Headers:     headers,
-		ParamValues: params,
+		RequestID:     reqID,
+		TraceID:       traceID,
+		SpanID:        spanID,
+		ClientIP:      peerIP,
+		PeerIP:        peerIP,
+		ClientIPTrust: ClientIPTrustUntrusted,
+		Method:        r.Method,
+		Path:          r.URL.Path,
+		Route:         route,
+		Query:         r.URL.RawQuery,
+		UserID:        userID,
+		Headers:       headers,
+		ParamValues:   params,
 	}
 }
 
-func extractClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		if trimmed := strings.TrimSpace(first); trimmed != "" {
-			return trimmed
-		}
-	}
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-Ip")); xri != "" {
-		return xri
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+func extractPeerIP(r *http.Request) string {
+	addr := strings.TrimSpace(r.RemoteAddr)
+	host, _, err := net.SplitHostPort(addr)
 	if err == nil && host != "" {
 		return host
 	}
-	return strings.TrimSpace(r.RemoteAddr)
+	return addr
+}
+
+// BoundHeaders enforces the general header count cap (MaxGeneralHeaders) while exempting
+// X-Forwarded-For headers in wire order up to MaxXFFHeaders / MaxXFFTotalBytes (retaining
+// the rightmost comma-delimited proxy hops on overflow).
+func BoundHeaders(headers []HeaderKV) []HeaderKV {
+	if len(headers) == 0 {
+		return nil
+	}
+	var general []HeaderKV
+	var xff []HeaderKV
+	for _, h := range headers {
+		if strings.EqualFold(h.Name, "x-forwarded-for") {
+			xff = append(xff, h)
+			continue
+		}
+		if len(general) < MaxGeneralHeaders {
+			general = append(general, h)
+		}
+	}
+	keptXFF := boundXFFHeaders(xff)
+	out := make([]HeaderKV, 0, len(general)+len(keptXFF))
+	out = append(out, general...)
+	out = append(out, keptXFF...)
+	return out
+}
+
+func extractBoundedHeadersFromHTTP(h http.Header) []HeaderKV {
+	if len(h) == 0 {
+		return nil
+	}
+	general := make([]HeaderKV, 0, min(len(h), MaxGeneralHeaders))
+	var xff []HeaderKV
+	var nonCanonicalXFFKeys []string
+
+	for name, vals := range h {
+		if strings.EqualFold(name, "x-forwarded-for") {
+			if name != "X-Forwarded-For" {
+				nonCanonicalXFFKeys = append(nonCanonicalXFFKeys, name)
+			}
+			continue
+		}
+		for _, v := range vals {
+			if len(general) >= MaxGeneralHeaders {
+				break
+			}
+			general = append(general, HeaderKV{Name: name, Value: v})
+		}
+	}
+
+	if len(nonCanonicalXFFKeys) > 0 {
+		slices.Sort(nonCanonicalXFFKeys)
+		for _, k := range nonCanonicalXFFKeys {
+			for _, v := range h[k] {
+				xff = append(xff, HeaderKV{Name: k, Value: v})
+			}
+		}
+	}
+	for _, v := range h["X-Forwarded-For"] {
+		xff = append(xff, HeaderKV{Name: "X-Forwarded-For", Value: v})
+	}
+
+	keptXFF := boundXFFHeaders(xff)
+	return append(general, keptXFF...)
+}
+
+func trimRightASCIIOWS(val string) string {
+	end := len(val)
+	for end > 0 && (val[end-1] == ' ' || val[end-1] == '\t') {
+		end--
+	}
+	return val[:end]
+}
+
+func boundXFFHeaders(xff []HeaderKV) []HeaderKV {
+	if len(xff) == 0 {
+		return nil
+	}
+	if len(xff) > MaxXFFHeaders {
+		xff = xff[len(xff)-MaxXFFHeaders:]
+	}
+	remaining := MaxXFFTotalBytes
+	hasNonEmptyRetained := false
+	keptRev := make([]HeaderKV, 0, len(xff))
+	for i := len(xff) - 1; i >= 0; i-- {
+		if remaining <= 0 {
+			break
+		}
+		trimmedRight := trimRightASCIIOWS(xff[i].Value)
+		if trimmedRight == "" {
+			keptRev = append(keptRev, HeaderKV{Name: xff[i].Name, Value: ""})
+			continue
+		}
+		if len(trimmedRight) <= remaining {
+			keptRev = append(keptRev, HeaderKV{Name: xff[i].Name, Value: trimmedRight})
+			remaining -= len(trimmedRight)
+			hasNonEmptyRetained = true
+			continue
+		}
+		trimmed := trimXFFLeftOnComma(trimmedRight, remaining, !hasNonEmptyRetained)
+		if trimmed != "" {
+			keptRev = append(keptRev, HeaderKV{Name: xff[i].Name, Value: trimmed})
+		}
+		break
+	}
+	slices.Reverse(keptRev)
+	return keptRev
+}
+
+// trimXFFLeftOnComma trims an oversized X-Forwarded-For value from the LEFT on comma
+// boundaries so the rightmost reverse-proxy hops fit within maxBytes UTF-8 bytes.
+// When no valid comma-delimited rightmost suffix fits (including trailing-comma values),
+// older headers (!allowRawTailFallback) are dropped cleanly ("") while the rightmost
+// header (allowRawTailFallback) emits XFFTruncatedSentinel (or "_" if maxBytes < 19)
+// so TrustedProxyExtractor fails closed to IpTrust::UntrustedClaim without raw tail slicing.
+func trimXFFLeftOnComma(val string, maxBytes int, allowRawTailFallback bool) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	trimmedRight := trimRightASCIIOWS(val)
+	if trimmedRight == "" {
+		return ""
+	}
+	if len(trimmedRight) <= maxBytes {
+		return trimmedRight
+	}
+	bestStart := -1
+	// Trailing comma leaves an empty rightmost hop; fail closed rather than stripping it.
+	if trimmedRight[len(trimmedRight)-1] != ',' {
+		firstNonSpace := len(trimmedRight)
+		for i := len(trimmedRight) - 1; i >= 0; i-- {
+			c := trimmedRight[i]
+			if c == ',' {
+				if firstNonSpace < len(trimmedRight) && len(trimmedRight)-firstNonSpace <= maxBytes {
+					bestStart = firstNonSpace
+				}
+			} else if c != ' ' && c != '\t' {
+				firstNonSpace = i
+				if len(trimmedRight)-firstNonSpace > maxBytes {
+					break
+				}
+			}
+		}
+	}
+	if bestStart >= 0 {
+		return trimmedRight[bestStart:]
+	}
+	if !allowRawTailFallback {
+		return ""
+	}
+	if maxBytes >= len(XFFTruncatedSentinel) {
+		return XFFTruncatedSentinel
+	}
+	return "_"
 }
 
 func extractParamValues(r *http.Request, maxBodyBytes int64, maxParams int) []string {

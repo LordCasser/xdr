@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Optional, Sequence
 if TYPE_CHECKING:
     from xdr_rasp.context.scope import RequestContext
 
+from xdr_rasp.context.scope import retain_request_headers
+
 WIRE_MAGIC = b"XDRB"
 WIRE_VERSION = 1
 WIRE_HEADER_LEN = 10
@@ -26,7 +28,7 @@ VERDICT_FLAG_BUDGET_EXCEEDED = 0x04
 
 SINK_FLAG_PRIMARY_BIT = 0x01
 
-# Request context tags (0x01..=0x0B)
+# Request context tags (0x01..=0x0D)
 TAG_REQUEST_ID = 0x01
 TAG_TRACE_ID = 0x02
 TAG_SPAN_ID = 0x03
@@ -38,6 +40,8 @@ TAG_USER_ID = 0x08
 TAG_PARAM_VALUE = 0x09
 TAG_HEADER_KV = 0x0A
 TAG_QUERY = 0x0B
+TAG_PEER_IP = 0x0C
+TAG_CLIENT_IP_TRUST = 0x0D
 
 # Sink evaluation tags (0x20..=0x26)
 TAG_SINK_KIND = 0x20
@@ -263,6 +267,12 @@ class TlvBuilder:
         self.push_str_non_empty(TAG_TRACE_ID, req.trace_id)
         self.push_str_non_empty(TAG_SPAN_ID, req.span_id)
         self.push_str_non_empty(TAG_CLIENT_IP, req.client_ip)
+        self.push_str_non_empty(TAG_PEER_IP, req.peer_ip)
+        if req.client_ip_trust != 0:
+            self.push_bytes(
+                TAG_CLIENT_IP_TRUST,
+                bytes((int(req.client_ip_trust) & 0xFF,)),
+            )
         self.push_str_non_empty(TAG_METHOD, req.method)
         self.push_str_non_empty(TAG_PATH, req.path)
         self.push_str_non_empty(TAG_ROUTE, req.route)
@@ -270,7 +280,7 @@ class TlvBuilder:
         self.push_str_non_empty(TAG_QUERY, req.query)
         for param in req.param_values:
             self.push_str(TAG_PARAM_VALUE, param)
-        for key, value in req.headers:
+        for key, value in retain_request_headers(req.headers):
             self.push_str(TAG_HEADER_KV, f"{key}:{value}")
 
     def finish(self) -> bytes:

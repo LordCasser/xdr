@@ -25,9 +25,9 @@ use xdr_proto::dsse::{
 use xdr_proto::openc2::{OpenC2Action, OpenC2CommandEnvelope, OpenC2Target};
 use xdr_proto::trust::{
     MAX_ROOT_PUBKEYS, MAX_ROOT_RECOVERY_TTL_SECS, MAX_TTL_SECS, POLICY_KIND_AGENT_CONFIG,
-    POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK, PolicyBundlePayload, RoleKey,
-    RoleKeyUpdate, RootTrust, TrustRole, TrustRotationMode, TrustRotationPayload, TrustState,
-    seal_openc2_command, seal_policy_bundle, seal_trust_rotation,
+    POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK, PolicyBundlePayload, PolicyScope,
+    RoleKey, RoleKeyUpdate, RootTrust, TrustRole, TrustRotationMode, TrustRotationPayload,
+    TrustState, parse_policy_scope, seal_openc2_command, seal_policy_bundle, seal_trust_rotation,
 };
 
 pub use cli::{run_cli, usage};
@@ -48,14 +48,6 @@ pub const DEFAULT_ROTATE_TTL_SECS: u64 = 3_600;
 
 /// Default TTL for offline multi-custodian `root-recover` envelopes (3 days; max 7 days).
 pub const DEFAULT_ROOT_RECOVERY_TTL_SECS: u64 = 3 * 24 * 3_600;
-
-/// Actionable error returned whenever `--scope-group` / `PolicySignRequest::scope_group` is used.
-pub(crate) const SCOPE_GROUP_UNSUPPORTED_ERR: &str = concat!(
-    "--scope-group is unsupported: xdr-proto PolicyBundlePayload.scope only accepts \"fleet\" ",
-    "or an exact agent_id (probes reject \"group:<g>\" scopes). ",
-    "Omit --scope-group to sign with the default \"fleet\" scope (carrying ring/group targeting ",
-    "in Master rollout metadata), or pass --scope-agent <exact_agent_id> for single-probe targeting"
-);
 
 /// Logical key role accepted by `xdr-ctl keygen`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,10 +202,15 @@ pub struct PolicySignRequest {
     pub version: u64,
     pub epoch: u64,
     pub key: PathBuf,
-    /// Always rejected by [`policy_sign`] because `xdr_proto::trust::scope_matches` only accepts
-    /// `"fleet"` or an exact `agent_id`. Leave as `None` (default `"fleet"`, with ring/group
-    /// targeting carried in Master rollout metadata) or set `scope_agent`.
+    /// Optional service scope (`service:<name>`, valid for `--kind app` / `app_policy` only).
+    /// Mutually exclusive with `scope_group` and `scope_agent`; leaving all three `None`
+    /// defaults to `"fleet"`.
+    pub scope_service: Option<String>,
+    /// Optional group scope (`group:<name>`). Mutually exclusive with `scope_service` and
+    /// `scope_agent`; leaving all three `None` defaults to `"fleet"`.
     pub scope_group: Option<String>,
+    /// Optional exact agent scope (`<agent_id>`). Mutually exclusive with `scope_service` and
+    /// `scope_group`; leaving all three `None` defaults to `"fleet"`.
     pub scope_agent: Option<String>,
     pub protected_exes: Vec<String>,
     pub out: PathBuf,
@@ -466,7 +463,12 @@ pub fn policy_sign(req: &PolicySignRequest) -> Result<PolicySignResult, String> 
     if req.epoch < 1 {
         return Err("--epoch must be >= 1".into());
     }
-    let scope = resolve_policy_scope(req.scope_group.as_deref(), req.scope_agent.as_deref())?;
+    let scope = resolve_policy_scope(
+        req.kind,
+        req.scope_service.as_deref(),
+        req.scope_group.as_deref(),
+        req.scope_agent.as_deref(),
+    )?;
 
     let verified = verify_policy_internal(req.kind, &req.input, &req.protected_exes)?;
     if verified.summary.policy_version != req.version {
@@ -574,7 +576,7 @@ pub fn command_sign(req: &CommandSignRequest) -> Result<CommandSignResult, Strin
     envelope
         .to_pb_command()
         .map_err(|e| format!("OpenC2 command conversion failed: {e}"))?;
-    preflight_verify_openc2_policy_target(&envelope.target)?;
+    preflight_verify_openc2_policy_target(&envelope.target, &envelope.target_agent_id)?;
 
     let signing_key = io::load_signing_key_file(&req.key)?;
     let kid = dsse::key_id(&signing_key.verifying_key().to_bytes());
@@ -628,7 +630,7 @@ pub fn trust_rotate(req: &TrustRotateRequest) -> Result<TrustRotateResult, Strin
         .ok_or_else(|| "issued_unix + ttl_secs overflowed i64".to_string())?;
 
     let scope = match &req.scope_agent {
-        Some(agent) => validate_non_empty_identifier("--scope-agent", agent)?,
+        Some(agent) => xdr_proto::parse_scope_target_name("--scope-agent", agent)?,
         None => "fleet".to_string(),
     };
 
@@ -800,7 +802,7 @@ pub fn root_recover(req: &RootRecoverRequest) -> Result<RootRecoverResult, Strin
         .ok_or_else(|| "issued_unix + ttl_secs overflowed i64".to_string())?;
 
     let scope = match &req.scope_agent {
-        Some(agent) => validate_non_empty_identifier("--scope-agent", agent)?,
+        Some(agent) => xdr_proto::parse_scope_target_name("--scope-agent", agent)?,
         None => "fleet".to_string(),
     };
 
@@ -1023,9 +1025,13 @@ fn verify_policy_str(
     }
 }
 
-/// Runs Tier 1 compiler and inner/outer version equality pre-flight checks whenever `command-sign`
-/// signs an OpenC2 command carrying an inline or embedded policy/config target (`REV-M12`).
-fn preflight_verify_openc2_policy_target(target: &OpenC2Target) -> Result<(), String> {
+/// Runs Tier 1 compiler, inner/outer version equality, and embedded bundle scope pre-flight checks
+/// whenever `command-sign` signs an OpenC2 command carrying an inline or embedded policy/config
+/// target (`REV-M12`, `R1-HIGH-04`).
+fn preflight_verify_openc2_policy_target(
+    target: &OpenC2Target,
+    target_agent_id: &str,
+) -> Result<(), String> {
     match target {
         OpenC2Target::XdrPolicy {
             policy_json,
@@ -1036,6 +1042,7 @@ fn preflight_verify_openc2_policy_target(target: &OpenC2Target) -> Result<(), St
             policy_json,
             *policy_version,
             bundle_dsse.as_ref(),
+            target_agent_id,
         ),
         OpenC2Target::XdrAppPolicy {
             policy_json,
@@ -1046,6 +1053,7 @@ fn preflight_verify_openc2_policy_target(target: &OpenC2Target) -> Result<(), St
             policy_json,
             *policy_version,
             bundle_dsse.as_ref(),
+            target_agent_id,
         ),
         OpenC2Target::XdrNetworkPolicy {
             policy_json,
@@ -1056,14 +1064,38 @@ fn preflight_verify_openc2_policy_target(target: &OpenC2Target) -> Result<(), St
             policy_json,
             *policy_version,
             bundle_dsse.as_ref(),
+            target_agent_id,
         ),
         OpenC2Target::XdrConfig {
             config_json,
             config_version,
             bundle_dsse,
-        } => preflight_config_or_bundle(config_json, *config_version, bundle_dsse.as_ref()),
+        } => preflight_config_or_bundle(
+            config_json,
+            *config_version,
+            bundle_dsse.as_ref(),
+            target_agent_id,
+        ),
         _ => Ok(()),
     }
+}
+
+fn preflight_verify_embedded_bundle_scope(
+    scope: &str,
+    expected_policy_kind: &str,
+    target_agent_id: &str,
+    label: &str,
+) -> Result<(), String> {
+    let parsed_scope = parse_policy_scope(scope, Some(expected_policy_kind))
+        .map_err(|e| format!("invalid embedded {label} bundle_dsse scope {scope:?}: {e}"))?;
+    if let PolicyScope::Agent(id) = parsed_scope
+        && id != target_agent_id
+    {
+        return Err(format!(
+            "embedded {label} bundle_dsse targets agent {id:?}, which does not match OpenC2 target_agent_id {target_agent_id:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn preflight_policy_or_bundle(
@@ -1071,6 +1103,7 @@ fn preflight_policy_or_bundle(
     inline_json: &str,
     outer_version: u64,
     bundle_dsse: Option<&DsseDoc>,
+    target_agent_id: &str,
 ) -> Result<(), String> {
     if let Some(doc) = bundle_dsse {
         let pb_env = doc
@@ -1090,6 +1123,12 @@ fn preflight_policy_or_bundle(
                 payload.policy_kind
             ));
         }
+        preflight_verify_embedded_bundle_scope(
+            &payload.scope,
+            kind.policy_kind_const(),
+            target_agent_id,
+            kind.as_str(),
+        )?;
         if payload.policy_version == 0 {
             return Err(format!(
                 "embedded {} bundle_dsse policy_version must be >= 1",
@@ -1147,6 +1186,7 @@ fn preflight_config_or_bundle(
     config_json: &str,
     config_version: u64,
     bundle_dsse: Option<&DsseDoc>,
+    target_agent_id: &str,
 ) -> Result<(), String> {
     let check_config_obj = |raw: &str, expected_ver: u64, label: &str| -> Result<(), String> {
         let val: serde_json::Value =
@@ -1179,6 +1219,12 @@ fn preflight_config_or_bundle(
                 POLICY_KIND_AGENT_CONFIG, payload.policy_kind
             ));
         }
+        preflight_verify_embedded_bundle_scope(
+            &payload.scope,
+            POLICY_KIND_AGENT_CONFIG,
+            target_agent_id,
+            POLICY_KIND_AGENT_CONFIG,
+        )?;
         if payload.policy_version == 0 {
             return Err("embedded agent_config bundle_dsse policy_version must be >= 1".into());
         }
@@ -1242,15 +1288,42 @@ fn load_distinct_root_pubkeys(paths: &[PathBuf], threshold: u32) -> Result<Vec<[
 }
 
 fn resolve_policy_scope(
+    kind: PolicyKind,
+    scope_service: Option<&str>,
     scope_group: Option<&str>,
     scope_agent: Option<&str>,
 ) -> Result<String, String> {
-    if scope_group.is_some() {
-        return Err(SCOPE_GROUP_UNSUPPORTED_ERR.to_string());
+    let provided = usize::from(scope_service.is_some())
+        + usize::from(scope_group.is_some())
+        + usize::from(scope_agent.is_some());
+    if provided > 1 {
+        return Err(
+            "--scope-service, --scope-group, and --scope-agent are mutually exclusive".into(),
+        );
     }
-    match scope_agent {
-        None => Ok("fleet".to_string()),
-        Some(agent) => validate_non_empty_identifier("--scope-agent", agent),
+    match (scope_service, scope_group, scope_agent) {
+        (None, None, None) => Ok("fleet".to_string()),
+        (Some(svc), None, None) => {
+            if kind != PolicyKind::App {
+                return Err("--scope-service is only supported for --kind app (app_policy)".into());
+            }
+            let svc = xdr_proto::parse_scope_target_name("--scope-service", svc)?;
+            let full = format!("service:{svc}");
+            parse_policy_scope(&full, Some(kind.policy_kind_const()))?;
+            Ok(full)
+        }
+        (None, Some(grp), None) => {
+            let grp = xdr_proto::parse_scope_target_name("--scope-group", grp)?;
+            let full = format!("group:{grp}");
+            parse_policy_scope(&full, Some(kind.policy_kind_const()))?;
+            Ok(full)
+        }
+        (None, None, Some(agent)) => {
+            let agent = xdr_proto::parse_scope_target_name("--scope-agent", agent)?;
+            parse_policy_scope(&agent, Some(kind.policy_kind_const()))?;
+            Ok(agent)
+        }
+        _ => unreachable!("provided > 1 already returned Err"),
     }
 }
 

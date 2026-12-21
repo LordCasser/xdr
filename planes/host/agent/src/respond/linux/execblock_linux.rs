@@ -243,6 +243,34 @@ pub fn restore() {
     }
 }
 
+/// 零副作用探测宿主机内核是否具备 BPF-LSM + IMA 文件内容摘要能力（不修改 `ENABLED[0]`，不常驻额外钩子）：
+/// 1. 优先执行只读 sysfs 预检（`/sys/kernel/security/lsm` 含精确词元 `bpf` 且 `/sys/kernel/security/ima` 存在）；
+/// 2. 若常驻 `SHARED_ENGINE` 已装载，直接复用其 `PROBE` Map 探测 `/proc/self/exe`；
+/// 3. 否则仅临时加载 `xdr_lsm.bpf.o` 并挂载单程序 `probe_hash` 探测 `/proc/self/exe` 后立即卸载释放。
+pub fn probe_ima_available() -> bool {
+    let Ok(lsm_list) = fs::read_to_string("/sys/kernel/security/lsm") else {
+        return false;
+    };
+    if !crate::policy::parse_lsm_list_has_bpf(&lsm_list) {
+        return false;
+    }
+    if !Path::new("/sys/kernel/security/ima").exists() {
+        return false;
+    }
+
+    let Ok(exe_file) = File::open("/proc/self/exe") else {
+        return false;
+    };
+
+    match crate::policy::linux::try_with_existing_ebpf(|bpf| hash_file(bpf, &exe_file)) {
+        Ok(Some(_digest)) => return true,
+        Err(_) => return false,
+        Ok(None) => {}
+    }
+
+    crate::policy::linux::with_ephemeral_probe_hash_ebpf(|bpf| hash_file(bpf, &exe_file)).is_ok()
+}
+
 pub fn run(target: &str, block: bool) -> Outcome {
     match update(target, block) {
         Ok(()) => Outcome::ok(if block {

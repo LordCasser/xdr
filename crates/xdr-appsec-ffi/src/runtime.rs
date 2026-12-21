@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{ErrorKind, Read};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
@@ -16,14 +17,15 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use xdr_appsec_engine::{
-    AppProtectionMode, AppSecPolicy, DecodedFrame, Engine, EvalResult, FrameKind,
+    AppProtectionMode, AppSecPolicy, ClientIpTrust, DecodedFrame, Engine, EvalResult, FrameKind,
     OCSF_CLASS_ENTRY_PATCH, OCSF_CLASS_RASP_DETECTION, RequestContext, SinkKind, VerdictAction,
     VerdictWire, WIRE_MAGIC, decode_frame,
 };
 use xdr_proto::{
-    ControlMode, DsseDoc, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES, MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES,
-    MAX_EXTRA_RESOURCE_ATTRS, POLICY_KIND_APP, RESERVED_RESOURCE_ATTRS, ResourceMeta,
-    TrustRotationSummary, TrustState, UpstreamMode, event_to_ocsf_jsonl, pb,
+    ControlMode, DEFAULT_GROUP, DsseDoc, IpTrust, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES,
+    MAX_EXTRA_RESOURCE_ATTR_VAL_BYTES, MAX_EXTRA_RESOURCE_ATTRS, POLICY_KIND_APP,
+    PolicyScopeContext, RESERVED_RESOURCE_ATTRS, ResourceMeta, TrustRotationSummary, TrustState,
+    TrustedProxyExtractor, UpstreamMode, event_to_ocsf_jsonl, parse_group_name, pb,
     resolve_effective_hostname, sanitize_extra_attributes,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -139,6 +141,10 @@ pub struct RaspConfig {
     /// Optional idle keepalive interval in seconds (`0` reads `XDR_KEEPALIVE_INTERVAL_SECS`,
     /// defaulting to `1800`s and failing closed on invalid values).
     pub keepalive_interval_secs: u64,
+    /// Optional comma-separated trusted reverse proxy CIDR/IP list; when empty on non-`wasm32`
+    /// targets, falls back to `XDR_TRUSTED_PROXIES` (parsed fail-closed).
+    #[serde(default)]
+    pub trusted_proxies: String,
     /// Structured workload/deployment labels propagated to control-plane registration and OTLP
     /// `Resource.attributes` (sanitized, max 64 entries, key <= 128B, value <= 512B).
     #[serde(default)]
@@ -166,7 +172,10 @@ struct PersistedSession {
 }
 
 fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> String {
-    let cleaned: String = raw.chars().filter(|ch| !ch.is_ascii_control()).collect();
+    let cleaned: String = raw
+        .chars()
+        .filter(|&ch| !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}'))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.len() <= max_bytes {
         return trimmed.to_string();
@@ -193,10 +202,53 @@ fn is_reserved_resource_attr(key: &str) -> bool {
         .any(|r| r.eq_ignore_ascii_case(key))
 }
 
-fn sanitize_labels(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+fn is_group_label_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("group")
+        || sanitize_bounded_text(key, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES)
+            .eq_ignore_ascii_case("group")
+}
+
+fn parse_peer_ip(raw: &str) -> Option<IpAddr> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('%') {
+        return None;
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = s.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'))
+        && let Ok(v6) = inner.parse::<Ipv6Addr>()
+    {
+        return Some(IpAddr::V6(v6));
+    }
+    None
+}
+
+fn resolve_trusted_proxies(cfg: &RaspConfig) -> Result<TrustedProxyExtractor, String> {
+    if !cfg.trusted_proxies.trim().is_empty() {
+        TrustedProxyExtractor::parse(&cfg.trusted_proxies)
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            TrustedProxyExtractor::from_env()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(TrustedProxyExtractor::default())
+        }
+    }
+}
+
+fn sanitize_labels_with_cap(
+    raw: &BTreeMap<String, String>,
+    max_entries: usize,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
-        if out.len() >= MAX_EXTRA_RESOURCE_ATTRS {
+        if out.len() >= max_entries {
             break;
         }
         let clean_k = sanitize_bounded_text(k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
@@ -210,6 +262,65 @@ fn sanitize_labels(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         out.insert(clean_k, clean_v);
     }
     out
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn sanitize_labels(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    sanitize_labels_with_cap(raw, MAX_EXTRA_RESOURCE_ATTRS)
+}
+
+/// Extracts and fail-closed validates the raw case-insensitive `"group"` label BEFORE general label
+/// sanitization (rejecting duplicate/conflicting case variants or padded/control-char keys), falls
+/// back to `XDR_GROUP` on non-`wasm32` targets when unset, and reserves one slot inside the 64-label
+/// registration cap for the canonical `"group"` key when explicitly set.
+fn extract_group_and_sanitize_labels(
+    raw: &BTreeMap<String, String>,
+) -> Result<(Option<String>, BTreeMap<String, String>), String> {
+    let mut group_entries = raw.iter().filter(|(k, _)| is_group_label_key(k));
+    let from_labels = match (group_entries.next(), group_entries.next()) {
+        (None, _) => None,
+        (Some(_), Some(_)) => {
+            return Err(
+                "RaspConfig.labels 存在多个大小写变体或重复的 group 键，拒绝加载".to_string(),
+            );
+        }
+        (Some((raw_k, raw_v)), None) => {
+            if !raw_k.eq_ignore_ascii_case("group") {
+                return Err(format!(
+                    "RaspConfig.labels 中的 group 键包含非法空白或控制字符：{raw_k:?}"
+                ));
+            }
+            if raw_v.is_empty() {
+                None
+            } else {
+                Some(parse_group_name(raw_v)?)
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let explicit_group = match from_labels {
+        Some(g) => Some(g),
+        None => xdr_proto::group_from_env()?,
+    };
+    #[cfg(target_arch = "wasm32")]
+    let explicit_group = from_labels;
+
+    let raw_without_group: BTreeMap<String, String> = raw
+        .iter()
+        .filter(|(k, _)| !is_group_label_key(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let max_other = if explicit_group.is_some() {
+        MAX_EXTRA_RESOURCE_ATTRS.saturating_sub(1)
+    } else {
+        MAX_EXTRA_RESOURCE_ATTRS
+    };
+    let mut sanitized = sanitize_labels_with_cap(&raw_without_group, max_other);
+    if let Some(ref g) = explicit_group {
+        sanitized.insert("group".to_string(), g.clone());
+    }
+    Ok((explicit_group, sanitized))
 }
 
 fn labels_to_resource_extra_attrs(labels: &BTreeMap<String, String>) -> Vec<(String, String)> {
@@ -246,7 +357,10 @@ fn labels_to_resource_extra_attrs(labels: &BTreeMap<String, String>) -> Vec<(Str
     }
     for (k, v) in labels {
         let clean_k = sanitize_bounded_text(k, MAX_EXTRA_RESOURCE_ATTR_KEY_BYTES);
-        if clean_k.is_empty() || is_reserved_resource_attr(&clean_k) {
+        if clean_k.is_empty()
+            || is_reserved_resource_attr(&clean_k)
+            || clean_k.eq_ignore_ascii_case("group")
+        {
             continue;
         }
         let is_alias = CANONICAL_ALIASES.iter().any(|&(canonical, alias)| {
@@ -261,7 +375,9 @@ fn labels_to_resource_extra_attrs(labels: &BTreeMap<String, String>) -> Vec<(Str
         }
         attrs.push((clean_k, clean_v));
     }
-    sanitize_extra_attributes(&attrs)
+    let mut sanitized = sanitize_extra_attributes(&attrs);
+    sanitized.retain(|(k, _)| !k.eq_ignore_ascii_case("group"));
+    sanitized
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -548,6 +664,8 @@ pub struct RaspRuntime {
     service_version: String,
     hostname: String,
     upstream_mode: UpstreamMode,
+    trusted_proxies: TrustedProxyExtractor,
+    effective_group: String,
     extra_resource_attrs: Vec<(String, String)>,
     engine: ActiveEngine,
     applied_app_policy_version: AtomicU64,
@@ -596,7 +714,10 @@ impl RaspRuntime {
         if cfg.keepalive_interval_secs > 0 {
             xdr_proto::parse_keepalive_interval_secs(&cfg.keepalive_interval_secs.to_string())?;
         }
-        cfg.labels = sanitize_labels(&cfg.labels);
+        let trusted_proxies = resolve_trusted_proxies(&cfg)?;
+        let (explicit_group, sanitized_labels) = extract_group_and_sanitize_labels(&cfg.labels)?;
+        let effective_group = explicit_group.unwrap_or_else(|| DEFAULT_GROUP.to_string());
+        cfg.labels = sanitized_labels;
         let extra_resource_attrs = labels_to_resource_extra_attrs(&cfg.labels);
 
         #[cfg(feature = "transport")]
@@ -694,6 +815,8 @@ impl RaspRuntime {
             service_version,
             hostname,
             upstream_mode,
+            trusted_proxies,
+            effective_group,
             extra_resource_attrs,
             engine: ActiveEngine::new(engine),
             applied_app_policy_version: AtomicU64::new(0),
@@ -745,6 +868,12 @@ impl RaspRuntime {
     /// Returns the runtime's immutable initial configuration.
     pub fn config(&self) -> &RaspConfig {
         &self.cfg
+    }
+
+    /// Returns the runtime's effective policy group name (explicit `labels["group"]`/`XDR_GROUP`
+    /// or [`DEFAULT_GROUP`]).
+    pub fn effective_group(&self) -> &str {
+        &self.effective_group
     }
 
     /// Returns the currently active `agent_id`.
@@ -1219,7 +1348,15 @@ impl RaspRuntime {
         };
 
         let agent_id = self.agent_id();
-        let bundle = effective_trust.verify_policy_bundle(env, &agent_id, POLICY_KIND_APP)?;
+        let bundle = effective_trust.verify_policy_bundle_with_context(
+            env,
+            PolicyScopeContext {
+                agent_id: &agent_id,
+                service_name: Some(&self.service_name),
+                group: Some(&self.effective_group),
+            },
+            POLICY_KIND_APP,
+        )?;
 
         let current = self.applied_app_policy_version.load(Ordering::Acquire);
         if bundle.policy_version == 0 || bundle.policy_version <= current {
@@ -1338,6 +1475,41 @@ impl RaspRuntime {
             .clone()
     }
 
+    fn resolve_request_client_ip(&self, req: &mut RequestContext) {
+        if req.client_ip_trust != ClientIpTrust::Untrusted {
+            return;
+        }
+        let peer_raw = req.peer_ip.trim();
+        if peer_raw.is_empty() {
+            return;
+        }
+        let Some(peer_addr) = parse_peer_ip(peer_raw) else {
+            req.client_ip.clear();
+            req.client_ip_trust = ClientIpTrust::Untrusted;
+            return;
+        };
+        let xff_refs: Vec<&str> = req
+            .headers
+            .iter()
+            .filter_map(|(k, v)| {
+                k.eq_ignore_ascii_case("x-forwarded-for")
+                    .then_some(v.as_str())
+            })
+            .collect();
+        let ip_res = self
+            .trusted_proxies
+            .extract_client_ip_headers(peer_addr, &xff_refs);
+        req.client_ip = ip_res.client_ip.to_string();
+        req.client_ip_trust = match ip_res.trust {
+            IpTrust::DirectSocket => ClientIpTrust::DirectSocket,
+            IpTrust::TrustedProxy => ClientIpTrust::TrustedProxy,
+            IpTrust::UntrustedClaim => ClientIpTrust::Untrusted,
+        };
+        if ip_res.trust == IpTrust::UntrustedClaim && self.trusted_proxies.is_empty() {
+            self.set_degraded_reason("untrusted_xff_proxy_unconfigured");
+        }
+    }
+
     /// Evaluates a compact binary TLV frame (`XDRB`) and returns the fixed 64-byte [`VerdictWire`].
     ///
     /// When workload circuit isolation is active, malformed frames can NEVER bypass HTTP 503
@@ -1347,7 +1519,7 @@ impl RaspRuntime {
         self.total_evaluations.fetch_add(1, Ordering::Relaxed);
         let isolated = self.workload_isolated.load(Ordering::Acquire);
 
-        let decoded = match decode_frame(frame_bytes) {
+        let mut decoded = match decode_frame(frame_bytes) {
             Ok(frame) => frame,
             Err(_) => {
                 self.decode_error_count.fetch_add(1, Ordering::Relaxed);
@@ -1370,6 +1542,23 @@ impl RaspRuntime {
                 .to_bytes();
             }
         };
+
+        match &mut decoded {
+            DecodedFrame::CheckEntry { request, .. } => {
+                self.resolve_request_client_ip(request);
+            }
+            DecodedFrame::EvalLexicalSink {
+                request: Some(request),
+                ..
+            }
+            | DecodedFrame::ReportVmDetection {
+                request: Some(request),
+                ..
+            } => {
+                self.resolve_request_client_ip(request);
+            }
+            _ => {}
+        }
 
         let (req_opt, sink_category, vm_runtime, has_active_request) = match &decoded {
             DecodedFrame::CheckEntry { request, .. } => (Some(request), "http_entry", None, true),
@@ -1407,7 +1596,53 @@ impl RaspRuntime {
         let engine = self.engine.load();
         let protection_mode = engine.policy().mode.as_str();
         let result = match &decoded {
-            DecodedFrame::CheckEntry { request, .. } => engine.check_entry(request),
+            DecodedFrame::CheckEntry { request, .. } => {
+                let ip_res = engine.check_client_ip(request);
+                if ip_res.action.should_block() || ip_res.action == VerdictAction::FailOpenBudget {
+                    self.record_eval_telemetry(
+                        &ip_res,
+                        Some(request),
+                        "client_ip_blocklist",
+                        None,
+                        protection_mode,
+                    );
+                    return VerdictWire::from_eval_result(&ip_res).to_bytes();
+                }
+                if ip_res.action == VerdictAction::AuditWouldBlock {
+                    self.record_eval_telemetry(
+                        &ip_res,
+                        Some(request),
+                        "client_ip_blocklist",
+                        None,
+                        protection_mode,
+                    );
+                    let patch_res = engine.check_entry_patches(request);
+                    self.record_eval_telemetry(
+                        &patch_res,
+                        Some(request),
+                        "http_entry",
+                        None,
+                        protection_mode,
+                    );
+                    let final_res = if patch_res.action.should_block()
+                        || patch_res.action == VerdictAction::FailOpenBudget
+                    {
+                        patch_res
+                    } else {
+                        ip_res
+                    };
+                    return VerdictWire::from_eval_result(&final_res).to_bytes();
+                }
+                let patch_res = engine.check_entry_patches(request);
+                self.record_eval_telemetry(
+                    &patch_res,
+                    Some(request),
+                    "http_entry",
+                    None,
+                    protection_mode,
+                );
+                return VerdictWire::from_eval_result(&patch_res).to_bytes();
+            }
             DecodedFrame::EvalLexicalSink { request, sink, .. } => {
                 engine.evaluate_sink(request.as_ref(), sink)
             }
@@ -1416,14 +1651,26 @@ impl RaspRuntime {
             } => engine.adjudicate_vm_report(request.as_ref(), report),
         };
 
+        self.record_eval_telemetry(&result, req_opt, sink_category, vm_runtime, protection_mode);
+        VerdictWire::from_eval_result(&result).to_bytes()
+    }
+
+    fn record_eval_telemetry(
+        &self,
+        result: &EvalResult,
+        req_opt: Option<&RequestContext>,
+        sink_category: &str,
+        vm_runtime: Option<&str>,
+        protection_mode: &str,
+    ) {
         match result.action {
             VerdictAction::FailOpenBudget => {
                 self.budget_exceeded_count.fetch_add(1, Ordering::Relaxed);
             }
-            VerdictAction::BlockRequest => {
+            VerdictAction::BlockRequest | VerdictAction::CircuitIsolated => {
                 self.total_blocks.fetch_add(1, Ordering::Relaxed);
                 self.maybe_enqueue_event(
-                    &result,
+                    result,
                     req_opt,
                     sink_category,
                     vm_runtime,
@@ -1432,17 +1679,7 @@ impl RaspRuntime {
             }
             VerdictAction::AuditWouldBlock => {
                 self.maybe_enqueue_event(
-                    &result,
-                    req_opt,
-                    sink_category,
-                    vm_runtime,
-                    protection_mode,
-                );
-            }
-            VerdictAction::CircuitIsolated => {
-                self.total_blocks.fetch_add(1, Ordering::Relaxed);
-                self.maybe_enqueue_event(
-                    &result,
+                    result,
                     req_opt,
                     sink_category,
                     vm_runtime,
@@ -1451,8 +1688,6 @@ impl RaspRuntime {
             }
             VerdictAction::Allow => {}
         }
-
-        VerdictWire::from_eval_result(&result).to_bytes()
     }
 
     /// Stages a runtime class/script bytecode dump in the bounded SHA-256 deduplicated store.
@@ -1866,9 +2101,17 @@ impl RaspRuntime {
         protection_mode: &str,
     ) {
         let route = req.map(RequestContext::effective_route).unwrap_or("");
+        let dedup_route = if result.category == "client_ip_blocklist" {
+            (!result.evidence.is_empty())
+                .then_some(result.evidence.as_str())
+                .or_else(|| req.map(|r| r.client_ip.trim()).filter(|s| !s.is_empty()))
+                .unwrap_or(route)
+        } else {
+            route
+        };
         let dedup_decision = self.dedup.lock().unwrap_or_else(|e| e.into_inner()).record(
             &result.rule_id,
-            route,
+            dedup_route,
             &result.category,
         );
 
@@ -3783,5 +4026,935 @@ mod tests {
             vec![("k8s.namespace.name", "prod")]
         );
         assert_eq!(matching_ci("team"), vec![("team", "secops")]);
+    }
+
+    #[test]
+    fn scoped_dsse_policy_verification_matches_service_and_group_and_rejects_mismatches() {
+        use ed25519_dalek::SigningKey;
+        use xdr_proto::{DsseDoc, POLICY_KIND_LSM, PolicyBundlePayload, trust::seal_policy_bundle};
+
+        let pol_sk = SigningKey::from_bytes(&[41u8; 32]);
+        let trust = TrustState {
+            root: None,
+            command_signer: None,
+            policy_signer: Some(RoleKey {
+                pubkey: pol_sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            release_signer: None,
+        };
+        let trust_json = serde_json::to_string(&trust).unwrap();
+
+        let sign_bundle = |scope: &str, kind: &str, version: u64| -> String {
+            let mut pol = AppSecPolicy::default_compatible();
+            pol.version = version;
+            pol.mode = AppProtectionMode::Enforcing;
+            let bundle = PolicyBundlePayload {
+                scope: scope.to_string(),
+                policy_kind: kind.to_string(),
+                policy_version: version,
+                key_epoch: 1,
+                raw_policy: serde_json::to_string(&pol).unwrap(),
+            };
+            let env = seal_policy_bundle(&bundle, &pol_sk).unwrap();
+            DsseDoc::from_pb(&env).to_json_string().unwrap()
+        };
+
+        let mut crm_labels = BTreeMap::new();
+        crm_labels.insert("group".into(), "dmz-web".into());
+        let rt_crm = RaspRuntime::new(RaspConfig {
+            agent_id: "agent-crm-1".into(),
+            service_name: "crm/espocrm".into(),
+            trust_state_json: trust_json.clone(),
+            labels: crm_labels,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt_crm.effective_group(), "dmz-web");
+
+        let rt_pay = RaspRuntime::new(RaspConfig {
+            agent_id: "agent-pay-1".into(),
+            service_name: "payments-api".into(),
+            trust_state_json: trust_json,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt_pay.effective_group(), DEFAULT_GROUP);
+
+        // 1. `service:crm/espocrm` accepted on matching service, rejected on mismatched service.
+        let svc_v2 = sign_bundle("service:crm/espocrm", POLICY_KIND_APP, 2);
+        assert_eq!(rt_crm.apply_policy_dsse(&svc_v2, None).unwrap(), 2);
+        assert!(rt_pay.apply_policy_dsse(&svc_v2, None).is_err());
+        assert_eq!(rt_pay.applied_app_policy_version(), 0);
+
+        // Surviving pod restart with a new agent_id still accepts `service:crm/espocrm`.
+        rt_crm.set_agent_id("agent-crm-restarted-2");
+        let svc_v3 = sign_bundle("service:crm/espocrm", POLICY_KIND_APP, 3);
+        assert_eq!(rt_crm.apply_policy_dsse(&svc_v3, None).unwrap(), 3);
+
+        // 2. `group:dmz-web` accepted on matching group, rejected on default group.
+        let grp_dmz_v4 = sign_bundle("group:dmz-web", POLICY_KIND_APP, 4);
+        assert_eq!(rt_crm.apply_policy_dsse(&grp_dmz_v4, None).unwrap(), 4);
+        assert!(rt_pay.apply_policy_dsse(&grp_dmz_v4, None).is_err());
+        assert_eq!(rt_pay.applied_app_policy_version(), 0);
+
+        // 3. `group:default` accepted on default-group runtime, rejected on `dmz-web` runtime.
+        let grp_default_v5 = sign_bundle("group:default", POLICY_KIND_APP, 5);
+        assert_eq!(rt_pay.apply_policy_dsse(&grp_default_v5, None).unwrap(), 5);
+        assert!(rt_crm.apply_policy_dsse(&grp_default_v5, None).is_err());
+        assert_eq!(rt_crm.applied_app_policy_version(), 4);
+
+        // 4. Malformed scopes & wrong policy_kind rejected fail-closed.
+        for bad_scope in ["servce:crm/espocrm", "agent:fleet", "group:*", ""] {
+            let bad = sign_bundle(bad_scope, POLICY_KIND_APP, 10);
+            assert!(
+                rt_crm.apply_policy_dsse(&bad, None).is_err(),
+                "scope={bad_scope:?} must be rejected"
+            );
+        }
+        let wrong_kind = sign_bundle("service:crm/espocrm", POLICY_KIND_LSM, 11);
+        assert!(rt_crm.apply_policy_dsse(&wrong_kind, None).is_err());
+    }
+
+    #[test]
+    fn r1_high_06_raw_group_validation_case_conflict_64_label_cap_and_otlp_exclusion() {
+        // 1. Invalid raw `labels["group"]` rejected fail-closed BEFORE `sanitize_labels` strips control chars.
+        for bad_val in ["prod\n", "prod\x07", "   ", "fleet", "dmz*", "a:b", " prod"] {
+            let mut labels = BTreeMap::new();
+            labels.insert("group".into(), bad_val.into());
+            let res = RaspRuntime::new(RaspConfig {
+                labels,
+                ..Default::default()
+            });
+            assert!(
+                res.is_err(),
+                "invalid raw group value {bad_val:?} must be rejected before sanitize_labels"
+            );
+        }
+
+        // Invalid raw `labels["GROUP"]` also rejected before sanitization.
+        let mut upper_bad = BTreeMap::new();
+        upper_bad.insert("GROUP".into(), "prod\n".into());
+        assert!(
+            RaspRuntime::new(RaspConfig {
+                labels: upper_bad,
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Control-char / whitespace padded `"group"` key cannot smuggle past raw validation.
+        let mut smuggled_key = BTreeMap::new();
+        smuggled_key.insert(" \x07group\n ".into(), "dmz-web".into());
+        assert!(
+            RaspRuntime::new(RaspConfig {
+                labels: smuggled_key,
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // 2. Duplicate / conflicting case-variant `"group"` keys rejected fail-closed.
+        for pair in [
+            ("group", "a", "GROUP", "b"),
+            ("group", "a", "GROUP", "a"),
+            ("group", "", "GROUP", ""),
+            ("Group", "prod", "group", "prod"),
+        ] {
+            let mut conflict = BTreeMap::new();
+            conflict.insert(pair.0.into(), pair.1.into());
+            conflict.insert(pair.2.into(), pair.3.into());
+            assert!(
+                RaspRuntime::new(RaspConfig {
+                    labels: conflict,
+                    ..Default::default()
+                })
+                .is_err(),
+                "duplicate case-variant group keys {pair:?} must fail closed"
+            );
+        }
+
+        // 3. Empty `labels["group"] = ""` treated as unset (defaults to `"default"` and omitted from labels).
+        let mut empty_grp = BTreeMap::new();
+        empty_grp.insert("group".into(), "".into());
+        empty_grp.insert("team".into(), "secops".into());
+        let rt_empty = RaspRuntime::new(RaspConfig {
+            labels: empty_grp,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt_empty.effective_group(), DEFAULT_GROUP);
+        assert!(!rt_empty.config().labels.contains_key("group"));
+
+        // 4. Single valid case-variant `"GROUP"` canonicalizes to `labels["group"]` and never leaks into OTLP.
+        let mut upper_ok = BTreeMap::new();
+        upper_ok.insert("GROUP".into(), "dmz-web".into());
+        upper_ok.insert("team".into(), "secops".into());
+        let rt_upper = RaspRuntime::new(RaspConfig {
+            labels: upper_ok,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt_upper.effective_group(), "dmz-web");
+        assert_eq!(
+            rt_upper.config().labels.get("group").map(String::as_str),
+            Some("dmz-web")
+        );
+        assert!(!rt_upper.config().labels.contains_key("GROUP"));
+        assert!(
+            !rt_upper
+                .resource_meta()
+                .extra_attributes
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("group"))
+        );
+
+        // 5. 64 other labels + `"group"` => capped at <= 64 total (63 other + canonical `"group"`),
+        //    and `"group"` excluded from OTLP `Resource.attributes`.
+        let mut many = BTreeMap::new();
+        for i in 0..MAX_EXTRA_RESOURCE_ATTRS {
+            many.insert(format!("k_{i:02}"), format!("v_{i:02}"));
+        }
+        many.insert("group".into(), "edge-prod".into());
+        let rt_capped = RaspRuntime::new(RaspConfig {
+            labels: many,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(rt_capped.effective_group(), "edge-prod");
+        assert_eq!(rt_capped.config().labels.len(), MAX_EXTRA_RESOURCE_ATTRS);
+        assert_eq!(
+            rt_capped.config().labels.get("group").map(String::as_str),
+            Some("edge-prod")
+        );
+        let extra = &rt_capped.resource_meta().extra_attributes;
+        assert_eq!(extra.len(), MAX_EXTRA_RESOURCE_ATTRS - 1);
+        assert!(!extra.iter().any(|(k, _)| k.eq_ignore_ascii_case("group")));
+
+        // Direct `labels_to_resource_extra_attrs` also excludes all case-variants of `"group"`.
+        let mut raw_direct = BTreeMap::new();
+        raw_direct.insert("group".into(), "g1".into());
+        raw_direct.insert("GROUP".into(), "g2".into());
+        raw_direct.insert(" \x07Group\n ".into(), "g3".into());
+        raw_direct.insert("team".into(), "platform".into());
+        let direct_attrs = labels_to_resource_extra_attrs(&raw_direct);
+        assert_eq!(
+            direct_attrs,
+            vec![("team".to_string(), "platform".to_string())]
+        );
+
+        // 6. Invalid `RaspConfig.trusted_proxies` fails closed at construction.
+        for bad_proxy in ["not-a-cidr", "10.0.0.1/33", "fe80::1%eth0", "10.0.0.1,"] {
+            let err = RaspRuntime::new(RaspConfig {
+                trusted_proxies: bad_proxy.into(),
+                ..Default::default()
+            });
+            assert!(
+                err.is_err(),
+                "invalid trusted_proxies {bad_proxy:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn eval_tlv_client_ip_trust_resolution_blocklist_observe_only_and_degraded_health() {
+        use xdr_appsec_engine::{
+            PatchTarget, VirtualPatchRule, VmDetectionReport, encode_check_entry_frame,
+            encode_vm_report_frame,
+        };
+
+        let make_policy_json = |mode: AppProtectionMode| -> String {
+            let mut pol = AppSecPolicy::default_compatible();
+            pol.mode = mode;
+            pol.sinks.virtual_patches = false;
+            pol.blocked_client_cidrs = vec!["198.51.100.0/24".into()];
+            serde_json::to_string(&pol).unwrap()
+        };
+
+        let sqli_sink = SinkPayload::Sql {
+            dialect: SqlDialect::MySql,
+            query: "SELECT * FROM users WHERE id = '1' OR '1'='1'".into(),
+            parameterized: false,
+        };
+
+        // Case 1: Public peer `192.0.2.1` + forged XFF `198.51.100.7` (no `trusted_proxies`)
+        // -> resolved to `(192.0.2.1, DirectSocket)`, NOT blocked, NOT degraded.
+        let rt_no_proxy = RaspRuntime::new(RaspConfig {
+            runtime_kind: "python".into(),
+            allow_unsigned_local_policy: true,
+            initial_policy_json: make_policy_json(AppProtectionMode::Compatible),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let pub_req = RequestContext {
+            request_id: "req-pub".into(),
+            client_ip: "198.51.100.7".into(), // forged pre-populated value must be overwritten!
+            peer_ip: "192.0.2.1".into(),
+            method: "GET".into(),
+            path: "/api/public".into(),
+            route: "/api/public".into(),
+            headers: vec![("X-Forwarded-For".into(), "198.51.100.7".into())],
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let v_pub_entry =
+            VerdictWire::from_bytes(&rt_no_proxy.eval_tlv(&encode_check_entry_frame(&pub_req)))
+                .unwrap();
+        assert_eq!(v_pub_entry.action, VerdictAction::Allow);
+        assert_eq!(rt_no_proxy.degraded_reason(), None);
+        let h_pub: serde_json::Value = serde_json::from_str(&rt_no_proxy.health_json()).unwrap();
+        assert_eq!(h_pub["healthState"], "active");
+        assert!(h_pub.get("degradeReason").is_none());
+
+        // On EvalLexicalSink, authoritative resolved client IP (`192.0.2.1`) overwrites forged XFF.
+        let v_pub_sqli = VerdictWire::from_bytes(
+            &rt_no_proxy.eval_tlv(&encode_eval_frame(Some(&pub_req), &sqli_sink)),
+        )
+        .unwrap();
+        assert_eq!(v_pub_sqli.action, VerdictAction::BlockRequest);
+        let pub_events = rt_no_proxy.drain_events(8);
+        assert_eq!(pub_events.len(), 1);
+        assert_eq!(
+            pub_events[0]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("192.0.2.1")
+        );
+        let pub_raw: serde_json::Value = serde_json::from_str(&pub_events[0].raw_json).unwrap();
+        assert_eq!(pub_raw["http_request"]["client_ip"], "192.0.2.1");
+        assert_eq!(rt_no_proxy.degraded_reason(), None);
+
+        // Case 2: Private peer `10.0.0.5` + forged XFF `198.51.100.7` (no `trusted_proxies`)
+        // -> Untrusted, NOT blocked, `degradeReason = "untrusted_xff_proxy_unconfigured"`.
+        let priv_req = RequestContext {
+            request_id: "req-priv".into(),
+            client_ip: "198.51.100.7".into(),
+            peer_ip: "10.0.0.5".into(),
+            method: "GET".into(),
+            path: "/api/private".into(),
+            route: "/api/private".into(),
+            headers: vec![("x-forwarded-for".into(), "198.51.100.7".into())],
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let v_priv_entry =
+            VerdictWire::from_bytes(&rt_no_proxy.eval_tlv(&encode_check_entry_frame(&priv_req)))
+                .unwrap();
+        assert_eq!(v_priv_entry.action, VerdictAction::Allow);
+        assert_eq!(
+            rt_no_proxy.degraded_reason().as_deref(),
+            Some("untrusted_xff_proxy_unconfigured")
+        );
+        let h_priv: serde_json::Value = serde_json::from_str(&rt_no_proxy.health_json()).unwrap();
+        assert_eq!(h_priv["healthState"], "degraded");
+        assert_eq!(h_priv["degradeReason"], "untrusted_xff_proxy_unconfigured");
+
+        // On EvalLexicalSink, private unconfigured peer also overwrites forged client_ip with peer IP.
+        let v_priv_sqli = VerdictWire::from_bytes(
+            &rt_no_proxy.eval_tlv(&encode_eval_frame(Some(&priv_req), &sqli_sink)),
+        )
+        .unwrap();
+        assert_eq!(v_priv_sqli.action, VerdictAction::BlockRequest);
+        let priv_events = rt_no_proxy.drain_events(8);
+        assert_eq!(priv_events.len(), 1);
+        assert_eq!(
+            priv_events[0]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("10.0.0.5")
+        );
+
+        // Case 3: Unparseable `peer_ip` fails closed (clears client_ip, Untrusted, NOT blocked).
+        let bad_peer_req = RequestContext {
+            request_id: "req-bad-peer".into(),
+            client_ip: "198.51.100.7".into(),
+            peer_ip: "not-an-ip".into(),
+            method: "GET".into(),
+            path: "/api/bad-peer".into(),
+            route: "/api/bad-peer".into(),
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let v_bad_peer = VerdictWire::from_bytes(
+            &rt_no_proxy.eval_tlv(&encode_check_entry_frame(&bad_peer_req)),
+        )
+        .unwrap();
+        assert_eq!(v_bad_peer.action, VerdictAction::Allow);
+        let v_bad_peer_sqli = VerdictWire::from_bytes(
+            &rt_no_proxy.eval_tlv(&encode_eval_frame(Some(&bad_peer_req), &sqli_sink)),
+        )
+        .unwrap();
+        assert_eq!(v_bad_peer_sqli.action, VerdictAction::BlockRequest);
+        let bad_peer_ev = rt_no_proxy.drain_events(8);
+        assert_eq!(bad_peer_ev.len(), 1);
+        assert!(!bad_peer_ev[0].attributes.contains_key("client.address"));
+
+        // Case 4: Configured `trusted_proxies = "192.0.2.0/24,10.0.0.0/8"` +
+        // `X-Forwarded-For: 203.0.113.9, 198.51.100.7, 10.0.0.1` -> `(198.51.100.7, TrustedProxy)`
+        // -> HTTP 403, OCSF 6003, blocked=true, rule_id="appsec.client_ip_blocked",
+        // sink_category="client_ip_blocklist".
+        let rt_trusted = RaspRuntime::new(RaspConfig {
+            runtime_kind: "go".into(),
+            trusted_proxies: "192.0.2.0/24,10.0.0.0/8".into(),
+            allow_unsigned_local_policy: true,
+            initial_policy_json: make_policy_json(AppProtectionMode::Compatible),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let trusted_req = RequestContext {
+            request_id: "req-trusted".into(),
+            peer_ip: "10.0.0.5:54321".into(), // SocketAddr ip:port format accepted
+            method: "POST".into(),
+            path: "/api/checkout?coupon=1".into(),
+            route: "/api/checkout".into(),
+            headers: vec![(
+                "X-Forwarded-For".into(),
+                "203.0.113.9, 198.51.100.7, 10.0.0.1".into(),
+            )],
+            param_values: vec!["1' OR '1'='1".into()],
+            ..Default::default()
+        };
+        let v_block =
+            VerdictWire::from_bytes(&rt_trusted.eval_tlv(&encode_check_entry_frame(&trusted_req)))
+                .unwrap();
+        assert_eq!(v_block.action, VerdictAction::BlockRequest);
+        assert_eq!(v_block.http_status, 403);
+        assert_eq!(v_block.class_uid, OCSF_CLASS_ENTRY_PATCH);
+        assert_eq!(rt_trusted.degraded_reason(), None);
+
+        let block_evs = rt_trusted.drain_events(8);
+        assert_eq!(block_evs.len(), 1);
+        let ev = &block_evs[0];
+        assert_eq!(ev.class_uid, OCSF_CLASS_ENTRY_PATCH);
+        assert_eq!(
+            ev.attributes.get("rule_id").map(String::as_str),
+            Some("appsec.client_ip_blocked")
+        );
+        assert_eq!(
+            ev.attributes.get("ioa_id").map(String::as_str),
+            Some("IOA-APP-IPBLOCK-001")
+        );
+        assert_eq!(
+            ev.attributes.get("sink_category").map(String::as_str),
+            Some("client_ip_blocklist")
+        );
+        assert_eq!(
+            ev.attributes.get("client.address").map(String::as_str),
+            Some("198.51.100.7")
+        );
+        let raw: serde_json::Value = serde_json::from_str(&ev.raw_json).unwrap();
+        assert_eq!(raw["blocked"], true);
+        assert_eq!(raw["status"], "blocked");
+        assert_eq!(raw["http_request"]["client_ip"], "198.51.100.7");
+        assert_eq!(raw["xdr_rasp"]["sink_category"], "client_ip_blocklist");
+
+        // Also verify EvalLexicalSink & ReportVmDetection resolve trusted proxy XFF cleanly.
+        let v_sink = VerdictWire::from_bytes(
+            &rt_trusted.eval_tlv(&encode_eval_frame(Some(&trusted_req), &sqli_sink)),
+        )
+        .unwrap();
+        assert_eq!(v_sink.action, VerdictAction::BlockRequest);
+        let vm_report = VmDetectionReport {
+            runtime: "jvm".into(),
+            detector_id: "jvm.jndi.lookup".into(),
+            category: "jndi_injection".into(),
+            summary: "blocked jndi".into(),
+            evidence: "ldap://evil/a".into(),
+            stack_frames: vec!["com.example.App.handle".into()],
+            high_confidence: true,
+            dump_id: String::new(),
+        };
+        let v_vm = VerdictWire::from_bytes(
+            &rt_trusted.eval_tlv(&encode_vm_report_frame(Some(&trusted_req), &vm_report)),
+        )
+        .unwrap();
+        assert_eq!(v_vm.action, VerdictAction::BlockRequest);
+        let sink_and_vm_evs = rt_trusted.drain_events(8);
+        assert_eq!(sink_and_vm_evs.len(), 2);
+        for e in &sink_and_vm_evs {
+            assert_eq!(
+                e.attributes.get("client.address").map(String::as_str),
+                Some("198.51.100.7")
+            );
+        }
+
+        // Case 5: ObserveOnly -> allowed, `would_block`, `blocked = false`, `sink_category = "client_ip_blocklist"`.
+        let rt_obs = RaspRuntime::new(RaspConfig {
+            runtime_kind: "node".into(),
+            trusted_proxies: "192.0.2.0/24,10.0.0.0/8".into(),
+            allow_unsigned_local_policy: true,
+            initial_policy_json: make_policy_json(AppProtectionMode::ObserveOnly),
+            ..Default::default()
+        })
+        .unwrap();
+        let v_obs =
+            VerdictWire::from_bytes(&rt_obs.eval_tlv(&encode_check_entry_frame(&trusted_req)))
+                .unwrap();
+        assert_eq!(v_obs.action, VerdictAction::AuditWouldBlock);
+        assert_eq!(v_obs.http_status, 200);
+        assert_eq!(v_obs.class_uid, OCSF_CLASS_ENTRY_PATCH);
+
+        let obs_evs = rt_obs.drain_events(8);
+        assert_eq!(obs_evs.len(), 1);
+        let obs_raw: serde_json::Value = serde_json::from_str(&obs_evs[0].raw_json).unwrap();
+        assert_eq!(obs_raw["blocked"], false);
+        assert_eq!(obs_raw["status"], "audited");
+        assert_eq!(obs_raw["xdr_rasp"]["enforcement_action"], "would_block");
+        assert_eq!(obs_raw["xdr_rasp"]["sink_category"], "client_ip_blocklist");
+        assert_eq!(
+            obs_evs[0]
+                .attributes
+                .get("sink_category")
+                .map(String::as_str),
+            Some("client_ip_blocklist")
+        );
+        assert_eq!(
+            obs_evs[0]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("198.51.100.7")
+        );
+
+        // Case 6: Pre-verified caller (`client_ip_trust != Untrusted`) is preserved verbatim.
+        let preverified_req = RequestContext {
+            request_id: "req-preverified".into(),
+            client_ip: "198.51.100.9".into(),
+            peer_ip: "10.0.0.5".into(),
+            client_ip_trust: ClientIpTrust::TrustedProxy,
+            method: "GET".into(),
+            path: "/api/admin".into(),
+            route: "/api/admin".into(),
+            ..Default::default()
+        };
+        let v_pre = VerdictWire::from_bytes(
+            &rt_no_proxy.eval_tlv(&encode_check_entry_frame(&preverified_req)),
+        )
+        .unwrap();
+        assert_eq!(v_pre.action, VerdictAction::BlockRequest);
+        assert_eq!(v_pre.http_status, 403);
+
+        // Case 7: Normal virtual patch hit on `CheckEntry` keeps `sink_category = "http_entry"`.
+        let mut vp_pol = AppSecPolicy::default_compatible();
+        vp_pol.virtual_patches.push(VirtualPatchRule {
+            id: "vp.test".into(),
+            ioa_id: "IOA-VP-TEST".into(),
+            enabled: true,
+            route_prefix: Some("/vp".into()),
+            method: None,
+            targets: vec![PatchTarget::Path],
+            literals: vec!["forbidden".into()],
+            dfa_pattern: None,
+            block_in_compatible: true,
+            http_status: 403,
+        });
+        let rt_vp = RaspRuntime::new(RaspConfig {
+            allow_unsigned_local_policy: true,
+            initial_policy_json: serde_json::to_string(&vp_pol).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        let vp_req = RequestContext {
+            peer_ip: "[2001:db8::1]".into(),
+            method: "GET".into(),
+            path: "/vp/forbidden".into(),
+            route: "/vp/forbidden".into(),
+            ..Default::default()
+        };
+        let v_vp =
+            VerdictWire::from_bytes(&rt_vp.eval_tlv(&encode_check_entry_frame(&vp_req))).unwrap();
+        assert_eq!(v_vp.action, VerdictAction::BlockRequest);
+        let vp_evs = rt_vp.drain_events(8);
+        assert_eq!(vp_evs.len(), 1);
+        assert_eq!(
+            vp_evs[0]
+                .attributes
+                .get("sink_category")
+                .map(String::as_str),
+            Some("http_entry")
+        );
+        assert_eq!(
+            vp_evs[0]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("2001:db8::1")
+        );
+
+        // Case 8: Multi-header XFF in wire order + workload isolation (503) resolves client IP
+        // BEFORE workload isolation check & event emission.
+        rt_trusted.set_workload_isolation(true);
+        let multi_xff_req = RequestContext {
+            peer_ip: "[::ffff:10.0.0.5]:443".into(),
+            method: "GET".into(),
+            path: "/api/isolated".into(),
+            route: "/api/isolated".into(),
+            headers: vec![
+                ("X-Forwarded-For".into(), "203.0.113.9".into()),
+                ("x-forwarded-for".into(), "198.51.100.7, 10.0.0.1".into()),
+            ],
+            ..Default::default()
+        };
+        let v_iso = VerdictWire::from_bytes(
+            &rt_trusted.eval_tlv(&encode_check_entry_frame(&multi_xff_req)),
+        )
+        .unwrap();
+        assert_eq!(v_iso.action, VerdictAction::CircuitIsolated);
+        assert_eq!(v_iso.http_status, 503);
+        let iso_evs = rt_trusted.drain_events(8);
+        assert_eq!(iso_evs.len(), 1);
+        assert_eq!(
+            iso_evs[0]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("198.51.100.7")
+        );
+    }
+
+    #[test]
+    fn r1_med_04_client_ip_blocklist_dedup_isolates_ips_and_collapses_random_urls() {
+        use xdr_appsec_engine::encode_check_entry_frame;
+
+        let mut pol = AppSecPolicy::default_compatible();
+        pol.blocked_client_cidrs = vec!["198.51.100.0/24".into()];
+        let rt = RaspRuntime::new(RaspConfig {
+            runtime_kind: "python".into(),
+            trusted_proxies: "10.0.0.0/8".into(),
+            allow_unsigned_local_policy: true,
+            initial_policy_json: serde_json::to_string(&pol).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let make_frame = |attacker_ip: &str, route: &str| {
+            encode_check_entry_frame(&RequestContext {
+                peer_ip: "10.0.0.1".into(),
+                method: "GET".into(),
+                path: route.into(),
+                route: route.into(),
+                headers: vec![("X-Forwarded-For".into(), attacker_ip.into())],
+                ..Default::default()
+            })
+        };
+
+        // Single blocked scanner hitting 10 distinct random URLs collapses onto ONE DedupRing key.
+        for i in 0..10 {
+            let v = VerdictWire::from_bytes(
+                &rt.eval_tlv(&make_frame("198.51.100.7", &format!("/scan/random-{i}"))),
+            )
+            .unwrap();
+            assert_eq!(v.action, VerdictAction::BlockRequest);
+            assert_eq!(v.http_status, 403);
+        }
+
+        // Distinct blocked attacker IP hitting the exact same route emits immediately (NOT collapsed).
+        let v_other =
+            VerdictWire::from_bytes(&rt.eval_tlv(&make_frame("198.51.100.8", "/scan/random-0")))
+                .unwrap();
+        assert_eq!(v_other.action, VerdictAction::BlockRequest);
+
+        let first_batch = rt.drain_events(32);
+        assert_eq!(
+            first_batch.len(),
+            2,
+            "expected exactly 1 event per distinct blocked client IP"
+        );
+        assert_eq!(
+            first_batch[0]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("198.51.100.7")
+        );
+        assert_eq!(
+            first_batch[0]
+                .attributes
+                .get("suppressed_count")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            first_batch[1]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("198.51.100.8")
+        );
+        assert_eq!(
+            first_batch[1]
+                .attributes
+                .get("suppressed_count")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Rewind dedup clock past 60s -> next hit from 198.51.100.7 reports suppressed_count = 9
+        // while keeping the event's actual `http_route` intact.
+        rt.rewind_dedup_window_for_test(Duration::from_secs(61));
+        let v_after =
+            VerdictWire::from_bytes(&rt.eval_tlv(&make_frame("198.51.100.7", "/scan/final")))
+                .unwrap();
+        assert_eq!(v_after.action, VerdictAction::BlockRequest);
+
+        let second_batch = rt.drain_events(32);
+        assert_eq!(second_batch.len(), 1);
+        assert_eq!(
+            second_batch[0]
+                .attributes
+                .get("suppressed_count")
+                .map(String::as_str),
+            Some("9")
+        );
+        assert_eq!(
+            second_batch[0]
+                .attributes
+                .get("client.address")
+                .map(String::as_str),
+            Some("198.51.100.7")
+        );
+        assert_eq!(
+            second_batch[0]
+                .attributes
+                .get("http_route")
+                .map(String::as_str),
+            Some("/scan/final")
+        );
+    }
+
+    #[test]
+    fn r2b_high_01_eval_tlv_audit_only_ip_block_with_enforcing_vpatch_blocks_and_emits_both() {
+        use xdr_appsec_engine::{
+            DetectorOverride, PatchTarget, VirtualPatchRule, encode_check_entry_frame,
+        };
+
+        let mut pol = AppSecPolicy::default_compatible();
+        pol.blocked_client_cidrs = vec!["198.51.100.0/24".into()];
+        pol.runtime_overrides.detector_modes = BTreeMap::from([(
+            "appsec.client_ip_blocked".to_string(),
+            DetectorOverride::AuditOnly,
+        )]);
+        pol.virtual_patches.push(VirtualPatchRule {
+            id: "vp.r2b.block".into(),
+            ioa_id: "IOA-APP-VP-R2B".into(),
+            enabled: true,
+            route_prefix: Some("/api/admin".into()),
+            method: None,
+            targets: vec![PatchTarget::Query],
+            literals: vec!["bad_vpatch_token".into()],
+            dfa_pattern: None,
+            block_in_compatible: true,
+            http_status: 403,
+        });
+
+        let rt = RaspRuntime::new(RaspConfig {
+            runtime_kind: "python".into(),
+            trusted_proxies: "10.0.0.0/8".into(),
+            allow_unsigned_local_policy: true,
+            initial_policy_json: serde_json::to_string(&pol).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let attack_req = RequestContext {
+            request_id: "req-r2b-dual".into(),
+            peer_ip: "10.0.0.1".into(),
+            method: "GET".into(),
+            path: "/api/admin/export".into(),
+            route: "/api/admin/export".into(),
+            query: "cmd=bad_vpatch_token".into(),
+            headers: vec![("X-Forwarded-For".into(), "198.51.100.7".into())],
+            ..Default::default()
+        };
+        let wire =
+            VerdictWire::from_bytes(&rt.eval_tlv(&encode_check_entry_frame(&attack_req))).unwrap();
+        assert_eq!(wire.action, VerdictAction::BlockRequest);
+        assert_eq!(wire.http_status, 403);
+        assert_eq!(wire.rule_id_str(), "vp.r2b.block");
+
+        let events = rt.drain_events(8);
+        assert_eq!(
+            events.len(),
+            2,
+            "expected BOTH IP audit and virtual-patch block events, got: {events:?}"
+        );
+
+        let ip_ev = events
+            .iter()
+            .find(|e| {
+                e.attributes.get("sink_category").map(String::as_str) == Some("client_ip_blocklist")
+            })
+            .expect("missing client_ip_blocklist audit event");
+        assert_eq!(
+            ip_ev.attributes.get("rule_id").map(String::as_str),
+            Some("appsec.client_ip_blocked")
+        );
+        assert_eq!(
+            ip_ev
+                .attributes
+                .get("enforcement_action")
+                .map(String::as_str),
+            Some("audit")
+        );
+        let ip_raw: serde_json::Value = serde_json::from_str(&ip_ev.raw_json).unwrap();
+        assert_eq!(ip_raw["blocked"], false);
+        assert_eq!(ip_raw["status"], "audited");
+
+        let vp_ev = events
+            .iter()
+            .find(|e| e.attributes.get("sink_category").map(String::as_str) == Some("http_entry"))
+            .expect("missing http_entry virtual-patch block event");
+        assert_eq!(
+            vp_ev.attributes.get("rule_id").map(String::as_str),
+            Some("vp.r2b.block")
+        );
+        assert_eq!(
+            vp_ev
+                .attributes
+                .get("enforcement_action")
+                .map(String::as_str),
+            Some("block_request")
+        );
+        let vp_raw: serde_json::Value = serde_json::from_str(&vp_ev.raw_json).unwrap();
+        assert_eq!(vp_raw["blocked"], true);
+        assert_eq!(vp_raw["status"], "blocked");
+    }
+
+    #[test]
+    fn r2b_med_02_c1_control_and_line_separator_labels_fail_closed_and_never_leak_group() {
+        // 1. `RaspConfig.labels` with C1 control `\u{0080}group` + `\u{0080}service.name` fails closed!
+        let mut bad_labels = BTreeMap::new();
+        bad_labels.insert("\u{0080}group".to_string(), "evil".to_string());
+        bad_labels.insert("\u{0080}service.name".to_string(), "spoof".to_string());
+        let err = RaspRuntime::new(RaspConfig {
+            labels: bad_labels.clone(),
+            ..Default::default()
+        })
+        .err()
+        .expect("C1-control-prefixed \\u{0080}group must fail closed");
+        assert!(
+            err.contains("group"),
+            "expected group validation error, got: {err}"
+        );
+
+        // Line/paragraph separators `\u{2028}` / `\u{2029}` around `group` also fail closed.
+        for sep_key in ["\u{2028}group", "group\u{2029}"] {
+            let mut sep_labels = BTreeMap::new();
+            sep_labels.insert(sep_key.to_string(), "evil".to_string());
+            assert!(
+                RaspRuntime::new(RaspConfig {
+                    labels: sep_labels,
+                    ..Default::default()
+                })
+                .is_err(),
+                "{sep_key:?} must fail closed"
+            );
+        }
+
+        // 2. Direct `labels_to_resource_extra_attrs` NEVER leaks `"group"` or reserved keys.
+        bad_labels.insert("team".to_string(), "sec\u{0085}ops\u{2028}1".to_string());
+        let direct = labels_to_resource_extra_attrs(&bad_labels);
+        assert!(
+            !direct.iter().any(|(k, _)| k.eq_ignore_ascii_case("group")),
+            "group must never leak into extra_attributes: {direct:?}"
+        );
+        assert!(
+            !direct
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("service.name")),
+            "reserved service.name must never leak into extra_attributes: {direct:?}"
+        );
+        assert_eq!(direct, vec![("team".to_string(), "secops1".to_string())]);
+
+        // 3. Valid runtime with C1-control spoofed `service.name` drops the spoofed key cleanly.
+        let mut spoof_only = BTreeMap::new();
+        spoof_only.insert("\u{0080}service.name".to_string(), "spoof".to_string());
+        spoof_only.insert("\u{2028}host.name".to_string(), "fake-host".to_string());
+        spoof_only.insert("env".to_string(), "prod\u{0090}".to_string());
+        let rt = RaspRuntime::new(RaspConfig {
+            service_name: "real-svc".into(),
+            labels: spoof_only,
+            ..Default::default()
+        })
+        .unwrap();
+        let meta = rt.resource_meta();
+        assert_eq!(meta.service_name, "real-svc");
+        assert_eq!(
+            meta.extra_attributes,
+            vec![("env".to_string(), "prod".to_string())]
+        );
+        assert!(!rt.config().labels.contains_key("service.name"));
+        assert!(!rt.config().labels.contains_key("\u{0080}service.name"));
+    }
+
+    #[test]
+    fn r2b_low_02_preverified_mapped_v6_and_v4_share_canonical_dedup_bucket() {
+        use xdr_appsec_engine::encode_check_entry_frame;
+
+        let mut pol = AppSecPolicy::default_compatible();
+        pol.blocked_client_cidrs = vec!["198.51.100.0/24".into()];
+        let rt = RaspRuntime::new(RaspConfig {
+            runtime_kind: "java".into(),
+            allow_unsigned_local_policy: true,
+            initial_policy_json: serde_json::to_string(&pol).unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let make_preverified = |client_ip: &str, route: &str| {
+            encode_check_entry_frame(&RequestContext {
+                client_ip: client_ip.into(),
+                peer_ip: "10.0.0.1".into(),
+                client_ip_trust: ClientIpTrust::TrustedProxy,
+                method: "GET".into(),
+                path: route.into(),
+                route: route.into(),
+                ..Default::default()
+            })
+        };
+
+        // First hit with pre-verified IPv4-mapped IPv6 emits 1 event.
+        let v1 =
+            VerdictWire::from_bytes(&rt.eval_tlv(&make_preverified("::ffff:198.51.100.7", "/a")))
+                .unwrap();
+        assert_eq!(v1.action, VerdictAction::BlockRequest);
+
+        // Second hit with pre-verified plain IPv4 hits the EXACT SAME canonical DedupRing bucket!
+        let v2 =
+            VerdictWire::from_bytes(&rt.eval_tlv(&make_preverified("198.51.100.7", "/b"))).unwrap();
+        assert_eq!(v2.action, VerdictAction::BlockRequest);
+
+        let batch1 = rt.drain_events(8);
+        assert_eq!(
+            batch1.len(),
+            1,
+            "pre-verified ::ffff:198.51.100.7 and 198.51.100.7 must collapse into one DedupRing bucket"
+        );
+        assert_eq!(
+            batch1[0].attributes.get("evidence").map(String::as_str),
+            Some("198.51.100.7")
+        );
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rt.rewind_dedup_window_for_test(Duration::from_secs(61));
+            let v3 = VerdictWire::from_bytes(&rt.eval_tlv(&make_preverified("198.51.100.7", "/c")))
+                .unwrap();
+            assert_eq!(v3.action, VerdictAction::BlockRequest);
+            let batch2 = rt.drain_events(8);
+            assert_eq!(batch2.len(), 1);
+            assert_eq!(
+                batch2[0]
+                    .attributes
+                    .get("suppressed_count")
+                    .map(String::as_str),
+                Some("1")
+            );
+        }
     }
 }

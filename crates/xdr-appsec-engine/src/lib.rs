@@ -10,26 +10,27 @@ pub mod rules;
 pub mod wire;
 
 pub use context::{
-    EvalResult, OCSF_CLASS_ENTRY_PATCH, OCSF_CLASS_RASP_DETECTION, RequestContext, SinkKind,
-    SinkPayload, SqlDialect, VerdictAction, VmDetectionReport,
+    ClientIpTrust, EvalResult, OCSF_CLASS_ENTRY_PATCH, OCSF_CLASS_RASP_DETECTION, RequestContext,
+    SinkKind, SinkPayload, SqlDialect, VerdictAction, VmDetectionReport,
 };
 pub use fuel::{BudgetExceeded, DEFAULT_FUEL_BUDGET, Fuel, MAX_FUEL_BUDGET, MIN_FUEL_BUDGET};
 pub use policy::{
     AppProtectionMode, AppSecPolicy, DetectorOverride, ExemptionRule, GolangPolicyOverrides,
-    JvmPolicyOverrides, NodeJsPolicyOverrides, PatchTarget, PythonPolicyOverrides,
-    RuntimePolicyOverrides, SinkToggles, SqlPolicy, SsrfPolicy, VirtualPatchRule,
+    JvmPolicyOverrides, MAX_BLOCKED_CLIENT_CIDRS, NodeJsPolicyOverrides, PatchTarget,
+    PythonPolicyOverrides, RuntimePolicyOverrides, SinkToggles, SqlPolicy, SsrfPolicy,
+    VirtualPatchRule,
 };
 pub use rules::{CompiledAppPolicy, MAX_DFA_SIZE_LIMIT, MAX_NFA_SIZE_LIMIT};
 pub use wire::{
-    DecodedFrame, FrameKind, SINK_FLAG_PRIMARY_BIT, TAG_CLIENT_IP, TAG_DIALECT, TAG_HEADER_KV,
-    TAG_METHOD, TAG_PARAM_VALUE, TAG_PATH, TAG_PORT_U16, TAG_QUERY, TAG_RAW_BYTES, TAG_REQUEST_ID,
-    TAG_ROUTE, TAG_SINK_FLAGS, TAG_SINK_KIND, TAG_SPAN_ID, TAG_TARGET_PRIMARY,
-    TAG_TARGET_SECONDARY, TAG_TRACE_ID, TAG_USER_ID, TAG_VM_CATEGORY, TAG_VM_DETECTOR_ID,
-    TAG_VM_DUMP_ID, TAG_VM_EVIDENCE, TAG_VM_HIGH_CONFIDENCE, TAG_VM_RUNTIME, TAG_VM_STACK_FRAME,
-    TAG_VM_SUMMARY, VERDICT_FLAG_BUDGET_EXCEEDED, VERDICT_FLAG_EMIT_EVENT,
-    VERDICT_FLAG_SHOULD_BLOCK, VERDICT_MAGIC, VERDICT_WIRE_LEN, VerdictWire, WIRE_HEADER_LEN,
-    WIRE_MAGIC, WIRE_VERSION, decode_frame, encode_check_entry_frame, encode_eval_frame,
-    encode_vm_report_frame,
+    DecodedFrame, FrameKind, SINK_FLAG_PRIMARY_BIT, TAG_CLIENT_IP, TAG_CLIENT_IP_TRUST,
+    TAG_DIALECT, TAG_HEADER_KV, TAG_METHOD, TAG_PARAM_VALUE, TAG_PATH, TAG_PEER_IP, TAG_PORT_U16,
+    TAG_QUERY, TAG_RAW_BYTES, TAG_REQUEST_ID, TAG_ROUTE, TAG_SINK_FLAGS, TAG_SINK_KIND,
+    TAG_SPAN_ID, TAG_TARGET_PRIMARY, TAG_TARGET_SECONDARY, TAG_TRACE_ID, TAG_USER_ID,
+    TAG_VM_CATEGORY, TAG_VM_DETECTOR_ID, TAG_VM_DUMP_ID, TAG_VM_EVIDENCE, TAG_VM_HIGH_CONFIDENCE,
+    TAG_VM_RUNTIME, TAG_VM_STACK_FRAME, TAG_VM_SUMMARY, VERDICT_FLAG_BUDGET_EXCEEDED,
+    VERDICT_FLAG_EMIT_EVENT, VERDICT_FLAG_SHOULD_BLOCK, VERDICT_MAGIC, VERDICT_WIRE_LEN,
+    VerdictWire, WIRE_HEADER_LEN, WIRE_MAGIC, WIRE_VERSION, decode_frame, encode_check_entry_frame,
+    encode_eval_frame, encode_vm_report_frame,
 };
 
 use lexers::truncate_evidence;
@@ -53,8 +54,71 @@ impl Engine {
         self.compiled.policy()
     }
 
-    /// Evaluates HTTP/RPC request-entry virtual patches (`class_uid = 6003`).
-    pub fn check_entry(&self, req: &RequestContext) -> EvalResult {
+    /// Evaluates trusted client source IP/CIDR blocklist (`blocked_client_cidrs`,
+    /// `class_uid = 6003`).
+    ///
+    /// Independent of `policy.sinks.virtual_patches`. Enforces a strict [`ClientIpTrust`] gate:
+    /// requests with [`ClientIpTrust::Untrusted`] are never blocked.
+    pub fn check_client_ip(&self, req: &RequestContext) -> EvalResult {
+        if !req.client_ip_trust.is_trusted() || !self.compiled.has_blocked_client_cidrs() {
+            return EvalResult::allow(OCSF_CLASS_ENTRY_PATCH, 0);
+        }
+        let trimmed = req.client_ip.trim();
+        if trimmed.is_empty() {
+            return EvalResult::allow(OCSF_CLASS_ENTRY_PATCH, 0);
+        }
+
+        let mut fuel = Fuel::new(self.compiled.policy().fuel_budget);
+        if fuel.consume(2).is_err() {
+            return EvalResult::fail_open_budget(OCSF_CLASS_ENTRY_PATCH, fuel.consumed());
+        }
+
+        let Ok(parsed) = trimmed.parse::<core::net::IpAddr>() else {
+            return EvalResult::allow(OCSF_CLASS_ENTRY_PATCH, fuel.consumed());
+        };
+        let canon_ip = match parsed {
+            core::net::IpAddr::V4(v4) => core::net::IpAddr::V4(v4),
+            core::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(core::net::IpAddr::V4)
+                .unwrap_or(core::net::IpAddr::V6(v6)),
+        };
+
+        let mut comparisons = 0u32;
+        let matched = self
+            .compiled
+            .match_blocked_client_ip(canon_ip, &mut comparisons);
+        if fuel.consume(comparisons).is_err() {
+            return EvalResult::fail_open_budget(OCSF_CLASS_ENTRY_PATCH, fuel.consumed());
+        }
+
+        let Some(matched_cidr_label) = matched else {
+            return EvalResult::allow(OCSF_CLASS_ENTRY_PATCH, fuel.consumed());
+        };
+
+        let canon_str = canon_ip.to_string();
+        self.compiled.adjudicate(
+            "appsec.client_ip_blocked".to_string(),
+            "IOA-APP-IPBLOCK-001".to_string(),
+            "client_ip_blocklist".to_string(),
+            true,
+            403,
+            format!(
+                "trusted client IP `{canon_str}` ({}) matched blocked_client_cidrs `{matched_cidr_label}`",
+                req.client_ip_trust.as_str()
+            ),
+            canon_str.clone(),
+            OCSF_CLASS_ENTRY_PATCH,
+            None,
+            Some(req),
+            &canon_str,
+            fuel.consumed(),
+        )
+    }
+
+    /// Evaluates HTTP/RPC request-entry virtual patches (`class_uid = 6003`) without
+    /// re-evaluating `blocked_client_cidrs`.
+    pub fn check_entry_patches(&self, req: &RequestContext) -> EvalResult {
         let mut fuel = Fuel::new(self.compiled.policy().fuel_budget);
         match self.compiled.match_entry_patches(req, &mut fuel) {
             Err(BudgetExceeded) => {
@@ -76,6 +140,24 @@ impl Engine {
                 fuel.consumed(),
             ),
         }
+    }
+
+    /// Evaluates trusted client IP blocklist and HTTP/RPC request-entry virtual patches
+    /// (`class_uid = 6003`).
+    pub fn check_entry(&self, req: &RequestContext) -> EvalResult {
+        let ip_res = self.check_client_ip(req);
+        if ip_res.action.should_block() || ip_res.action == VerdictAction::FailOpenBudget {
+            return ip_res;
+        }
+        let patch_res = self.check_entry_patches(req);
+        if ip_res.action == VerdictAction::AuditWouldBlock {
+            if patch_res.action.should_block() || patch_res.action == VerdictAction::FailOpenBudget
+            {
+                return patch_res;
+            }
+            return ip_res;
+        }
+        patch_res
     }
 
     /// Evaluates a Path A lexical or binary sink (`class_uid = 6002`).

@@ -80,21 +80,23 @@ pub use otlp::{
     sanitize_extra_attributes, sanitize_workload_text, strip_control_chars,
     verify_otlp_http_export_response,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use topology::group_from_env;
 pub use topology::{
     CA_ENV, CERT_ENV, COMMUNITY_ID_SEED_ENV, CONTROL_ENDPOINT_ENV, CONTROL_MODE_ENV,
-    ClientIpResult, ControlMode, DATA_SINK_ENV, DEFAULT_KEEPALIVE_INTERVAL_SECS, DataSinkKind,
-    HOSTNAME_ENV, IpTrust, JSONL_PATH_ENV, KEEPALIVE_INTERVAL_SECS_ENV, KEY_ENV,
-    MAX_HOSTNAME_BYTES, MAX_XFF_CLAIM_BYTES, MAX_XFF_HOPS, OTLP_ENDPOINT_ENV, ROOT_TRUST_JSON_ENV,
-    ROOT_TRUST_PATH_ENV, SERVER_ENV, STATIC_CONFIG_PATH_ENV, STATIC_POLICY_PATH_ENV,
-    TRUSTED_PROXIES_ENV, TrustedProxyExtractor, UPSTREAM_MODE_ENV, UpstreamMode,
-    community_id_seed_from_env, keepalive_interval_secs_from_env, normalize_otlp_http_url,
-    parse_keepalive_interval_secs, resolve_effective_hostname, sanitize_hostname,
-    sanitize_xff_claim,
+    ClientIpResult, ControlMode, DATA_SINK_ENV, DEFAULT_GROUP, DEFAULT_KEEPALIVE_INTERVAL_SECS,
+    DataSinkKind, GROUP_ENV, HOSTNAME_ENV, IpTrust, JSONL_PATH_ENV, KEEPALIVE_INTERVAL_SECS_ENV,
+    KEY_ENV, MAX_HOSTNAME_BYTES, MAX_SCOPE_TARGET_BYTES, MAX_XFF_CLAIM_BYTES, MAX_XFF_HOPS,
+    OTLP_ENDPOINT_ENV, ROOT_TRUST_JSON_ENV, ROOT_TRUST_PATH_ENV, SERVER_ENV,
+    STATIC_CONFIG_PATH_ENV, STATIC_POLICY_PATH_ENV, TRUSTED_PROXIES_ENV, TrustedProxyExtractor,
+    UPSTREAM_MODE_ENV, UpstreamMode, community_id_seed_from_env, keepalive_interval_secs_from_env,
+    normalize_otlp_http_url, parse_group_name, parse_keepalive_interval_secs,
+    parse_scope_target_name, resolve_effective_hostname, sanitize_hostname, sanitize_xff_claim,
 };
 pub use trust::{
     MAX_CLOCK_SKEW_SECS, MAX_ROOT_PUBKEYS, MAX_ROOT_RECOVERY_TTL_SECS, MAX_TTL_SECS,
     OpenCommandError, OpenedOpenC2, POLICY_KIND_AGENT_CONFIG, POLICY_KIND_APP, POLICY_KIND_LSM,
-    POLICY_KIND_NETWORK, PolicyBundlePayload, ReleaseManifestPayload, RoleKey, RoleKeyUpdate,
-    RootTrust, TrustRole, TrustRotationMode, TrustRotationPayload, TrustRotationSummary,
-    TrustState,
+    POLICY_KIND_NETWORK, PolicyBundlePayload, PolicyScope, PolicyScopeContext,
+    ReleaseManifestPayload, RoleKey, RoleKeyUpdate, RootTrust, TrustRole, TrustRotationMode,
+    TrustRotationPayload, TrustRotationSummary, TrustState, parse_policy_scope,
 };

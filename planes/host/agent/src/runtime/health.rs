@@ -88,6 +88,7 @@ pub struct Health {
     configured_protection_mode: Mutex<&'static str>,
     active_lsm_rules: AtomicU64,
     lsm_kernel_attached: AtomicBool,
+    ima_exec_block_available: AtomicBool,
     lsm_degrade_reason: Mutex<Option<String>>,
     policy_integrity_tampered: AtomicBool,
     bytes: AtomicU64,
@@ -119,6 +120,7 @@ struct Snapshot {
     configured_protection_mode: &'static str,
     active_lsm_rules: u64,
     lsm_kernel_attached: bool,
+    ima_exec_block_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     lsm_degrade_reason: Option<String>,
     policy_integrity_tampered: bool,
@@ -155,6 +157,7 @@ impl Health {
             configured_protection_mode: Mutex::new("disabled"),
             active_lsm_rules: AtomicU64::new(0),
             lsm_kernel_attached: AtomicBool::new(false),
+            ima_exec_block_available: AtomicBool::new(false),
             lsm_degrade_reason: Mutex::new(None),
             policy_integrity_tampered: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
@@ -293,6 +296,12 @@ impl Health {
             .lsm_degrade_reason
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = degrade_reason;
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", feature = "execblock")), allow(dead_code))]
+    pub fn set_ima_exec_block_available(&self, available: bool) {
+        self.ima_exec_block_available
+            .store(available, Ordering::Relaxed);
     }
 
     pub fn applied_policy_version(&self) -> u64 {
@@ -460,6 +469,7 @@ impl Health {
             configured_protection_mode,
             active_lsm_rules: self.active_lsm_rules.load(Ordering::Relaxed),
             lsm_kernel_attached: self.lsm_kernel_attached.load(Ordering::Relaxed),
+            ima_exec_block_available: self.ima_exec_block_available.load(Ordering::Relaxed),
             lsm_degrade_reason,
             policy_integrity_tampered: self.policy_integrity_tampered.load(Ordering::Relaxed),
             queue_bytes: self.bytes.load(Ordering::Relaxed),
@@ -581,6 +591,22 @@ mod tests {
         assert_eq!(value["droppedByPriority"]["standard"], 2);
         assert_eq!(value["droppedByPriority"]["critical"], 0);
         assert_eq!(value["sequence"], 4);
+    }
+
+    #[test]
+    fn ima_exec_block_available_defaults_false_and_reflects_updates() {
+        let health = Health::new();
+        let initial = health.snapshot_json();
+        assert_eq!(initial["imaExecBlockAvailable"], false);
+
+        health.set_ima_exec_block_available(true);
+        assert_eq!(health.snapshot_json()["imaExecBlockAvailable"], true);
+
+        let serialized: serde_json::Value = serde_json::from_str(&health.json()).unwrap();
+        assert_eq!(serialized["imaExecBlockAvailable"], true);
+
+        health.set_ima_exec_block_available(false);
+        assert_eq!(health.snapshot_json()["imaExecBlockAvailable"], false);
     }
 
     #[test]

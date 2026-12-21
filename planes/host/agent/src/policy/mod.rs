@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use xdr_proto::{
     ControlMode, DsseDoc, PAYLOAD_TYPE_POLICY_BUNDLE, POLICY_KIND_LSM, PolicyBundlePayload,
-    TrustState,
+    PolicyScopeContext, TrustState,
 };
 
 use crate::health::Health;
@@ -121,6 +121,13 @@ pub(crate) fn decode_linux_dev_t(raw_dev: u64) -> (u64, u64, u64) {
     let minor = (raw_dev & 0xff) | ((raw_dev >> 12) & 0xffff_ff00);
     let kernel_s_dev = ((major & 0xfff) << 20) | (minor & 0xfffff);
     (major, minor, kernel_s_dev)
+}
+
+/// 解析 `/sys/kernel/security/lsm` 文本，按逗号或任意空白分词，精确判断是否已激活 `bpf` LSM 模块。
+pub(crate) fn parse_lsm_list_has_bpf(content: &str) -> bool {
+    content
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .any(|tok| tok == "bpf")
 }
 
 /// 睡眠型 `lsm.s/*` 挂点使用 `BPF_MAP_TYPE_TASK_STORAGE` 的最低 Linux 内核版本（Linux 5.17）。
@@ -916,6 +923,7 @@ impl PolicyController {
         &self,
         trust: &TrustState,
         agent_id: Option<&str>,
+        group: &str,
         control_mode: ControlMode,
         health: &Health,
     ) {
@@ -929,6 +937,7 @@ impl PolicyController {
         self.restore_on_boot_from(
             trust,
             agent_id,
+            group,
             control_mode,
             static_path.as_deref(),
             health,
@@ -939,6 +948,7 @@ impl PolicyController {
         &self,
         trust: &TrustState,
         agent_id: Option<&str>,
+        group: &str,
         control_mode: ControlMode,
         static_policy_path: Option<&Path>,
         health: &Health,
@@ -962,9 +972,13 @@ impl PolicyController {
                         let doc = DsseDoc::from_json_str(&text)
                             .map_err(|e| format!("持久化策略不是合法 DSSE 信封：{e}"))?;
                         let pb_env = doc.to_pb()?;
-                        let bundle = trust.verify_policy_bundle(
+                        let bundle = trust.verify_policy_bundle_with_context(
                             &pb_env,
-                            agent_id.unwrap_or("fleet"),
+                            PolicyScopeContext {
+                                agent_id: agent_id.unwrap_or(""),
+                                service_name: None,
+                                group: Some(group),
+                            },
                             POLICY_KIND_LSM,
                         )?;
                         let policy = parse_and_reconcile_policy(
@@ -1083,9 +1097,18 @@ impl PolicyController {
         env: &pb::DsseEnvelope,
         trust: &TrustState,
         agent_id: &str,
+        group: &str,
         health: &Health,
     ) {
-        let bundle = match trust.verify_policy_bundle(env, agent_id, POLICY_KIND_LSM) {
+        let bundle = match trust.verify_policy_bundle_with_context(
+            env,
+            PolicyScopeContext {
+                agent_id,
+                service_name: None,
+                group: Some(group),
+            },
+            POLICY_KIND_LSM,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("拒绝未通过 DSSE 验签的基线 LSM 策略包（保留当前健康态）：{e}");
@@ -1096,13 +1119,13 @@ impl PolicyController {
         if cur > 0 && bundle.policy_version <= cur {
             return;
         }
-        if let Err(e) = self.apply_signed_bundle(env, trust, agent_id, health) {
+        if let Err(e) = self.apply_signed_bundle(env, trust, agent_id, group, health) {
             eprintln!("基线 LSM 策略包未生效（保留当前健康态）：{e}");
         }
     }
 
     /// 校验并应用经 DSSE 签名的 `application/vnd.xdr.policy-bundle.v1+json` 内核策略包：
-    /// 1. 经 `TrustState::verify_policy_bundle` 验证签名、`key_epoch >= min_valid_key_epoch`、`scope` 与 `policy_kind`；
+    /// 1. 经 `TrustState::verify_policy_bundle_with_context` 验证签名、`key_epoch >= min_valid_key_epoch`、`scope` 与 `policy_kind`；
     /// 2. 拦截单调版本号回退并执行防自锁静态编译；
     /// 3. 将原始 `DsseDoc::from_pb(env).to_json_string()` 以 `0600` 原样原子落盘至 `lsm-policy.dsse.json`；
     /// 4. 刷入内核双槽与 `PROTECTED_INODES`，清除 `policyIntegrityTampered` 告警。
@@ -1111,9 +1134,18 @@ impl PolicyController {
         env: &pb::DsseEnvelope,
         trust: &TrustState,
         agent_id: &str,
+        group: &str,
         health: &Health,
     ) -> Result<AppliedPolicySummary, String> {
-        let bundle = trust.verify_policy_bundle(env, agent_id, POLICY_KIND_LSM)?;
+        let bundle = trust.verify_policy_bundle_with_context(
+            env,
+            PolicyScopeContext {
+                agent_id,
+                service_name: None,
+                group: Some(group),
+            },
+            POLICY_KIND_LSM,
+        )?;
         let parsed = parse_and_reconcile_policy(&bundle.raw_policy, bundle.policy_version, true)?;
         let cur = self.current_version();
         if cur > 0 && parsed.version < cur {
@@ -1566,7 +1598,13 @@ mod tests {
         // 1. 签名下发 v5 Enforcing 策略
         let env_v5 = signed_lsm_bundle(&sk, "fleet", 5, 1, "enforcing");
         let s5 = ctl
-            .apply_signed_bundle(&env_v5, &trust, "agent-1", &health)
+            .apply_signed_bundle(
+                &env_v5,
+                &trust,
+                "agent-1",
+                xdr_proto::DEFAULT_GROUP,
+                &health,
+            )
             .expect("合法 DSSE 策略包应应用成功");
         assert_eq!(s5.version, 5);
         assert_eq!(s5.effective_mode, "enforcing");
@@ -1595,7 +1633,13 @@ mod tests {
         // 2. 版本回退 (v4 < v5) 必须被拒绝
         let env_v4 = signed_lsm_bundle(&sk, "fleet", 4, 1, "observe_only");
         let err = ctl
-            .apply_signed_bundle(&env_v4, &trust, "agent-1", &health)
+            .apply_signed_bundle(
+                &env_v4,
+                &trust,
+                "agent-1",
+                xdr_proto::DEFAULT_GROUP,
+                &health,
+            )
             .unwrap_err();
         assert!(err.contains("拒绝回退 LSM 策略版本"), "{err}");
         assert_eq!(ctl.current_version(), 5);
@@ -1604,7 +1648,13 @@ mod tests {
         let backend2 = SimulatedKernelBackend::new(2345);
         let ctl_reboot = PolicyController::with_path_and_backend(state_file.clone(), backend2);
         let health_reboot = Health::new();
-        ctl_reboot.restore_on_boot(&trust, Some("agent-1"), ControlMode::Grpc, &health_reboot);
+        ctl_reboot.restore_on_boot(
+            &trust,
+            Some("agent-1"),
+            xdr_proto::DEFAULT_GROUP,
+            ControlMode::Grpc,
+            &health_reboot,
+        );
         assert_eq!(ctl_reboot.current_version(), 5);
         assert!(!health_reboot.policy_integrity_tampered());
         let snap = health_reboot.snapshot_json();
@@ -1631,8 +1681,14 @@ mod tests {
         );
         let health = Health::new();
         let env_v5 = signed_lsm_bundle(&sk, "agent-1", 5, 1, "enforcing");
-        ctl.apply_signed_bundle(&env_v5, &trust_e1, "agent-1", &health)
-            .unwrap();
+        ctl.apply_signed_bundle(
+            &env_v5,
+            &trust_e1,
+            "agent-1",
+            xdr_proto::DEFAULT_GROUP,
+            &health,
+        )
+        .unwrap();
 
         // 场景 A：离线篡改 DSSE 载荷（将 enforcing 改为 observe_only）
         let mut doc = DsseDoc::from_json_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
@@ -1652,6 +1708,7 @@ mod tests {
         ctl_tampered.restore_on_boot(
             &trust_e1,
             Some("agent-1"),
+            xdr_proto::DEFAULT_GROUP,
             ControlMode::Grpc,
             &health_tampered,
         );
@@ -1673,7 +1730,13 @@ mod tests {
             SimulatedKernelBackend::new(102),
         );
         let health_plain = Health::new();
-        ctl_plain.restore_on_boot(&trust_e1, Some("agent-1"), ControlMode::Grpc, &health_plain);
+        ctl_plain.restore_on_boot(
+            &trust_e1,
+            Some("agent-1"),
+            xdr_proto::DEFAULT_GROUP,
+            ControlMode::Grpc,
+            &health_plain,
+        );
         assert_eq!(ctl_plain.current_version(), 0);
         assert!(health_plain.policy_integrity_tampered());
 
@@ -1692,6 +1755,7 @@ mod tests {
         ctl_revoked.restore_on_boot(
             &trust_revoked,
             Some("agent-1"),
+            xdr_proto::DEFAULT_GROUP,
             ControlMode::Grpc,
             &health_revoked,
         );
@@ -1725,6 +1789,7 @@ mod tests {
         ctl_static.restore_on_boot_from(
             &empty_trust,
             None,
+            xdr_proto::DEFAULT_GROUP,
             ControlMode::Static,
             Some(&static_file),
             &h_static,
@@ -1740,7 +1805,14 @@ mod tests {
                 SimulatedKernelBackend::new(201),
             );
             let h_remote = Health::new();
-            ctl_remote.restore_on_boot_from(&empty_trust, None, mode, None, &h_remote);
+            ctl_remote.restore_on_boot_from(
+                &empty_trust,
+                None,
+                xdr_proto::DEFAULT_GROUP,
+                mode,
+                None,
+                &h_remote,
+            );
             assert_eq!(ctl_remote.current_version(), 0);
             assert_eq!(h_remote.protection_mode(), "unavailable");
         }
@@ -1769,7 +1841,13 @@ mod tests {
         let health = Health::new();
         let env_v3 = signed_lsm_bundle(&sk, "fleet", 3, 1, "enforcing");
         let summary = ctl
-            .apply_signed_bundle(&env_v3, &trust, "agent-1", &health)
+            .apply_signed_bundle(
+                &env_v3,
+                &trust,
+                "agent-1",
+                xdr_proto::DEFAULT_GROUP,
+                &health,
+            )
             .expect("无 BPF-LSM 宿主机应平滑降级而非崩溃");
         assert!(!summary.kernel_attached);
         assert_eq!(
@@ -1798,20 +1876,167 @@ mod tests {
         let health = Health::new();
 
         let env_v2 = signed_lsm_bundle(&sk, "fleet", 2, 1, "observe_only");
-        ctl.sync_policy_bundle(&env_v2, &trust, "agent-1", &health);
+        ctl.sync_policy_bundle(
+            &env_v2,
+            &trust,
+            "agent-1",
+            xdr_proto::DEFAULT_GROUP,
+            &health,
+        );
         assert_eq!(ctl.current_version(), 2);
         assert_eq!(health.protection_mode(), "observe_only");
 
         let env_v6 = signed_lsm_bundle(&sk, "fleet", 6, 1, "enforcing");
-        ctl.apply_signed_bundle(&env_v6, &trust, "agent-1", &health)
-            .unwrap();
+        ctl.apply_signed_bundle(
+            &env_v6,
+            &trust,
+            "agent-1",
+            xdr_proto::DEFAULT_GROUP,
+            &health,
+        )
+        .unwrap();
         assert_eq!(ctl.current_version(), 6);
         assert_eq!(health.protection_mode(), "enforcing");
 
         let env_v4 = signed_lsm_bundle(&sk, "fleet", 4, 1, "observe_only");
-        ctl.sync_policy_bundle(&env_v4, &trust, "agent-1", &health);
+        ctl.sync_policy_bundle(
+            &env_v4,
+            &trust,
+            "agent-1",
+            xdr_proto::DEFAULT_GROUP,
+            &health,
+        );
         assert_eq!(ctl.current_version(), 6);
         assert_eq!(health.protection_mode(), "enforcing");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_lsm_list_has_bpf_matches_exact_token_across_delimiters() {
+        assert!(parse_lsm_list_has_bpf(
+            "lockdown,capability,yama,apparmor,bpf\n"
+        ));
+        assert!(parse_lsm_list_has_bpf("bpf"));
+        assert!(parse_lsm_list_has_bpf("capability, bpf , selinux\n"));
+        assert!(parse_lsm_list_has_bpf("lockdown\tbpf\n"));
+        assert!(!parse_lsm_list_has_bpf(
+            "lockdown,capability,yama,apparmor\n"
+        ));
+        assert!(!parse_lsm_list_has_bpf("capability,ebpf,bpf_lsm,mybpf"));
+        assert!(!parse_lsm_list_has_bpf(""));
+        assert!(!parse_lsm_list_has_bpf("   \n\t  "));
+    }
+
+    #[test]
+    fn policy_controller_enforces_group_and_unregistered_cold_boot_scopes() {
+        let dir = std::env::temp_dir().join(format!("xdr-pol-scope-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("lsm-policy.dsse.json");
+        let sk = SigningKey::from_bytes(&[13u8; 32]);
+        let trust = trust_with_signer(&sk, 1, 1);
+
+        let ctl = PolicyController::with_path_and_backend(
+            state_file.clone(),
+            SimulatedKernelBackend::new(3001),
+        );
+        let health = Health::new();
+
+        // 1. 匹配本机 group:dmz-web 策略包被接受（即便 agent_id 为空串 "" 模拟未注册态）
+        let group_v2 = signed_lsm_bundle(&sk, "group:dmz-web", 2, 1, "observe_only");
+        let s2 = ctl
+            .apply_signed_bundle(&group_v2, &trust, "", "dmz-web", &health)
+            .expect("匹配 group:dmz-web 的策略包应通过");
+        assert_eq!(s2.version, 2);
+
+        // 2. 不匹配的 group:other 与非法 service:* 均被 fail-closed 拒绝（apply 与 sync 均然）
+        let wrong_group_v3 = signed_lsm_bundle(&sk, "group:other", 3, 1, "enforcing");
+        assert!(
+            ctl.apply_signed_bundle(&wrong_group_v3, &trust, "agent-1", "dmz-web", &health)
+                .is_err()
+        );
+        ctl.sync_policy_bundle(&wrong_group_v3, &trust, "agent-1", "dmz-web", &health);
+        assert_eq!(ctl.current_version(), 2);
+
+        let svc_v3 = signed_lsm_bundle(&sk, "service:crm/espocrm", 3, 1, "enforcing");
+        assert!(
+            ctl.apply_signed_bundle(&svc_v3, &trust, "agent-1", "dmz-web", &health)
+                .is_err(),
+            "lsm_policy 必须拒绝 service:* 作用域"
+        );
+        ctl.sync_policy_bundle(&svc_v3, &trust, "agent-1", "dmz-web", &health);
+        assert_eq!(ctl.current_version(), 2);
+
+        // 3. 未注册冷启动（agent_id = None -> 传 ""）：
+        //    - 匹配 group:dmz-web 的落盘策略正常恢复
+        let ctl_unreg_ok = PolicyController::with_path_and_backend(
+            state_file.clone(),
+            SimulatedKernelBackend::new(3002),
+        );
+        let h_unreg_ok = Health::new();
+        ctl_unreg_ok.restore_on_boot(&trust, None, "dmz-web", ControlMode::Grpc, &h_unreg_ok);
+        assert_eq!(ctl_unreg_ok.current_version(), 2);
+        assert!(!h_unreg_ok.policy_integrity_tampered());
+
+        //    - 切换至 group:other 后原 group:dmz-web 落盘策略在冷启动必须被拒绝
+        let ctl_unreg_other = PolicyController::with_path_and_backend(
+            state_file.clone(),
+            SimulatedKernelBackend::new(3003),
+        );
+        let h_unreg_other = Health::new();
+        ctl_unreg_other.restore_on_boot(&trust, None, "other", ControlMode::Grpc, &h_unreg_other);
+        assert_eq!(ctl_unreg_other.current_version(), 0);
+        assert!(h_unreg_other.policy_integrity_tampered());
+
+        //    - 落盘为 fleet 策略包时未注册冷启动正常恢复
+        let fleet_v4 = signed_lsm_bundle(&sk, "fleet", 4, 1, "enforcing");
+        fs::write(
+            &state_file,
+            DsseDoc::from_pb(&fleet_v4).to_json_string().unwrap(),
+        )
+        .unwrap();
+        let ctl_unreg_fleet = PolicyController::with_path_and_backend(
+            state_file.clone(),
+            SimulatedKernelBackend::new(3004),
+        );
+        let h_unreg_fleet = Health::new();
+        ctl_unreg_fleet.restore_on_boot(
+            &trust,
+            None,
+            xdr_proto::DEFAULT_GROUP,
+            ControlMode::Grpc,
+            &h_unreg_fleet,
+        );
+        assert_eq!(ctl_unreg_fleet.current_version(), 4);
+        assert!(!h_unreg_fleet.policy_integrity_tampered());
+
+        //    - R1-HIGH-04：落盘为单机作用域（agent:<id> 或裸 <id>）时，未注册冷启动（None -> ""）必须 fail-closed 拒绝
+        for scoped in ["agent-42", "agent:agent-42"] {
+            let agent_only_v5 = signed_lsm_bundle(&sk, scoped, 5, 1, "enforcing");
+            fs::write(
+                &state_file,
+                DsseDoc::from_pb(&agent_only_v5).to_json_string().unwrap(),
+            )
+            .unwrap();
+            let ctl_unreg_agent = PolicyController::with_path_and_backend(
+                state_file.clone(),
+                SimulatedKernelBackend::new(3005),
+            );
+            let h_unreg_agent = Health::new();
+            ctl_unreg_agent.restore_on_boot(
+                &trust,
+                None,
+                "dmz-web",
+                ControlMode::Grpc,
+                &h_unreg_agent,
+            );
+            assert_eq!(
+                ctl_unreg_agent.current_version(),
+                0,
+                "未注册冷启动不得加载 {scoped:?} 策略包"
+            );
+            assert!(h_unreg_agent.policy_integrity_tampered());
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1911,7 +2136,7 @@ mod tests {
         let health = Health::new();
         let env = signed_lsm_bundle(&sk, "fleet", 1, 1, "enforcing");
         let summary = ctl
-            .apply_signed_bundle(&env, &trust, "agent-1", &health)
+            .apply_signed_bundle(&env, &trust, "agent-1", xdr_proto::DEFAULT_GROUP, &health)
             .unwrap();
         assert_eq!(summary.effective_mode, "degraded");
         assert!(

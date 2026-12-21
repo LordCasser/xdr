@@ -10,7 +10,9 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, watch};
-use xdr_appsec_engine::{AppProtectionMode, OCSF_CLASS_ENTRY_PATCH, RequestContext, VerdictAction};
+use xdr_appsec_engine::{
+    AppProtectionMode, ClientIpTrust, OCSF_CLASS_ENTRY_PATCH, RequestContext, VerdictAction,
+};
 use xdr_appsec_ffi::{GatewaySecurityEvent, RaspRuntime};
 use xdr_proto::{ClientIpResult, IpTrust};
 
@@ -245,7 +247,115 @@ async fn handle_http_conn(
             return Ok(());
         }
 
-        let mode = runtime.protection_mode();
+        // Capture a single engine snapshot for the entire request so pre-body client IP
+        // checks, mode gates, and post-body virtual patches evaluate the exact same policy.
+        let engine = runtime.engine_snapshot();
+        let mode = engine.policy().mode;
+
+        // Pre-body trusted client IP blocklist gate: runs before `100 Continue`,
+        // oversize `Content-Length` rejection (`413`), and body buffering.
+        let mapped_trust = map_ip_trust(ip_res.trust);
+        let pre_ctx = RequestContext {
+            request_id: request_id.clone(),
+            trace_id: trace_id.clone(),
+            span_id: span_id.clone(),
+            client_ip: ip_res.client_ip.to_string(),
+            peer_ip: peer_ip.to_string(),
+            client_ip_trust: mapped_trust,
+            method: head.method.clone(),
+            path: head.raw_path.clone(),
+            route: canonical_route.clone(),
+            query: head.raw_query.clone(),
+            user_id: String::new(),
+            headers: Vec::new(),
+            param_values: Vec::new(),
+        };
+        let ip_verdict = engine.check_client_ip(&pre_ctx);
+        match ip_verdict.action {
+            VerdictAction::BlockRequest | VerdictAction::CircuitIsolated => {
+                let status = if ip_verdict.http_status == 0 {
+                    403
+                } else {
+                    ip_verdict.http_status
+                };
+                let sink_category = if ip_verdict.action == VerdictAction::CircuitIsolated {
+                    "workload_isolation"
+                } else if !ip_verdict.category.is_empty() {
+                    ip_verdict.category.as_str()
+                } else {
+                    "client_ip_blocklist"
+                };
+                record_http_gateway_event(
+                    &runtime,
+                    sink_category,
+                    &ip_verdict.rule_id,
+                    ip_verdict.enforcement_action,
+                    4,
+                    &ip_verdict.detail,
+                    &head.method,
+                    &head.raw_path,
+                    &canonical_route,
+                    &ip_res,
+                    &trace_id,
+                    &span_id,
+                    &request_id,
+                    Some((&ip_verdict.ioa_id, &ip_verdict.evidence)),
+                );
+                let body = serde_json::json!({
+                    "error": "request blocked by XDR client IP policy",
+                    "action": ip_verdict.enforcement_action,
+                    "rule_id": ip_verdict.rule_id,
+                    "ioa_id": ip_verdict.ioa_id,
+                })
+                .to_string();
+                let extra_hdrs = [
+                    ("X-Trace-Id", trace_id.as_str()),
+                    ("X-XDR-RASP-Action", ip_verdict.enforcement_action),
+                    ("X-XDR-RASP-Rule", ip_verdict.rule_id.as_str()),
+                    ("X-XDR-RASP-IOA", ip_verdict.ioa_id.as_str()),
+                ];
+                let _ = write_simple_json_response(
+                    &mut writer,
+                    status,
+                    status_reason(status),
+                    &body,
+                    &extra_hdrs,
+                    true,
+                    io_timeout,
+                )
+                .await;
+                lingering_close_stream(&mut reader, &mut writer).await;
+                return Ok(());
+            }
+            VerdictAction::AuditWouldBlock => {
+                let sink_category = if !ip_verdict.category.is_empty() {
+                    ip_verdict.category.as_str()
+                } else {
+                    "client_ip_blocklist"
+                };
+                record_http_gateway_event(
+                    &runtime,
+                    sink_category,
+                    &ip_verdict.rule_id,
+                    ip_verdict.enforcement_action,
+                    3,
+                    &ip_verdict.detail,
+                    &head.method,
+                    &head.raw_path,
+                    &canonical_route,
+                    &ip_res,
+                    &trace_id,
+                    &span_id,
+                    &request_id,
+                    Some((&ip_verdict.ioa_id, &ip_verdict.evidence)),
+                );
+            }
+            VerdictAction::FailOpenBudget => {
+                runtime.record_budget_exceeded();
+            }
+            VerdictAction::Allow => {}
+        }
+
         let max_body = cfg.max_inspect_body_bytes;
 
         // Pre-check oversize Content-Length before sending `100 Continue` in block modes.
@@ -543,6 +653,8 @@ async fn handle_http_conn(
             trace_id: trace_id.clone(),
             span_id: span_id.clone(),
             client_ip: ip_res.client_ip.to_string(),
+            peer_ip: peer_ip.to_string(),
+            client_ip_trust: mapped_trust,
             method: head.method.clone(),
             path: head.raw_path.clone(),
             route: canonical_route.clone(),
@@ -552,8 +664,7 @@ async fn handle_http_conn(
             param_values: param_report.params,
         };
 
-        let engine = runtime.engine_snapshot();
-        let verdict = engine.check_entry(&req_ctx);
+        let verdict = engine.check_entry_patches(&req_ctx);
         match verdict.action {
             VerdictAction::FailOpenBudget => {
                 runtime.record_budget_exceeded();
@@ -624,8 +735,15 @@ async fn handle_http_conn(
                 };
                 let sink_category = if verdict.action == VerdictAction::CircuitIsolated {
                     "workload_isolation"
+                } else if !verdict.category.is_empty() {
+                    verdict.category.as_str()
                 } else {
                     "virtual_patch"
+                };
+                let error_msg = if sink_category == "client_ip_blocklist" {
+                    "request blocked by XDR client IP policy"
+                } else {
+                    "request blocked by XDR gateway virtual patch"
                 };
                 record_http_gateway_event(
                     &runtime,
@@ -644,7 +762,7 @@ async fn handle_http_conn(
                     Some((&verdict.ioa_id, &verdict.evidence)),
                 );
                 let body = serde_json::json!({
-                    "error": "request blocked by XDR gateway virtual patch",
+                    "error": error_msg,
                     "action": verdict.enforcement_action,
                     "rule_id": verdict.rule_id,
                     "ioa_id": verdict.ioa_id,
@@ -666,12 +784,18 @@ async fn handle_http_conn(
                     io_timeout,
                 )
                 .await;
+                lingering_close_stream(&mut reader, &mut writer).await;
                 return Ok(());
             }
             VerdictAction::AuditWouldBlock => {
+                let sink_category = if !verdict.category.is_empty() {
+                    verdict.category.as_str()
+                } else {
+                    "virtual_patch"
+                };
                 record_http_gateway_event(
                     &runtime,
-                    "virtual_patch",
+                    sink_category,
                     &verdict.rule_id,
                     verdict.enforcement_action,
                     3,
@@ -710,6 +834,39 @@ async fn handle_http_conn(
     }
 }
 
+fn map_ip_trust(trust: IpTrust) -> ClientIpTrust {
+    match trust {
+        IpTrust::DirectSocket => ClientIpTrust::DirectSocket,
+        IpTrust::TrustedProxy => ClientIpTrust::TrustedProxy,
+        IpTrust::UntrustedClaim => ClientIpTrust::Untrusted,
+    }
+}
+
+async fn lingering_close_stream<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+) {
+    const MAX_DRAIN_BYTES: usize = 64 * 1024;
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, writer.shutdown()).await;
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let mut scratch = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_DRAIN_BYTES {
+        let Some(rem) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(rem, reader.read(&mut scratch)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained = drained.saturating_add(n),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_http_gateway_event(
     runtime: &RaspRuntime,
@@ -733,6 +890,11 @@ fn record_http_gateway_event(
         stripped_path
     } else {
         route.split(['?', '#']).next().unwrap_or("").trim()
+    };
+    let dedup_key = if sink_category == "client_ip_blocklist" {
+        client_addr.clone()
+    } else {
+        format!("{method}:{route}")
     };
     let mut extra_attrs = vec![
         ("sink_category".to_string(), sink_category.to_string()),
@@ -782,7 +944,7 @@ fn record_http_gateway_event(
         rule_id: rule_id.to_string(),
         action: action.to_string(),
         message: message.to_string(),
-        dedup_key: format!("{method}:{route}"),
+        dedup_key,
         extra_attrs,
     });
 }

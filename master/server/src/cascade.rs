@@ -129,6 +129,10 @@ pub struct SubtreeNodeSummary {
     pub hop_depth: usize,
     #[serde(default)]
     pub health_state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// Full branch Master hop chain from this node upward to the reporting sub-Master (detects multi-hop loops).
     #[serde(default)]
     pub hop_path: Vec<String>,
@@ -159,6 +163,10 @@ pub struct SubtreeRouteEntry {
     pub behind_broken_master: bool,
     #[serde(default)]
     pub health_state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     #[serde(default)]
     pub hop_path: Vec<String>,
     #[serde(default)]
@@ -1104,6 +1112,8 @@ impl CascadeManager {
                 } else {
                     node.health_state.clone()
                 },
+                app_name: sanitize_subtree_app_name(&node.app_name),
+                group: sanitize_subtree_group(&node.group),
                 hop_path: stored_hop_path,
                 config_version: node.config_version,
                 policy_version: node.policy_version,
@@ -1120,6 +1130,8 @@ impl CascadeManager {
                         || prev.hop_depth != new_entry.hop_depth
                         || prev.behind_broken_master != new_entry.behind_broken_master
                         || prev.health_state != new_entry.health_state
+                        || prev.app_name != new_entry.app_name
+                        || prev.group != new_entry.group
                         || prev.hop_path != new_entry.hop_path
                         || prev.config_version != new_entry.config_version
                         || prev.policy_version != new_entry.policy_version
@@ -1260,6 +1272,8 @@ impl CascadeManager {
                 probe_layer: p.probe_layer,
                 hop_depth: 0,
                 health_state: format!("{:?}", p.health_state).to_ascii_lowercase(),
+                app_name: sanitize_subtree_app_name(&p.app_name),
+                group: sanitize_subtree_group(&p.group),
                 hop_path,
                 config_version: p.config_version,
                 policy_version: p.policy_version,
@@ -1291,6 +1305,8 @@ impl CascadeManager {
                 probe_layer: r.probe_layer,
                 hop_depth: r.hop_depth,
                 health_state,
+                app_name: sanitize_subtree_app_name(&r.app_name),
+                group: sanitize_subtree_group(&r.group),
                 hop_path,
                 config_version: r.config_version,
                 policy_version: r.policy_version,
@@ -1773,6 +1789,26 @@ pub struct WatchdogTickPlan {
     pub suppressed_decommissioned: Vec<(String, &'static str)>,
     pub is_mass_disconnect: bool,
     pub all_missed_ids: Vec<String>,
+}
+
+/// Fail-closed validation of propagated subtree `app_name`: empty remains empty; any invalid
+/// value (oversize `> 128`B, control/whitespace/BiDi/zero-width, `*`, `:`, or `"fleet"`)
+/// degrades to `""` rather than mutating into a different service identifier (`R2A-MED-05`).
+fn sanitize_subtree_app_name(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    xdr_proto::parse_scope_target_name("subtree app_name", raw).unwrap_or_default()
+}
+
+/// Fail-closed validation of propagated subtree `group`: empty or any invalid value (including
+/// wildcards like `"dmz*web"`, `:`, `"fleet"`, whitespace, control/BiDi/zero-width, or `> 128`B)
+/// degrades to `"default"` rather than stripping characters into another group name (`R2A-MED-05`).
+fn sanitize_subtree_group(raw: &str) -> String {
+    if raw.is_empty() {
+        return xdr_proto::DEFAULT_GROUP.to_string();
+    }
+    xdr_proto::parse_group_name(raw).unwrap_or_else(|_| xdr_proto::DEFAULT_GROUP.to_string())
 }
 
 /// Deterministic stratified round-robin sampling across `(probe_layer, group)` buckets.
@@ -2501,5 +2537,215 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtree_report_propagates_sanitizes_and_tracks_app_name_and_group_changes() {
+        let dir_b = std::env::temp_dir().join(format!("xdr-cas-appgrp-b-{}", uuid::Uuid::new_v4()));
+        let dir_c = std::env::temp_dir().join(format!("xdr-cas-appgrp-c-{}", uuid::Uuid::new_v4()));
+        let cas_b =
+            CascadeManager::open("B", &dir_b, Vec::new(), BackcheckConfig::default()).unwrap();
+        let mut cas_c = CascadeManager::open(
+            "C",
+            &dir_c,
+            vec![SubMasterAllowEntry {
+                cert_sha256: String::new(),
+                master_node_id: "B".into(),
+                allowed_zone_scope: String::new(),
+                max_descendants: 100,
+            }],
+            BackcheckConfig::default(),
+        )
+        .unwrap();
+
+        let mut fleet_b = FleetRegistry::new(4, 30, 60);
+        let mut fleet_c = FleetRegistry::new(4, 30, 60);
+        let peer = PeerIdentity::plaintext("10.0.8.5:50000".parse().unwrap());
+        let mut labels = BTreeMap::new();
+        labels.insert("group".into(), "dmz-web".into());
+        fleet_b
+            .register(
+                &peer,
+                crate::fleet::RegistrationInput {
+                    requested_agent_id: Some("app-leaf-1".into()),
+                    hostname: "app-leaf-1".into(),
+                    probe_layer: pb::ProbeLayer::Application as i32,
+                    app_name: "crm/espocrm".into(),
+                    labels,
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+
+        let (summary, _) = cas_b.build_subtree_summary(&fleet_b);
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].app_name, "crm/espocrm");
+        assert_eq!(summary[0].group, "dmz-web");
+
+        cas_c.authorize_sub_master(&peer, "B", "").unwrap();
+        let (_, changed1) = cas_c
+            .update_subtree_report_tracked("B", None, &["B".into()], &summary, &mut fleet_c, 1000)
+            .unwrap();
+        assert!(changed1);
+        let r1 = cas_c.get_route("app-leaf-1").unwrap();
+        assert_eq!(r1.app_name, "crm/espocrm");
+        assert_eq!(r1.group, "dmz-web");
+
+        // Identical report -> changed == false
+        let (_, changed_same) = cas_c
+            .update_subtree_report_tracked("B", None, &["B".into()], &summary, &mut fleet_c, 2000)
+            .unwrap();
+        assert!(!changed_same);
+
+        // Changing app_name or group MUST flip changed == true (R1-HIGH-04)!
+        let mut changed_app = summary.clone();
+        changed_app[0].app_name = "crm/billing".into();
+        let (_, c_app) = cas_c
+            .update_subtree_report_tracked(
+                "B",
+                None,
+                &["B".into()],
+                &changed_app,
+                &mut fleet_c,
+                3000,
+            )
+            .unwrap();
+        assert!(c_app);
+        assert_eq!(
+            cas_c.get_route("app-leaf-1").unwrap().app_name,
+            "crm/billing"
+        );
+
+        let mut changed_grp = changed_app.clone();
+        changed_grp[0].group = "prod-eu".into();
+        let (_, c_grp) = cas_c
+            .update_subtree_report_tracked(
+                "B",
+                None,
+                &["B".into()],
+                &changed_grp,
+                &mut fleet_c,
+                4000,
+            )
+            .unwrap();
+        assert!(c_grp);
+        assert_eq!(cas_c.get_route("app-leaf-1").unwrap().group, "prod-eu");
+
+        // Empty legacy group defaults to "default"; control chars/wildcards/oversize are sanitized!
+        let legacy_and_dirty = vec![
+            SubtreeNodeSummary {
+                agent_id: "legacy-leaf".into(),
+                probe_layer: pb::ProbeLayer::Host as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                app_name: format!("svc\x00\n{}", "x".repeat(200)),
+                group: String::new(),
+                hop_path: vec!["B".into()],
+                ..Default::default()
+            },
+            SubtreeNodeSummary {
+                agent_id: "dirty-grp".into(),
+                probe_layer: pb::ProbeLayer::Host as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                app_name: String::new(),
+                group: "fleet".into(),
+                hop_path: vec!["B".into()],
+                ..Default::default()
+            },
+        ];
+        cas_c
+            .update_subtree_report_tracked(
+                "B",
+                None,
+                &["B".into()],
+                &legacy_and_dirty,
+                &mut fleet_c,
+                5000,
+            )
+            .unwrap();
+        let rl = cas_c.get_route("legacy-leaf").unwrap();
+        assert_eq!(rl.group, "default");
+        assert!(
+            rl.app_name.is_empty(),
+            "R2A-MED-05: invalid app_name with control chars/oversize must fail closed to empty"
+        );
+        assert_eq!(cas_c.get_route("dirty-grp").unwrap().group, "default");
+
+        // R2A-MED-05: fail-closed subtree group & app_name validation (NEVER strip '*' into another group!)
+        let adversarial_nodes = vec![
+            SubtreeNodeSummary {
+                agent_id: "adv-wildcard-grp".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                app_name: "crm*espocrm".into(),
+                group: "dmz*web".into(),
+                hop_path: vec!["B".into()],
+                ..Default::default()
+            },
+            SubtreeNodeSummary {
+                agent_id: "adv-bidi-colon".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                app_name: "crm\u{202E}espocrm".into(),
+                group: "prod:eu".into(),
+                hop_path: vec!["B".into()],
+                ..Default::default()
+            },
+            SubtreeNodeSummary {
+                agent_id: "adv-zw-fleet".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                app_name: "fleet".into(),
+                group: "prod\u{200B}1".into(),
+                hop_path: vec!["B".into()],
+                ..Default::default()
+            },
+            SubtreeNodeSummary {
+                agent_id: "adv-colon-app".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                app_name: "service:crm/espocrm".into(),
+                group: "dmz-web".into(),
+                hop_path: vec!["B".into()],
+                ..Default::default()
+            },
+        ];
+        cas_c
+            .update_subtree_report_tracked(
+                "B",
+                None,
+                &["B".into()],
+                &adversarial_nodes,
+                &mut fleet_c,
+                6000,
+            )
+            .unwrap();
+        let rw = cas_c.get_route("adv-wildcard-grp").unwrap();
+        assert_eq!(
+            rw.group, "default",
+            "R2A-MED-05: 'dmz*web' must fail closed to 'default', NEVER 'dmzweb'"
+        );
+        assert!(
+            rw.app_name.is_empty(),
+            "R2A-MED-05: 'crm*espocrm' must fail closed to empty"
+        );
+        let rb = cas_c.get_route("adv-bidi-colon").unwrap();
+        assert_eq!(rb.group, "default");
+        assert!(rb.app_name.is_empty());
+        let rz = cas_c.get_route("adv-zw-fleet").unwrap();
+        assert_eq!(rz.group, "default");
+        assert!(rz.app_name.is_empty());
+        let rc = cas_c.get_route("adv-colon-app").unwrap();
+        assert_eq!(rc.group, "dmz-web");
+        assert!(rc.app_name.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
     }
 }

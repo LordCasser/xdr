@@ -2435,6 +2435,487 @@ class TestXdrRaspPython(unittest.TestCase):
                     "incomplete target file must be unlinked after zf.open() error",
                 )
 
+    def test_19_client_ip_blocklist_proxy_trust_xff_cap_exempt_and_env(self) -> None:
+        """Verifies trusted client IP blocklist, cap-exempt rightmost XFF retention
+        (R1-CRIT-01), unconfigured proxy degradation, observe_only, and env passthrough
+        (R1-LOW-01) across WSGI and ASGI middlewares."""
+        from xdr_rasp.context.scope import (
+            MAX_XFF_HEADERS,
+            MAX_XFF_TOTAL_BYTES,
+            retain_request_headers,
+        )
+
+        # Unit checks on RequestContext.is_present() and cap-exempt rightmost XFF retention.
+        self.assertTrue(RequestContext(peer_ip="192.0.2.1").is_present())
+        self.assertFalse(RequestContext().is_present())
+
+        # Oversized single XFF (> 4 KiB) truncates from LEFT on comma boundary, preserving rightmost hops.
+        huge_xff = ("203.0.113.1, " * 400) + "198.51.100.7, 10.0.0.1"
+        retained_huge = retain_request_headers(
+            [(f"x-pad-{i:02d}", "v") for i in range(65)] + [("x-forwarded-for", huge_xff)]
+        )
+        retained_xff_vals = [v for k, v in retained_huge if k.lower() == "x-forwarded-for"]
+        retained_non_xff = [k for k, _ in retained_huge if k.lower() != "x-forwarded-for"]
+        self.assertEqual(len(retained_non_xff), 64)
+        self.assertEqual(len(retained_xff_vals), 1)
+        self.assertLessEqual(len(retained_xff_vals[0].encode("utf-8")), MAX_XFF_TOTAL_BYTES)
+        self.assertTrue(retained_xff_vals[0].endswith("198.51.100.7, 10.0.0.1"))
+
+        # More than 16 XFF headers keeps the RIGHTMOST 16 in wire order.
+        many_xff = [(f"x-forwarded-for", f"203.0.113.{i}") for i in range(19)] + [
+            ("x-forwarded-for", "198.51.100.7, 10.0.0.1")
+        ]
+        retained_many = retain_request_headers(many_xff)
+        self.assertEqual(len(retained_many), MAX_XFF_HEADERS)
+        self.assertEqual(retained_many[-1][1], "198.51.100.7, 10.0.0.1")
+
+        compat_policy = json.dumps(
+            {
+                "version": 1,
+                "mode": "compatible",
+                "sinks": {"virtual_patches": False},
+                "blocked_client_cidrs": ["198.51.100.0/24"],
+            }
+        )
+        obs_policy = json.dumps(
+            {
+                "version": 1,
+                "mode": "observe_only",
+                "sinks": {"virtual_patches": False},
+                "blocked_client_cidrs": ["198.51.100.0/24"],
+            }
+        )
+
+        def _run_wsgi(
+            agent: RaspAgent,
+            *,
+            remote_addr: str,
+            headers: list[tuple[str, str]],
+        ) -> tuple[str, bytes, RequestContext | None]:
+            observed_ctx: list[RequestContext | None] = []
+
+            def app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
+                observed_ctx.append(current_request())
+                start_response("200 OK", [("Content-Type", "text/plain")])
+                return [b"ok"]
+
+            env = _make_wsgi_environ(
+                method="GET",
+                path="/api/orders",
+                remote_addr=remote_addr,
+            )
+            for k, v in headers:
+                env["HTTP_" + k.upper().replace("-", "_")] = v
+
+            captured: dict[str, Any] = {}
+
+            def start_response(status: str, resp_headers: Any, exc_info: Any = None) -> None:
+                captured["status"] = status
+
+            mw = WSGIRaspMiddleware(app, agent=agent)
+            body = b"".join(mw(env, start_response))
+            return captured["status"], body, observed_ctx[0] if observed_ctx else None
+
+        async def _run_asgi(
+            agent: RaspAgent,
+            *,
+            client_ip: str,
+            headers: list[tuple[str, str]],
+        ) -> tuple[int, bytes, RequestContext | None]:
+            observed_ctx: list[RequestContext | None] = []
+
+            async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                observed_ctx.append(current_request())
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+            sent: list[dict[str, Any]] = []
+
+            async def receive() -> dict[str, Any]:
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg: dict[str, Any]) -> None:
+                sent.append(msg)
+
+            scope = {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/orders",
+                "root_path": "",
+                "query_string": b"",
+                "client": (client_ip, 54321),
+                "headers": [
+                    (k.lower().encode("ascii"), v.encode("latin-1"))
+                    for k, v in headers
+                ],
+            }
+            mw = ASGIRaspMiddleware(app, agent=agent)
+            await mw(scope, receive, send)
+            status = sent[0]["status"]
+            body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+            return status, body, observed_ctx[0] if observed_ctx else None
+
+        # 1. Without `trusted_proxies`: public direct peer + forged XFF NOT blocked (no degradation);
+        #    private peer + forged XFF NOT blocked AND sets degradeReason.
+        for transport in ("wsgi", "asgi"):
+            with RaspAgent(
+                {
+                    "service_name": f"py-ipblock-noproxy-{transport}",
+                    "allow_unsigned_local_policy": True,
+                    "initial_policy_json": compat_policy,
+                }
+            ) as agent_no_proxy:
+                forged_headers = [("X-Forwarded-For", "198.51.100.7")]
+                if transport == "wsgi":
+                    st_pub, _, ctx_pub = _run_wsgi(
+                        agent_no_proxy,
+                        remote_addr="192.0.2.1",
+                        headers=forged_headers,
+                    )
+                    self.assertTrue(st_pub.startswith("200 "))
+                else:
+                    st_pub_i, _, ctx_pub = asyncio.run(
+                        _run_asgi(
+                            agent_no_proxy,
+                            client_ip="192.0.2.1",
+                            headers=forged_headers,
+                        )
+                    )
+                    self.assertEqual(st_pub_i, 200)
+
+                assert ctx_pub is not None
+                self.assertEqual(ctx_pub.peer_ip, "192.0.2.1")
+                self.assertEqual(ctx_pub.client_ip, "192.0.2.1")
+                h_pub = agent_no_proxy.health()
+                self.assertEqual(h_pub["healthState"], "active")
+                self.assertNotIn("degradeReason", h_pub)
+
+                if transport == "wsgi":
+                    st_priv, _, ctx_priv = _run_wsgi(
+                        agent_no_proxy,
+                        remote_addr="10.0.0.5",
+                        headers=forged_headers,
+                    )
+                    self.assertTrue(st_priv.startswith("200 "))
+                else:
+                    st_priv_i, _, ctx_priv = asyncio.run(
+                        _run_asgi(
+                            agent_no_proxy,
+                            client_ip="10.0.0.5",
+                            headers=forged_headers,
+                        )
+                    )
+                    self.assertEqual(st_priv_i, 200)
+
+                assert ctx_priv is not None
+                self.assertEqual(ctx_priv.peer_ip, "10.0.0.5")
+                self.assertEqual(ctx_priv.client_ip, "10.0.0.5")
+                h_priv = agent_no_proxy.health()
+                self.assertEqual(h_priv["healthState"], "degraded")
+                self.assertEqual(
+                    h_priv.get("degradeReason"),
+                    "untrusted_xff_proxy_unconfigured",
+                )
+
+                # Pre-verified caller (`client_ip_trust = 2`) emits TAG_CLIENT_IP_TRUST and blocks.
+                v_pre = agent_no_proxy.check_entry(
+                    RequestContext(
+                        request_id="req-preverified",
+                        client_ip="198.51.100.9",
+                        peer_ip="10.0.0.5",
+                        client_ip_trust=2,
+                        method="GET",
+                        path="/api/orders",
+                        route="/api/orders",
+                    ),
+                    raise_on_block=False,
+                )
+                self.assertEqual(v_pre.action, VerdictAction.BLOCK_REQUEST)
+                self.assertEqual(v_pre.http_status, 403)
+
+        # 2. With `trusted_proxies = "192.0.2.0/24,10.0.0.0/8"` AND 65 dummy padding headers
+        #    BEFORE `X-Forwarded-For: 203.0.113.9, 198.51.100.7, 10.0.0.1` (R1-CRIT-01):
+        #    XFF is NOT evicted, 198.51.100.7 is extracted right-to-left, and HTTP 403 + OCSF 6003 emitted.
+        padded_headers = [(f"X-Dummy-{i:02d}", f"val-{i}") for i in range(65)] + [
+            ("X-Forwarded-For", "203.0.113.9, 198.51.100.7, 10.0.0.1")
+        ]
+        for transport in ("wsgi", "asgi"):
+            with RaspAgent(
+                {
+                    "service_name": f"py-ipblock-trusted-{transport}",
+                    "trusted_proxies": "192.0.2.0/24,10.0.0.0/8",
+                    "allow_unsigned_local_policy": True,
+                    "initial_policy_json": compat_policy,
+                }
+            ) as agent_trusted:
+                if transport == "wsgi":
+                    st_blk, body_blk, ctx_blk = _run_wsgi(
+                        agent_trusted,
+                        remote_addr="::ffff:10.0.0.5",
+                        headers=padded_headers,
+                    )
+                    self.assertTrue(st_blk.startswith("403 "))
+                else:
+                    st_blk_i, body_blk, ctx_blk = asyncio.run(
+                        _run_asgi(
+                            agent_trusted,
+                            client_ip="::ffff:10.0.0.5",
+                            headers=padded_headers,
+                        )
+                    )
+                    self.assertEqual(st_blk_i, 403)
+
+                self.assertIsNone(ctx_blk, "blocked request must short-circuit before app")
+                payload = json.loads(body_blk.decode("utf-8"))
+                self.assertEqual(payload["rule_id"], "appsec.client_ip_blocked")
+                self.assertEqual(payload["status"], 403)
+
+                events = agent_trusted.pop_events()
+                self.assertEqual(len(events), 1)
+                ev = events[0]
+                self.assertEqual(ev["class_uid"], 6003)
+                self.assertIs(ev["blocked"], True)
+                self.assertEqual(ev["xdr_rasp"]["rule_id"], "appsec.client_ip_blocked")
+                self.assertEqual(ev["xdr_rasp"]["ioa_id"], "IOA-APP-IPBLOCK-001")
+                self.assertEqual(ev["xdr_rasp"]["sink_category"], "client_ip_blocklist")
+                self.assertEqual(ev["http_request"]["client_ip"], "198.51.100.7")
+                self.assertNotIn("degradeReason", agent_trusted.health())
+
+                # Oversized >4 KiB XFF header (left-truncated on comma boundary) also blocks!
+                huge_headers = [(f"X-Dummy-{i:02d}", "p") for i in range(65)] + [
+                    ("X-Forwarded-For", ("203.0.113.1, " * 400) + "198.51.100.8, 10.0.0.1")
+                ]
+                if transport == "wsgi":
+                    st_huge, _, _ = _run_wsgi(
+                        agent_trusted,
+                        remote_addr="10.0.0.5",
+                        headers=huge_headers,
+                    )
+                    self.assertTrue(st_huge.startswith("403 "))
+                else:
+                    # Also test 20 separate XFF headers in ASGI (rightmost 16 retained).
+                    multi_xff = [
+                        ("X-Forwarded-For", "203.0.113.1") for _ in range(19)
+                    ] + [("X-Forwarded-For", "198.51.100.8, 10.0.0.1")]
+                    st_multi, _, _ = asyncio.run(
+                        _run_asgi(
+                            agent_trusted,
+                            client_ip="10.0.0.5",
+                            headers=multi_xff,
+                        )
+                    )
+                    self.assertEqual(st_multi, 403)
+
+        # 3. `observe_only` allows and emits `would_block` (`blocked = false`, `sink_category = "client_ip_blocklist"`).
+        for transport in ("wsgi", "asgi"):
+            with RaspAgent(
+                {
+                    "service_name": f"py-ipblock-obs-{transport}",
+                    "trusted_proxies": "192.0.2.0/24,10.0.0.0/8",
+                    "allow_unsigned_local_policy": True,
+                    "initial_policy_json": obs_policy,
+                }
+            ) as agent_obs:
+                if transport == "wsgi":
+                    st_obs, _, ctx_obs = _run_wsgi(
+                        agent_obs,
+                        remote_addr="10.0.0.5",
+                        headers=padded_headers,
+                    )
+                    self.assertTrue(st_obs.startswith("200 "))
+                else:
+                    st_obs_i, _, ctx_obs = asyncio.run(
+                        _run_asgi(
+                            agent_obs,
+                            client_ip="10.0.0.5",
+                            headers=padded_headers,
+                        )
+                    )
+                    self.assertEqual(st_obs_i, 200)
+
+                self.assertIsNotNone(ctx_obs)
+                obs_events = agent_obs.pop_events()
+                self.assertEqual(len(obs_events), 1)
+                obs_ev = obs_events[0]
+                self.assertEqual(obs_ev["class_uid"], 6003)
+                self.assertIs(obs_ev["blocked"], False)
+                self.assertEqual(obs_ev["xdr_rasp"]["enforcement_action"], "would_block")
+                self.assertEqual(obs_ev["xdr_rasp"]["rule_id"], "appsec.client_ip_blocked")
+                self.assertEqual(obs_ev["xdr_rasp"]["sink_category"], "client_ip_blocklist")
+                self.assertEqual(obs_ev["http_request"]["client_ip"], "198.51.100.7")
+
+        # 4. R1-LOW-01: `RaspAgent.__init__` passes `XDR_TRUSTED_PROXIES` and `XDR_GROUP` from env
+        #    and fails closed on invalid `XDR_GROUP` without mutating caller's labels dict.
+        caller_labels = {"env": "prod"}
+        with mock.patch.dict(
+            os.environ,
+            {
+                "XDR_TRUSTED_PROXIES": "192.0.2.0/24,10.0.0.0/8",
+                "XDR_GROUP": "dmz-web",
+            },
+        ):
+            with RaspAgent(
+                {
+                    "service_name": "py-env-passthrough",
+                    "labels": caller_labels,
+                    "allow_unsigned_local_policy": True,
+                    "initial_policy_json": compat_policy,
+                }
+            ) as env_agent:
+                self.assertEqual(caller_labels, {"env": "prod"})
+                st_env, _, _ = _run_wsgi(
+                    env_agent,
+                    remote_addr="10.0.0.5",
+                    headers=padded_headers,
+                )
+                self.assertTrue(st_env.startswith("403 "))
+
+            # Existing case-insensitive "GROUP" in labels is preserved without duplicate-key conflict.
+            with RaspAgent(
+                {
+                    "service_name": "py-env-ci-group",
+                    "labels": {"GROUP": "custom-group"},
+                }
+            ) as ci_agent:
+                self.assertEqual(ci_agent.health()["healthState"], "active")
+
+        with mock.patch.dict(os.environ, {"XDR_GROUP": "bad*\n"}):
+            with self.assertRaises(RaspError):
+                RaspAgent({"service_name": "py-env-bad-group"})
+
+    def test_20_fail_closed_xff_left_truncation_sentinel_and_multi_header_drop(self) -> None:
+        """Regression tests for R2B-HIGH-02 & R2B-MED-01:
+        - Older XFF header that cannot fit a comma-delimited suffix in remaining bytes
+          MUST be dropped cleanly (never mid-IP sliced).
+        - Trailing-space + trailing-comma and malformed-prefix oversized single XFF headers
+          MUST fail closed to Untrusted (triggering untrusted_xff_proxy_unconfigured when
+          trusted_proxies is unset, never collapsing to DirectSocket or fabricating a
+          TrustedProxy IP).
+        """
+        from xdr_rasp.context.scope import (
+            XFF_TRUNCATED_SENTINEL,
+            retain_request_headers,
+        )
+
+        # 1. R2B-HIGH-02: newer header consumes 4086 bytes (remaining = 10);
+        #    older header "1.2.3.4, 198.51.100.7" MUST be dropped cleanly (NEVER "8.51.100.7").
+        newer_4086 = "10.0.0.1," + (" " * 4069) + "10.0.0.1"
+        self.assertEqual(len(newer_4086.encode("utf-8")), 4086)
+        retained_multi = retain_request_headers(
+            [
+                ("X-Forwarded-For", "1.2.3.4, 198.51.100.7"),
+                ("X-Forwarded-For", newer_4086),
+            ]
+        )
+        retained_multi_vals = [v for k, v in retained_multi if k.lower() == "x-forwarded-for"]
+        self.assertEqual(retained_multi_vals, [newer_4086])
+        self.assertFalse(any("8.51.100.7" in v for v in retained_multi_vals))
+
+        # 2. R2B-MED-01: unit checks on trailing-space/trailing-comma and malformed-prefix XFF.
+        trailing_comma_spaces = "198.51.100.7," + (" " * 4096)
+        retained_tc = [
+            v
+            for k, v in retain_request_headers([("X-Forwarded-For", trailing_comma_spaces)])
+            if k.lower() == "x-forwarded-for"
+        ]
+        self.assertEqual(retained_tc, ["198.51.100.7,"])
+
+        oversized_trailing_comma = ("198.18.0.1, " * 500) + "198.51.100.7," + (" " * 4096)
+        retained_otc = [
+            v
+            for k, v in retain_request_headers([("X-Forwarded-For", oversized_trailing_comma)])
+            if k.lower() == "x-forwarded-for"
+        ]
+        self.assertEqual(retained_otc, [XFF_TRUNCATED_SENTINEL])
+
+        malformed_prefix = "garbage" + (" " * 4085) + "203.0.113.1"
+        retained_mp = [
+            v
+            for k, v in retain_request_headers([("X-Forwarded-For", malformed_prefix)])
+            if k.lower() == "x-forwarded-for"
+        ]
+        self.assertEqual(retained_mp, [XFF_TRUNCATED_SENTINEL])
+
+        # 3. End-to-end TrustedProxyExtractor fail-closed assertions across all adversarial payloads.
+        # Block all three CIDRs so collapsing to DirectSocket (10.0.0.5), stripping trailing comma
+        # (198.51.100.7), or fabricating 203.0.113.1 would immediately fail the test with 403!
+        all_blocked_policy = json.dumps(
+            {
+                "version": 1,
+                "mode": "compatible",
+                "sinks": {"virtual_patches": False},
+                "blocked_client_cidrs": [
+                    "10.0.0.0/8",
+                    "198.51.100.0/24",
+                    "203.0.113.0/24",
+                ],
+            }
+        )
+        for label, bad_xff in (
+            ("trailing_comma_spaces", trailing_comma_spaces),
+            ("oversized_trailing_comma", oversized_trailing_comma),
+            ("malformed_prefix_ip", malformed_prefix),
+        ):
+            # (a) Unconfigured trusted_proxies on private peer 10.0.0.5:
+            #     MUST stay Untrusted (ALLOW) AND set degradeReason = untrusted_xff_proxy_unconfigured.
+            with RaspAgent(
+                {
+                    "service_name": f"py-r2b-noproxy-{label}",
+                    "allow_unsigned_local_policy": True,
+                    "initial_policy_json": all_blocked_policy,
+                }
+            ) as agent_unconf:
+                v_unconf = agent_unconf.check_entry(
+                    RequestContext(
+                        request_id=f"req-unconf-{label}",
+                        peer_ip="10.0.0.5",
+                        method="GET",
+                        path="/api/orders",
+                        route="/api/orders",
+                        headers=[("X-Forwarded-For", bad_xff)],
+                    ),
+                    raise_on_block=False,
+                )
+                self.assertEqual(
+                    v_unconf.action,
+                    VerdictAction.ALLOW,
+                    f"{label} without trusted_proxies must fail closed to Untrusted (ALLOW)",
+                )
+                health = agent_unconf.health()
+                self.assertEqual(health["healthState"], "degraded", f"{label}: {health}")
+                self.assertEqual(
+                    health.get("degradeReason"),
+                    "untrusted_xff_proxy_unconfigured",
+                    f"{label}: {health}",
+                )
+
+            # (b) Configured trusted_proxies = 10.0.0.0/8 on trusted peer 10.0.0.5:
+            #     MUST fail closed to Untrusted (ALLOW), never DirectSocket or fabricated TrustedProxy!
+            with RaspAgent(
+                {
+                    "service_name": f"py-r2b-trusted-{label}",
+                    "trusted_proxies": "10.0.0.0/8",
+                    "allow_unsigned_local_policy": True,
+                    "initial_policy_json": all_blocked_policy,
+                }
+            ) as agent_trusted:
+                v_trusted = agent_trusted.check_entry(
+                    RequestContext(
+                        request_id=f"req-trusted-{label}",
+                        peer_ip="10.0.0.5",
+                        method="GET",
+                        path="/api/orders",
+                        route="/api/orders",
+                        headers=[("X-Forwarded-For", bad_xff)],
+                    ),
+                    raise_on_block=False,
+                )
+                self.assertEqual(
+                    v_trusted.action,
+                    VerdictAction.ALLOW,
+                    f"{label} with trusted_proxies must fail closed to Untrusted (ALLOW)",
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

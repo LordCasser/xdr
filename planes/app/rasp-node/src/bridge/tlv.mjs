@@ -18,7 +18,7 @@ export const VERDICT_FLAG_BUDGET_EXCEEDED = 0x04;
 
 export const SINK_FLAG_PRIMARY_BIT = 0x01;
 
-// --- Request context tags (0x01..=0x0B) ---
+// --- Request context tags (0x01..=0x0D) ---
 export const TAG_REQUEST_ID = 0x01;
 export const TAG_TRACE_ID = 0x02;
 export const TAG_SPAN_ID = 0x03;
@@ -30,6 +30,8 @@ export const TAG_USER_ID = 0x08;
 export const TAG_PARAM_VALUE = 0x09;
 export const TAG_HEADER_KV = 0x0a;
 export const TAG_QUERY = 0x0b;
+export const TAG_PEER_IP = 0x0c;
+export const TAG_CLIENT_IP_TRUST = 0x0d;
 
 // --- Sink evaluation tags (0x20..=0x26) ---
 export const TAG_SINK_KIND = 0x20;
@@ -88,7 +90,166 @@ export const OCSF_CLASS_ENTRY_PATCH = 6003;
 const MAX_TLV_ENTRIES = 0xffff;
 const MAX_REQUEST_PARAMS = 64;
 const MAX_REQUEST_HEADERS = 64;
+const MAX_XFF_HEADERS = 16;
+const MAX_XFF_TOTAL_BYTES = 4096;
 const MAX_STACK_FRAMES = 32;
+export const XFF_TRUNCATED_SENTINEL = "_xdr_xff_truncated_";
+const XFF_TRUNCATED_SENTINEL_BUF = Buffer.from(XFF_TRUNCATED_SENTINEL, "ascii");
+const XFF_TRUNCATED_FALLBACK_BUF = Buffer.from("_", "ascii");
+
+function trimRightAsciiOws(buf) {
+  let end = buf.length;
+  while (end > 0 && (buf[end - 1] === 0x20 || buf[end - 1] === 0x09)) {
+    end--;
+  }
+  return end === buf.length ? buf : buf.subarray(0, end);
+}
+
+function truncateXffRightmostUtf8(value, maxBytes, allowRawTailFallback) {
+  if (maxBytes <= 0) {
+    return null;
+  }
+  const raw = Buffer.isBuffer(value) ? value : Buffer.from(value, "utf8");
+  const trimmedRight = trimRightAsciiOws(raw);
+  if (trimmedRight.length === 0) {
+    return trimmedRight;
+  }
+  if (trimmedRight.length <= maxBytes) {
+    return trimmedRight;
+  }
+
+  let bestStart = -1;
+  // Trailing comma leaves an empty rightmost hop; fail closed rather than stripping it.
+  if (trimmedRight[trimmedRight.length - 1] !== 0x2c) {
+    const len = trimmedRight.length;
+    let firstNonSpace = len;
+    for (let i = len - 1; i >= 0; i--) {
+      const b = trimmedRight[i];
+      if (b === 0x2c) {
+        if (firstNonSpace < len && len - firstNonSpace <= maxBytes) {
+          bestStart = firstNonSpace;
+        }
+      } else if (b !== 0x20 && b !== 0x09) {
+        firstNonSpace = i;
+        if (len - firstNonSpace > maxBytes) {
+          break;
+        }
+      }
+    }
+  }
+
+  if (bestStart >= 0) {
+    return trimmedRight.subarray(bestStart);
+  }
+
+  if (!allowRawTailFallback) {
+    return null;
+  }
+
+  return maxBytes >= XFF_TRUNCATED_SENTINEL_BUF.length
+    ? XFF_TRUNCATED_SENTINEL_BUF
+    : XFF_TRUNCATED_FALLBACK_BUF;
+}
+
+function normalizeHeaderEntries(headers) {
+  /** @type {Array<[string, string]>} */
+  const out = [];
+  if (Array.isArray(headers)) {
+    for (let i = 0; i < headers.length; i++) {
+      const pair = headers[i];
+      if (Array.isArray(pair) && pair.length >= 2) {
+        out.push([String(pair[0]), String(pair[1])]);
+      }
+    }
+  } else if (headers && typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) {
+      if (v === undefined) {
+        continue;
+      }
+      if (Array.isArray(v)) {
+        if (k.toLowerCase() === "x-forwarded-for") {
+          for (const item of v) {
+            out.push([k, String(item)]);
+          }
+        } else {
+          out.push([k, v.join(", ")]);
+        }
+      } else {
+        out.push([k, String(v)]);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Caps non-XFF headers at `MAX_REQUEST_HEADERS` (64) while retaining
+ * `x-forwarded-for` headers cap-exempt (up to 16 rightmost headers and 4096
+ * UTF-8 bytes total, truncating from the left on comma boundaries).
+ *
+ * @param {Array<[string, string]> | Record<string, string | string[]> | null | undefined} headers
+ * @returns {Array<{ key: string, valueBuf: Buffer }>}
+ */
+export function retainRequestHeaders(headers) {
+  const entries = normalizeHeaderEntries(headers);
+  if (entries.length === 0) {
+    return [];
+  }
+
+  /** @type {Array<{ idx: number, key: string, valueBuf: Buffer }>} */
+  const nonXff = [];
+  /** @type {Array<{ idx: number, key: string, value: string }>} */
+  const xffAll = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const [key, value] = entries[i];
+    if (key.toLowerCase() === "x-forwarded-for") {
+      xffAll.push({ idx: i, key, value });
+    } else if (nonXff.length < MAX_REQUEST_HEADERS) {
+      nonXff.push({ idx: i, key, valueBuf: Buffer.from(value, "utf8") });
+    }
+  }
+
+  if (xffAll.length === 0) {
+    return nonXff.map(({ key, valueBuf }) => ({ key, valueBuf }));
+  }
+
+  const xffCandidates = xffAll.length > MAX_XFF_HEADERS
+    ? xffAll.slice(xffAll.length - MAX_XFF_HEADERS)
+    : xffAll;
+
+  /** @type {Array<{ idx: number, key: string, valueBuf: Buffer }>} */
+  const keptXffRev = [];
+  let remaining = MAX_XFF_TOTAL_BYTES;
+  let hasNonEmptyRetained = false;
+  for (let i = xffCandidates.length - 1; i >= 0; i--) {
+    if (remaining <= 0) {
+      break;
+    }
+    const { idx, key, value } = xffCandidates[i];
+    const trimmedRight = trimRightAsciiOws(Buffer.from(value, "utf8"));
+    if (trimmedRight.length === 0) {
+      keptXffRev.push({ idx, key, valueBuf: trimmedRight });
+      continue;
+    }
+    if (trimmedRight.length <= remaining) {
+      keptXffRev.push({ idx, key, valueBuf: trimmedRight });
+      remaining -= trimmedRight.length;
+      hasNonEmptyRetained = true;
+    } else {
+      const truncated = truncateXffRightmostUtf8(trimmedRight, remaining, !hasNonEmptyRetained);
+      if (truncated && truncated.length > 0) {
+        keptXffRev.push({ idx, key, valueBuf: truncated });
+      }
+      break;
+    }
+  }
+
+  keptXffRev.reverse();
+  const combined = nonXff.concat(keptXffRev);
+  combined.sort((a, b) => a.idx - b.idx);
+  return combined.map(({ key, valueBuf }) => ({ key, valueBuf }));
+}
 
 const DIALECT_BY_NAME = new Map([
   ["", SqlDialect.ANSI],
@@ -222,6 +383,11 @@ export class TlvBuilder {
     this.pushNonEmptyString(TAG_TRACE_ID, req.traceId ?? req.trace_id);
     this.pushNonEmptyString(TAG_SPAN_ID, req.spanId ?? req.span_id);
     this.pushNonEmptyString(TAG_CLIENT_IP, req.clientIp ?? req.client_ip);
+    this.pushNonEmptyString(TAG_PEER_IP, req.peerIp ?? req.peer_ip);
+    const trust = req.clientIpTrust ?? req.client_ip_trust;
+    if (typeof trust === "number" && Number.isInteger(trust) && trust > 0) {
+      this.pushU8(TAG_CLIENT_IP_TRUST, trust);
+    }
     this.pushNonEmptyString(TAG_METHOD, req.method);
     this.pushNonEmptyString(TAG_PATH, req.path);
     this.pushNonEmptyString(TAG_ROUTE, req.route);
@@ -239,26 +405,11 @@ export class TlvBuilder {
       }
     }
 
-    const headers = req.headers;
-    if (Array.isArray(headers)) {
-      const limit = Math.min(headers.length, MAX_REQUEST_HEADERS);
-      for (let i = 0; i < limit; i++) {
-        const pair = headers[i];
-        if (Array.isArray(pair) && pair.length >= 2) {
-          this.pushBytes(TAG_HEADER_KV, Buffer.from(`${pair[0]}:${pair[1]}`, "utf8"));
-        }
-      }
-    } else if (headers && typeof headers === "object") {
-      let count = 0;
-      for (const [k, v] of Object.entries(headers)) {
-        if (count >= MAX_REQUEST_HEADERS) {
-          break;
-        }
-        if (v !== undefined) {
-          this.pushBytes(TAG_HEADER_KV, Buffer.from(`${k}:${Array.isArray(v) ? v.join(", ") : String(v)}`, "utf8"));
-          count++;
-        }
-      }
+    const retainedHeaders = retainRequestHeaders(req.headers);
+    for (let i = 0; i < retainedHeaders.length; i++) {
+      const { key, valueBuf } = retainedHeaders[i];
+      const prefix = Buffer.from(`${key}:`, "utf8");
+      this.pushBytes(TAG_HEADER_KV, Buffer.concat([prefix, valueBuf]));
     }
 
     return this;

@@ -59,6 +59,8 @@ export class RequestScope {
    *   spanId?: string,
    *   traceparent?: string,
    *   clientIp?: string,
+   *   peerIp?: string,
+   *   clientIpTrust?: number,
    *   method?: string,
    *   path?: string,
    *   route?: string,
@@ -81,7 +83,17 @@ export class RequestScope {
     this.spanId = typeof init.spanId === "string" && init.spanId.length > 0
       ? init.spanId
       : (parsedTrace?.spanId ?? "");
-    this.clientIp = typeof init.clientIp === "string" ? init.clientIp : "";
+    this.clientIp = typeof init.clientIp === "string"
+      ? init.clientIp
+      : (typeof init.client_ip === "string" ? init.client_ip : "");
+    this.peerIp = typeof init.peerIp === "string"
+      ? init.peerIp
+      : (typeof init.peer_ip === "string" ? init.peer_ip : "");
+    const rawTrust = init.clientIpTrust ?? init.client_ip_trust;
+    this.clientIpTrust =
+      typeof rawTrust === "number" && Number.isInteger(rawTrust) && rawTrust >= 0 && rawTrust <= 2
+        ? rawTrust
+        : 0;
     this.method = typeof init.method === "string" ? init.method.toUpperCase() : "";
     this.path = typeof init.path === "string" ? init.path : "";
     this.route = typeof init.route === "string" && init.route.length > 0
@@ -102,7 +114,13 @@ export class RequestScope {
     } else if (init.headers && typeof init.headers === "object") {
       for (const [k, v] of Object.entries(init.headers)) {
         if (v !== undefined) {
-          this.headers.push([k, Array.isArray(v) ? v.join(", ") : String(v)]);
+          if (Array.isArray(v) && k.toLowerCase() === "x-forwarded-for") {
+            for (const item of v) {
+              this.headers.push([k, String(item)]);
+            }
+          } else {
+            this.headers.push([k, Array.isArray(v) ? v.join(", ") : String(v)]);
+          }
         }
       }
     }
@@ -118,6 +136,27 @@ export class RequestScope {
   }
 
   #seenParams;
+
+  /**
+   * Returns `true` if any request metadata, peer IP, header, or parameter value is populated.
+   * @returns {boolean}
+   */
+  isPresent() {
+    return Boolean(
+      this.requestId
+      || this.traceId
+      || this.spanId
+      || this.clientIp
+      || this.peerIp
+      || this.method
+      || this.path
+      || this.route
+      || this.query
+      || this.userId
+      || this.headers.length > 0
+      || this.paramValues.length > 0,
+    );
+  }
 
   /**
    * Appends a single tainted user parameter value into this request scope (deduplicated & bounded).

@@ -29,10 +29,11 @@ use xdr_proto::pb::{
     RegisterRequest, RegisterResponse,
 };
 use xdr_proto::{
-    ControlMode, DsseDoc, HttpEnrollRequest, HttpEnrollResponse, HttpPollRequest, HttpPollResponse,
-    HttpReceiptsRequest, HttpReceiptsResponse, OpenC2Receipt, OpenCommandError,
+    ControlMode, DEFAULT_GROUP, DsseDoc, HttpEnrollRequest, HttpEnrollResponse, HttpPollRequest,
+    HttpPollResponse, HttpReceiptsRequest, HttpReceiptsResponse, OpenC2Receipt, OpenCommandError,
     PAYLOAD_TYPE_OPENC2_COMMAND, PAYLOAD_TYPE_POLICY_BUNDLE, PAYLOAD_TYPE_TRUST_ROTATION,
-    POLICY_KIND_NETWORK, ROOT_TRUST_JSON_ENV, ROOT_TRUST_PATH_ENV, TrustState,
+    POLICY_KIND_NETWORK, PolicyScopeContext, ROOT_TRUST_JSON_ENV, ROOT_TRUST_PATH_ENV, TrustState,
+    parse_group_name,
 };
 use xdr_spool::PrioritySender;
 
@@ -51,6 +52,16 @@ fn passive_mode_label(mode: PassiveMode) -> &'static str {
     match mode {
         PassiveMode::ObserveOnly => "observe_only",
         PassiveMode::Alerting => "alerting",
+    }
+}
+
+/// Normalizes local `agent_id` for `PolicyScopeContext` verification (`R1-HIGH-04`):
+/// absent or pre-enrollment `"unregistered"` sentinel MUST become `""` — NEVER `"fleet"`.
+fn normalize_scope_agent_id(agent_id: &str) -> &str {
+    if agent_id.is_empty() || agent_id == "unregistered" {
+        ""
+    } else {
+        agent_id
     }
 }
 
@@ -85,6 +96,7 @@ fn apply_local_beacon_exclusions(
 pub struct PolicyManager {
     policy_dsse_path: PathBuf,
     default_seed: u16,
+    group: Option<String>,
     local_beacon_exclude_endpoints: Vec<(IpAddr, u16)>,
     active: ArcSwap<CompiledNetSecPolicy>,
     applied_version: AtomicU64,
@@ -95,7 +107,22 @@ pub struct PolicyManager {
 impl PolicyManager {
     /// Initializes the manager with the built-in baseline detection policy.
     pub fn new(policy_dsse_path: PathBuf, default_seed: u16) -> Result<Arc<Self>, String> {
-        Self::new_with_beacon_exclusions(policy_dsse_path, default_seed, Vec::new())
+        Self::new_with_beacon_exclusions_and_group(policy_dsse_path, default_seed, Vec::new(), None)
+    }
+
+    /// Initializes the manager with the built-in baseline detection policy and
+    /// an optional validated explicit `XDR_GROUP` value.
+    pub fn new_with_group(
+        policy_dsse_path: PathBuf,
+        default_seed: u16,
+        group: Option<String>,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_beacon_exclusions_and_group(
+            policy_dsse_path,
+            default_seed,
+            Vec::new(),
+            group,
+        )
     }
 
     /// Initializes the manager with built-in baseline rules plus sensor-local
@@ -106,6 +133,27 @@ impl PolicyManager {
         default_seed: u16,
         local_beacon_exclude_endpoints: Vec<(IpAddr, u16)>,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_beacon_exclusions_and_group(
+            policy_dsse_path,
+            default_seed,
+            local_beacon_exclude_endpoints,
+            None,
+        )
+    }
+
+    /// Initializes the manager with built-in baseline rules, sensor-local
+    /// control/OTLP `(server_ip, server_port)` exclusions, and an optional
+    /// explicit `XDR_GROUP` validated fail-closed via [`parse_group_name`].
+    pub fn new_with_beacon_exclusions_and_group(
+        policy_dsse_path: PathBuf,
+        default_seed: u16,
+        local_beacon_exclude_endpoints: Vec<(IpAddr, u16)>,
+        group: Option<String>,
+    ) -> Result<Arc<Self>, String> {
+        let validated_group = match group {
+            Some(raw) => Some(parse_group_name(&raw)?),
+            None => None,
+        };
         let normalized = normalize_local_beacon_endpoints(local_beacon_exclude_endpoints);
         let baseline = default_baseline_policy(default_seed);
         let mut compiled = CompiledNetSecPolicy::compile(baseline)
@@ -114,12 +162,27 @@ impl PolicyManager {
         Ok(Arc::new(Self {
             policy_dsse_path,
             default_seed,
+            group: validated_group,
             local_beacon_exclude_endpoints: normalized,
             active: ArcSwap::from_pointee(compiled),
             applied_version: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             persist_lock: Mutex::new(()),
         }))
+    }
+
+    /// Returns the explicitly configured `XDR_GROUP`, if any (used for control-plane
+    /// registration `labels["group"]`).
+    #[must_use]
+    pub fn explicit_group(&self) -> Option<&str> {
+        self.group.as_deref()
+    }
+
+    /// Returns the effective probe group used for [`PolicyScopeContext`] verification
+    /// (`XDR_GROUP` if explicitly configured, otherwise [`DEFAULT_GROUP`] = `"default"`).
+    #[must_use]
+    pub fn effective_group(&self) -> &str {
+        self.group.as_deref().unwrap_or(DEFAULT_GROUP)
     }
 
     /// Validates and compiles a remote/persisted `NetSecPolicy` FIRST (enforcing
@@ -191,9 +254,15 @@ impl PolicyManager {
                         let doc = DsseDoc::from_json_str(&text)
                             .map_err(|e| format!("persisted policy is not valid DSSE JSON: {e}"))?;
                         let pb_env = doc.to_pb()?;
-                        let bundle = trust.verify_policy_bundle(
+                        let effective_agent_id =
+                            agent_id.map(normalize_scope_agent_id).unwrap_or("");
+                        let bundle = trust.verify_policy_bundle_with_context(
                             &pb_env,
-                            agent_id.unwrap_or("fleet"),
+                            PolicyScopeContext {
+                                agent_id: effective_agent_id,
+                                service_name: None,
+                                group: Some(self.effective_group()),
+                            },
                             POLICY_KIND_NETWORK,
                         )?;
                         let mut policy = NetSecPolicy::from_json_strict(&bundle.raw_policy)
@@ -336,7 +405,15 @@ impl PolicyManager {
         health: &SensorHealth,
     ) -> Result<u64, String> {
         let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let bundle = trust.verify_policy_bundle(env, agent_id, POLICY_KIND_NETWORK)?;
+        let bundle = trust.verify_policy_bundle_with_context(
+            env,
+            PolicyScopeContext {
+                agent_id: normalize_scope_agent_id(agent_id),
+                service_name: None,
+                group: Some(self.effective_group()),
+            },
+            POLICY_KIND_NETWORK,
+        )?;
         let mut policy = NetSecPolicy::from_json_strict(&bundle.raw_policy)
             .map_err(|e| format!("invalid NetSecPolicy JSON: {e}"))?;
         if policy.policy_version != bundle.policy_version {
@@ -919,6 +996,10 @@ pub async fn run_keepalive_and_audit_loop(
 }
 
 /// Shared dependencies passed into remote `grpc` and `https-json` control loops.
+///
+/// Note: `policy_mgr` owns the validated optional `XDR_GROUP` so control-plane
+/// registration `labels["group"]` and local [`PolicyScopeContext`] policy
+/// verification always share a single source of truth.
 pub struct ControlLoopContext {
     pub endpoint: String,
     pub agent_id: Arc<ArcSwap<String>>,
@@ -974,7 +1055,7 @@ pub async fn run_grpc_control_loop(
         backoff = Duration::from_secs(1);
         let mut client = AgentServiceClient::new(ch);
 
-        let reg_req = build_register_request();
+        let reg_req = build_register_request_with_group(policy_mgr.explicit_group());
         let reg_resp = match client.register(reg_req).await {
             Ok(r) => r.into_inner(),
             Err(e) => {
@@ -1172,186 +1253,243 @@ pub async fn run_https_json_control_loop(
     let poll_url = format!("{base}/v1/xdr/poll");
     let receipts_url = format!("{base}/v1/xdr/receipts");
 
-    let mut agent_id = queue
+    let mut cached_agent_id = queue
         .access(|s| s.session())
         .await
         .ok()
         .flatten()
         .map(|s| s.agent_id)
-        .filter(|id| xdr_proto::is_canonical_non_nil_uuid(id))
-        .unwrap_or_default();
+        .filter(|id| xdr_proto::is_canonical_non_nil_uuid(id));
 
-    if !agent_id.is_empty() {
-        shared_agent_id.store(Arc::new(agent_id.clone()));
+    if let Some(ref cached) = cached_agent_id {
+        shared_agent_id.store(Arc::new(cached.clone()));
     }
 
     let mut poll_secs = keepalive_interval_secs.clamp(1, 30);
-
-    // 1. Enroll until we have a valid agent_id.
-    while agent_id.is_empty() && !*stop.borrow() {
-        let req = build_http_enroll_request();
-        let body = serde_json::to_vec(&req).unwrap_or_default();
-        match client
-            .post_bytes(
-                &enroll_url,
-                "application/json",
-                body,
-                Duration::from_secs(15),
-            )
-            .await
-        {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                match serde_json::from_slice::<HttpEnrollResponse>(&resp.body) {
-                    Ok(parsed) => {
-                        if !xdr_proto::is_canonical_non_nil_uuid(&parsed.agent_id) {
-                            eprintln!(
-                                "xdr-ndr-sensor /v1/xdr/enroll returned non-canonical agent_id {:?}; retrying in 5s",
-                                parsed.agent_id
-                            );
-                        } else {
-                            agent_id = parsed.agent_id.clone();
-                            shared_agent_id.store(Arc::new(agent_id.clone()));
-                            if let Some(p) = parsed.poll_interval_secs {
-                                poll_secs = p.clamp(1, keepalive_interval_secs.max(1));
-                            }
-                            apply_http_enroll_bootstrap(
-                                &queue,
-                                &trust,
-                                &policy_mgr,
-                                &health,
-                                &parsed,
-                            )
-                            .await;
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("xdr-ndr-sensor /v1/xdr/enroll JSON decode failed: {e}");
-                    }
-                }
-            }
-            Ok(resp) => {
-                eprintln!(
-                    "xdr-ndr-sensor /v1/xdr/enroll returned HTTP {}",
-                    resp.status
-                );
-            }
-            Err(e) => {
-                eprintln!("xdr-ndr-sensor /v1/xdr/enroll failed: {e}");
-            }
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-            _ = stop.changed() => {}
-        }
-    }
-
-    if agent_id.is_empty() {
-        return;
-    }
-
-    let dispatcher = ControlDispatcher::new(
-        agent_id.clone(),
-        queue.clone(),
-        Arc::clone(&trust),
-        Arc::clone(&policy_mgr),
-        Arc::clone(&forensics),
-        Arc::clone(&health),
-    );
+    // Hoist background command slots and completion channel outside enroll/re-enroll
+    // cycles so in-flight FETCH_ARTIFACT uploads and their receipts survive re-enrollment.
     let bg_slots = Arc::new(Semaphore::new(MAX_BACKGROUND_COMMAND_TASKS));
     let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<CommandResult>(64);
+    let mut consecutive_poll_404s: u32 = 0;
 
-    // 2. Poll + non-blocking command execution + two-phase receipts loop.
     while !*stop.borrow() {
-        let poll_req = HttpPollRequest {
-            agent_id: agent_id.clone(),
-            config_version: 0,
-            policy_version: 0,
-            signer_key_epoch: health.signer_key_epoch(),
-            root_trust_version: health.root_trust_version(),
-            health: serde_json::to_value(health.snapshot()).ok(),
-            app_policy_version: 0,
-            network_policy_version: policy_mgr.applied_version(),
-        };
-        let body = serde_json::to_vec(&poll_req).unwrap_or_default();
-        match client
-            .post_bytes(&poll_url, "application/json", body, Duration::from_secs(15))
-            .await
-        {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                if let Ok(parsed) = serde_json::from_slice::<HttpPollResponse>(&resp.body) {
-                    if let Some(next_s) = parsed.next_poll_secs {
-                        poll_secs = next_s.clamp(1, keepalive_interval_secs.max(1));
-                    }
-                    if let Some(rot_doc) = parsed.trust_rotation_dsse.as_ref() {
-                        match rot_doc.to_pb() {
-                            Ok(pb_env) => {
-                                let _ = dispatcher
-                                    .handle_dsse_envelope(&pb_env, now_unix_secs())
-                                    .await;
-                            }
-                            Err(e) => eprintln!(
-                                "xdr-ndr-sensor warning: invalid trust_rotation_dsse in /poll: {e}"
-                            ),
-                        }
-                    }
-                    if let Some(pol_doc) = parsed.network_policy_bundle_dsse.as_ref() {
-                        match pol_doc.to_pb() {
-                            Ok(pb_env) => {
-                                let _ = dispatcher
-                                    .handle_dsse_envelope(&pb_env, now_unix_secs())
-                                    .await;
-                            }
-                            Err(e) => eprintln!(
-                                "xdr-ndr-sensor warning: invalid network_policy_bundle_dsse in /poll: {e}"
-                            ),
-                        }
-                    }
-                    for cmd_doc in &parsed.commands {
-                        match cmd_doc.to_pb() {
-                            Ok(pb_env) => {
-                                let _ = dispatch_envelope_non_blocking(
-                                    &dispatcher,
-                                    &pb_env,
-                                    now_unix_secs(),
-                                    &bg_slots,
-                                    &done_tx,
+        // 1. Always attempt POST /v1/xdr/enroll on startup (and after /v1/xdr/poll HTTP 404)
+        //    so updated labels["group"] (XDR_GROUP) and bootstrap bundles are synchronized
+        //    even when a cached Spool::session() UUID already exists on disk.
+        let mut agent_id = String::new();
+        let mut enrolled_via_fallback = false;
+
+        while agent_id.is_empty() && !*stop.borrow() {
+            let req = build_http_enroll_request_with_group(policy_mgr.explicit_group());
+            let body = serde_json::to_vec(&req).unwrap_or_default();
+            match client
+                .post_bytes(
+                    &enroll_url,
+                    "application/json",
+                    body,
+                    Duration::from_secs(15),
+                )
+                .await
+            {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    match serde_json::from_slice::<HttpEnrollResponse>(&resp.body) {
+                        Ok(parsed) => {
+                            if !xdr_proto::is_canonical_non_nil_uuid(&parsed.agent_id) {
+                                eprintln!(
+                                    "xdr-ndr-sensor /v1/xdr/enroll returned non-canonical agent_id {:?}; retrying in 5s",
+                                    parsed.agent_id
+                                );
+                            } else {
+                                agent_id = parsed.agent_id.clone();
+                                cached_agent_id = Some(agent_id.clone());
+                                shared_agent_id.store(Arc::new(agent_id.clone()));
+                                if let Some(p) = parsed.poll_interval_secs {
+                                    poll_secs = p.clamp(1, keepalive_interval_secs.max(1));
+                                }
+                                apply_http_enroll_bootstrap(
+                                    &queue,
+                                    &trust,
+                                    &policy_mgr,
+                                    &health,
+                                    &parsed,
                                 )
                                 .await;
+                                break;
                             }
-                            Err(e) => eprintln!(
-                                "xdr-ndr-sensor warning: invalid command DSSE in /poll: {e}"
-                            ),
+                        }
+                        Err(e) => {
+                            eprintln!("xdr-ndr-sensor /v1/xdr/enroll JSON decode failed: {e}");
                         }
                     }
                 }
+                Ok(resp) if matches!(resp.status, 404 | 405) => {
+                    if let Some(cached) = cached_agent_id
+                        .as_deref()
+                        .filter(|id| xdr_proto::is_canonical_non_nil_uuid(id))
+                    {
+                        eprintln!(
+                            "xdr-ndr-sensor /v1/xdr/enroll returned HTTP {}; falling back to cached session agent_id {cached}",
+                            resp.status
+                        );
+                        agent_id = cached.to_string();
+                        enrolled_via_fallback = true;
+                        shared_agent_id.store(Arc::new(agent_id.clone()));
+                        break;
+                    }
+                    eprintln!(
+                        "xdr-ndr-sensor /v1/xdr/enroll returned HTTP {} and no valid cached session UUID is available",
+                        resp.status
+                    );
+                }
+                Ok(resp) => {
+                    eprintln!(
+                        "xdr-ndr-sensor /v1/xdr/enroll returned HTTP {}",
+                        resp.status
+                    );
+                }
+                Err(e) => {
+                    eprintln!("xdr-ndr-sensor /v1/xdr/enroll failed: {e}");
+                }
             }
-            Ok(resp) => {
-                eprintln!("xdr-ndr-sensor /v1/xdr/poll returned HTTP {}", resp.status);
-            }
-            Err(e) => {
-                eprintln!("xdr-ndr-sensor /v1/xdr/poll failed: {e}");
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = stop.changed() => {}
             }
         }
 
-        // Flush immediately completed receipts via /v1/xdr/receipts.
-        flush_http_receipts(&client, &receipts_url, &agent_id, &queue).await;
+        if agent_id.is_empty() || *stop.borrow() {
+            return;
+        }
 
-        // Wait until next poll interval while promptly flushing any background
-        // `FETCH_ARTIFACT` completions without blocking shutdown.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(poll_secs);
-        loop {
-            if *stop.borrow() {
+        let dispatcher = ControlDispatcher::new(
+            agent_id.clone(),
+            queue.clone(),
+            Arc::clone(&trust),
+            Arc::clone(&policy_mgr),
+            Arc::clone(&forensics),
+            Arc::clone(&health),
+        );
+
+        // 2. Poll + non-blocking command execution + two-phase receipts loop.
+        while !*stop.borrow() {
+            let poll_req = HttpPollRequest {
+                agent_id: agent_id.clone(),
+                config_version: 0,
+                policy_version: 0,
+                signer_key_epoch: health.signer_key_epoch(),
+                root_trust_version: health.root_trust_version(),
+                health: serde_json::to_value(health.snapshot()).ok(),
+                app_policy_version: 0,
+                network_policy_version: policy_mgr.applied_version(),
+            };
+            let body = serde_json::to_vec(&poll_req).unwrap_or_default();
+            let mut need_reenroll = false;
+            match client
+                .post_bytes(&poll_url, "application/json", body, Duration::from_secs(15))
+                .await
+            {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    consecutive_poll_404s = 0;
+                    if let Ok(parsed) = serde_json::from_slice::<HttpPollResponse>(&resp.body) {
+                        if let Some(next_s) = parsed.next_poll_secs {
+                            poll_secs = next_s.clamp(1, keepalive_interval_secs.max(1));
+                        }
+                        if let Some(rot_doc) = parsed.trust_rotation_dsse.as_ref() {
+                            match rot_doc.to_pb() {
+                                Ok(pb_env) => {
+                                    let _ = dispatcher
+                                        .handle_dsse_envelope(&pb_env, now_unix_secs())
+                                        .await;
+                                }
+                                Err(e) => eprintln!(
+                                    "xdr-ndr-sensor warning: invalid trust_rotation_dsse in /poll: {e}"
+                                ),
+                            }
+                        }
+                        if let Some(pol_doc) = parsed.network_policy_bundle_dsse.as_ref() {
+                            match pol_doc.to_pb() {
+                                Ok(pb_env) => {
+                                    let _ = dispatcher
+                                        .handle_dsse_envelope(&pb_env, now_unix_secs())
+                                        .await;
+                                }
+                                Err(e) => eprintln!(
+                                    "xdr-ndr-sensor warning: invalid network_policy_bundle_dsse in /poll: {e}"
+                                ),
+                            }
+                        }
+                        for cmd_doc in &parsed.commands {
+                            match cmd_doc.to_pb() {
+                                Ok(pb_env) => {
+                                    let _ = dispatch_envelope_non_blocking(
+                                        &dispatcher,
+                                        &pb_env,
+                                        now_unix_secs(),
+                                        &bg_slots,
+                                        &done_tx,
+                                    )
+                                    .await;
+                                }
+                                Err(e) => eprintln!(
+                                    "xdr-ndr-sensor warning: invalid command DSSE in /poll: {e}"
+                                ),
+                            }
+                        }
+                    }
+                }
+                Ok(resp) if resp.status == 404 => {
+                    consecutive_poll_404s = consecutive_poll_404s.saturating_add(1);
+                    eprintln!(
+                        "xdr-ndr-sensor /v1/xdr/poll returned HTTP 404; triggering re-enrollment via /v1/xdr/enroll"
+                    );
+                    need_reenroll = true;
+                }
+                Ok(resp) => {
+                    eprintln!("xdr-ndr-sensor /v1/xdr/poll returned HTTP {}", resp.status);
+                }
+                Err(e) => {
+                    eprintln!("xdr-ndr-sensor /v1/xdr/poll failed: {e}");
+                }
+            }
+
+            if need_reenroll {
+                // Immediately re-enroll on the first poll 404 after a live enrollment
+                // (e.g., xdr-master restart); throttle fallback-only or repeated
+                // consecutive 404s so a misconfigured URL cannot cause a tight loop.
+                if enrolled_via_fallback || consecutive_poll_404s > 1 {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(poll_secs);
+                    while !*stop.borrow() && tokio::time::Instant::now() < deadline {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => break,
+                            _ = stop.changed() => break,
+                            Some(_done) = done_rx.recv() => {
+                                flush_http_receipts(&client, &receipts_url, &agent_id, &queue).await;
+                            }
+                        }
+                    }
+                }
                 break;
             }
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => break,
-                _ = stop.changed() => break,
-                Some(_done) = done_rx.recv() => {
-                    flush_http_receipts(&client, &receipts_url, &agent_id, &queue).await;
+
+            // Flush immediately completed receipts via /v1/xdr/receipts.
+            flush_http_receipts(&client, &receipts_url, &agent_id, &queue).await;
+
+            // Wait until next poll interval while promptly flushing any background
+            // `FETCH_ARTIFACT` completions without blocking shutdown.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(poll_secs);
+            loop {
+                if *stop.borrow() {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = stop.changed() => break,
+                    Some(_done) = done_rx.recv() => {
+                        flush_http_receipts(&client, &receipts_url, &agent_id, &queue).await;
+                    }
                 }
             }
         }
@@ -1733,7 +1871,13 @@ fn collect_local_ips() -> Vec<String> {
 }
 
 pub fn build_register_request() -> RegisterRequest {
-    RegisterRequest {
+    build_register_request_with_group(None)
+}
+
+/// Builds a gRPC [`RegisterRequest`] for the network sensor, populating
+/// `labels["group"]` when an explicit `XDR_GROUP` is provided.
+pub fn build_register_request_with_group(group: Option<&str>) -> RegisterRequest {
+    let mut req = RegisterRequest {
         hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.to_string(),
         ip_addrs: collect_local_ips(),
@@ -1745,10 +1889,28 @@ pub fn build_register_request() -> RegisterRequest {
         runtime_version: env!("CARGO_PKG_VERSION").to_string(),
         app_name: String::new(),
         labels: Default::default(),
+    };
+    if let Some(g) = group
+        && !g.is_empty()
+    {
+        req.labels.insert("group".to_string(), g.to_string());
     }
+    req
 }
 
 pub fn build_http_enroll_request() -> HttpEnrollRequest {
+    build_http_enroll_request_with_group(None)
+}
+
+/// Builds an HTTPS-JSON [`HttpEnrollRequest`] for the network sensor, populating
+/// `labels["group"]` when an explicit `XDR_GROUP` is provided.
+pub fn build_http_enroll_request_with_group(group: Option<&str>) -> HttpEnrollRequest {
+    let mut labels = BTreeMap::new();
+    if let Some(g) = group
+        && !g.is_empty()
+    {
+        labels.insert("group".to_string(), g.to_string());
+    }
     HttpEnrollRequest {
         hostname: xdr_proto::resolve_effective_hostname(None),
         os: std::env::consts::OS.to_string(),
@@ -1760,12 +1922,16 @@ pub fn build_http_enroll_request() -> HttpEnrollRequest {
         runtime_kind: "ndr-sensor".to_string(),
         runtime_version: env!("CARGO_PKG_VERSION").to_string(),
         app_name: String::new(),
-        labels: BTreeMap::new(),
+        labels,
     }
 }
 
-/// Validates config for the active control mode (fail-closed on missing remote endpoints).
+/// Validates config for the active control mode (fail-closed on invalid `group`
+/// or missing remote endpoints).
 pub fn validate_control_config(cfg: &SensorConfig) -> Result<(), String> {
+    if let Some(ref g) = cfg.group {
+        parse_group_name(g)?;
+    }
     match cfg.control_mode {
         ControlMode::Static => Ok(()),
         ControlMode::Grpc | ControlMode::HttpsJson => {
@@ -1921,9 +2087,13 @@ mod tests {
             .collect()
     }
 
-    fn signed_policy_bundle(key: &SigningKey, policy: &NetSecPolicy) -> DsseEnvelope {
+    fn signed_scoped_policy_bundle(
+        key: &SigningKey,
+        scope: &str,
+        policy: &NetSecPolicy,
+    ) -> DsseEnvelope {
         let bundle = PolicyBundlePayload {
-            scope: "fleet".to_string(),
+            scope: scope.to_string(),
             policy_kind: POLICY_KIND_NETWORK.to_string(),
             policy_version: policy.policy_version,
             key_epoch: 1,
@@ -1934,6 +2104,10 @@ mod tests {
             serde_json::to_vec(&bundle).expect("serialize bundle"),
             key,
         )
+    }
+
+    fn signed_policy_bundle(key: &SigningKey, policy: &NetSecPolicy) -> DsseEnvelope {
+        signed_scoped_policy_bundle(key, "fleet", policy)
     }
 
     fn pinned_trust(key: &SigningKey) -> TrustState {
@@ -2138,5 +2312,242 @@ mod tests {
         assert_eq!(enroll.hostname, expected);
         assert_eq!(meta.hostname, expected);
         assert!(meta.extra_attributes.is_empty());
+    }
+
+    #[test]
+    fn register_and_http_enroll_requests_populate_explicit_group_and_omit_when_unset() {
+        let reg_none = build_register_request_with_group(None);
+        let enroll_none = build_http_enroll_request_with_group(None);
+        assert!(!reg_none.labels.contains_key("group"));
+        assert!(!enroll_none.labels.contains_key("group"));
+
+        let reg_some = build_register_request_with_group(Some("dmz-net"));
+        let enroll_some = build_http_enroll_request_with_group(Some("dmz-net"));
+        assert_eq!(
+            reg_some.labels.get("group").map(String::as_str),
+            Some("dmz-net")
+        );
+        assert_eq!(
+            enroll_some.labels.get("group").map(String::as_str),
+            Some("dmz-net")
+        );
+
+        // Operational group key MUST never leak into OTLP ResourceMeta.extra_attributes.
+        let meta = crate::delivery::build_resource_meta("agent-1", "direct");
+        assert!(
+            meta.extra_attributes
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("group"))
+        );
+    }
+
+    #[test]
+    fn invalid_group_fails_closed_in_policy_manager_and_validate_control_config() {
+        let (dir, path) = temp_policy_path("invalid-group");
+        for bad in [
+            "",
+            " ",
+            " dmz-net ",
+            "fleet",
+            "prod*",
+            "prod*\n",
+            "group:dmz",
+            "dmz\u{202E}net",
+        ] {
+            assert!(
+                PolicyManager::new_with_group(path.clone(), 0, Some(bad.to_string())).is_err(),
+                "PolicyManager must fail closed on invalid group {bad:?}"
+            );
+            let mut cfg = SensorConfig::for_data_dir(dir.clone());
+            cfg.group = Some(bad.to_string());
+            assert!(
+                validate_control_config(&cfg).is_err(),
+                "validate_control_config must fail closed on invalid group {bad:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn policy_manager_scoped_verification_enforces_group_agent_service_and_r1_high_04_cold_boot() {
+        let (dir, path) = temp_policy_path("scoped-verify");
+        let key = SigningKey::from_bytes(&[0x57u8; 32]);
+        let trust = pinned_trust(&key);
+        let health = SensorHealth::new();
+        let agent_id = uuid::Uuid::new_v4().to_string();
+
+        let mgr = PolicyManager::new_with_group(path.clone(), 0, Some("dmz-net".to_string()))
+            .expect("init scoped policy manager");
+        assert_eq!(mgr.explicit_group(), Some("dmz-net"));
+        assert_eq!(mgr.effective_group(), "dmz-net");
+
+        let policy_v = |v: u64| NetSecPolicy {
+            policy_version: v,
+            ..NetSecPolicy::default()
+        };
+
+        // 1. Matching group:<g> succeeds via apply_dsse_bundle and persists.
+        let env_group_ok = signed_scoped_policy_bundle(&key, "group:dmz-net", &policy_v(2));
+        assert_eq!(
+            mgr.apply_dsse_bundle(&trust, &agent_id, &env_group_ok, &health)
+                .expect("matching group:dmz-net must succeed"),
+            2
+        );
+
+        // 2. Cold boot with unregistered agent_id = None (effective "") AND Some("unregistered")
+        //    MUST accept persisted matching "group:dmz-net"!
+        for unregistered in [None, Some(""), Some("unregistered")] {
+            let boot_mgr =
+                PolicyManager::new_with_group(path.clone(), 0, Some("dmz-net".to_string()))
+                    .expect("init boot policy manager");
+            let boot_health = SensorHealth::new();
+            let alert = boot_mgr.restore_on_boot(
+                &trust,
+                unregistered,
+                ControlMode::Grpc,
+                None,
+                &boot_health,
+            );
+            assert!(
+                alert.is_none(),
+                "cold boot ({unregistered:?}) must accept persisted matching group:dmz-net"
+            );
+            assert_eq!(boot_mgr.applied_version(), 2);
+            assert!(!boot_health.policy_integrity_tampered());
+        }
+
+        // 3. Cold boot with mismatched group ("other" or default None -> "default") MUST reject!
+        for wrong_group in [Some("other".to_string()), None] {
+            let boot_mgr =
+                PolicyManager::new_with_group(path.clone(), 0, wrong_group.clone()).unwrap();
+            let boot_health = SensorHealth::new();
+            let alert =
+                boot_mgr.restore_on_boot(&trust, None, ControlMode::Grpc, None, &boot_health);
+            assert!(
+                alert.is_some(),
+                "cold boot with group={wrong_group:?} must reject group:dmz-net policy"
+            );
+            assert_eq!(boot_mgr.applied_version(), 0);
+            assert!(boot_health.policy_integrity_tampered());
+        }
+
+        // 4. Online apply_dsse_bundle rejects mismatched group:other, group:default,
+        //    ANY service:* scope, agent:fleet, unknown prefix, and other agent IDs.
+        let other_agent = uuid::Uuid::new_v4().to_string();
+        for bad_scope in [
+            "group:other",
+            "group:default",
+            "group:*",
+            "service:foo",
+            "service:crm/espocrm",
+            "agent:fleet",
+            "servce:foo",
+            other_agent.as_str(),
+            &format!("agent:{other_agent}"),
+        ] {
+            let env = signed_scoped_policy_bundle(&key, bad_scope, &policy_v(3));
+            assert!(
+                mgr.apply_dsse_bundle(&trust, &agent_id, &env, &health)
+                    .is_err(),
+                "network_policy apply_dsse_bundle must reject scope {bad_scope:?}"
+            );
+        }
+        assert_eq!(mgr.applied_version(), 2);
+
+        // 5. Matching bare <agent_id>, prefixed agent:<agent_id>, and fleet all succeed.
+        let env_bare_agent = signed_scoped_policy_bundle(&key, &agent_id, &policy_v(3));
+        assert_eq!(
+            mgr.apply_dsse_bundle(&trust, &agent_id, &env_bare_agent, &health)
+                .expect("bare <agent_id> must succeed"),
+            3
+        );
+        let env_prefixed_agent =
+            signed_scoped_policy_bundle(&key, &format!("agent:{agent_id}"), &policy_v(4));
+        assert_eq!(
+            mgr.apply_dsse_bundle(&trust, &agent_id, &env_prefixed_agent, &health)
+                .expect("agent:<agent_id> must succeed"),
+            4
+        );
+        let env_fleet = signed_scoped_policy_bundle(&key, "fleet", &policy_v(5));
+        assert_eq!(
+            mgr.apply_dsse_bundle(&trust, &agent_id, &env_fleet, &health)
+                .expect("fleet must succeed"),
+            5
+        );
+
+        // 6. R1-HIGH-04: Cold boot when unregistered (agent_id = None -> "") MUST reject
+        //    "agent:fleet", "service:foo", "group:other", and agent-scoped bundles,
+        //    while still accepting "fleet".
+        let write_dsse = |env: &DsseEnvelope| {
+            let doc_json = DsseDoc::from_pb(env).to_json_string().expect("doc json");
+            fs::write(&path, doc_json.as_bytes()).expect("write dsse");
+        };
+
+        for rejected_on_cold_boot in [
+            "agent:fleet",
+            "service:foo",
+            "group:other",
+            agent_id.as_str(),
+            &format!("agent:{agent_id}"),
+        ] {
+            write_dsse(&signed_scoped_policy_bundle(
+                &key,
+                rejected_on_cold_boot,
+                &policy_v(6),
+            ));
+            let boot_mgr =
+                PolicyManager::new_with_group(path.clone(), 0, Some("dmz-net".to_string()))
+                    .unwrap();
+            let boot_health = SensorHealth::new();
+            let alert =
+                boot_mgr.restore_on_boot(&trust, None, ControlMode::Grpc, None, &boot_health);
+            assert!(
+                alert.is_some(),
+                "unregistered cold boot (agent_id=\"\") must reject scope {rejected_on_cold_boot:?}"
+            );
+            assert_eq!(boot_mgr.applied_version(), 0);
+            assert!(boot_health.policy_integrity_tampered());
+        }
+
+        // Unregistered cold boot MUST still accept "fleet".
+        write_dsse(&signed_scoped_policy_bundle(&key, "fleet", &policy_v(7)));
+        let boot_mgr_fleet =
+            PolicyManager::new_with_group(path.clone(), 0, Some("dmz-net".to_string())).unwrap();
+        let boot_health_fleet = SensorHealth::new();
+        assert!(
+            boot_mgr_fleet
+                .restore_on_boot(&trust, None, ControlMode::Grpc, None, &boot_health_fleet)
+                .is_none(),
+            "unregistered cold boot must accept scope \"fleet\""
+        );
+        assert_eq!(boot_mgr_fleet.applied_version(), 7);
+
+        // Default group (None -> "default") accepts "group:default" and rejects "group:dmz-net".
+        let default_mgr = PolicyManager::new(path.clone(), 0).unwrap();
+        assert_eq!(default_mgr.explicit_group(), None);
+        assert_eq!(default_mgr.effective_group(), "default");
+        assert_eq!(
+            default_mgr
+                .apply_dsse_bundle(
+                    &trust,
+                    "",
+                    &signed_scoped_policy_bundle(&key, "group:default", &policy_v(8)),
+                    &SensorHealth::new(),
+                )
+                .expect("default group must accept group:default"),
+            8
+        );
+        assert!(
+            default_mgr
+                .apply_dsse_bundle(
+                    &trust,
+                    &agent_id,
+                    &signed_scoped_policy_bundle(&key, "group:dmz-net", &policy_v(9)),
+                    &SensorHealth::new(),
+                )
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

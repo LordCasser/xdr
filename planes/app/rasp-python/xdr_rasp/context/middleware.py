@@ -20,12 +20,12 @@ from xdr_rasp.bridge.native import (
     resolve_agent,
 )
 from xdr_rasp.context.scope import (
-    MAX_HEADERS,
     RequestContext,
     RequestScope,
     extract_json_params,
     extract_query_params,
     parse_traceparent,
+    retain_request_headers,
 )
 
 DEFAULT_MAX_BODY_BYTES = 256 * 1024
@@ -105,6 +105,16 @@ class _ChainedBinaryStream:
             yield line
 
 
+def _normalize_peer_ip(raw: str) -> str:
+    """Normalizes a raw socket peer address, unwrapping IPv4-mapped `::ffff:a.b.c.d`."""
+    trimmed = raw.strip()
+    if trimmed.lower().startswith("::ffff:"):
+        rest = trimmed[7:]
+        if "." in rest and ":" not in rest:
+            return rest
+    return trimmed
+
+
 def _build_wsgi_context(
     environ: dict[str, Any],
     max_body_bytes: int,
@@ -115,9 +125,8 @@ def _build_wsgi_context(
     route = f"{script_name}{path}" if script_name else path
     query = str(environ.get("QUERY_STRING", ""))
 
-    headers: list[tuple[str, str]] = []
+    raw_headers: list[tuple[str, str]] = []
     traceparent = ""
-    forwarded_for = ""
     request_id = ""
     user_id = ""
 
@@ -126,26 +135,20 @@ def _build_wsgi_context(
             continue
         if key.startswith("HTTP_"):
             name = key[5:].replace("_", "-").lower()
-            if len(headers) < MAX_HEADERS:
-                headers.append((name, raw_val))
+            raw_headers.append((name, raw_val))
             if name == "traceparent":
                 traceparent = raw_val
-            elif name == "x-forwarded-for":
-                forwarded_for = raw_val
             elif name == "x-request-id":
                 request_id = raw_val
             elif name == "x-user-id":
                 user_id = raw_val
 
     content_type = str(environ.get("CONTENT_TYPE", ""))
-    if content_type and len(headers) < MAX_HEADERS:
-        headers.append(("content-type", content_type))
+    if content_type:
+        raw_headers.append(("content-type", content_type))
 
-    client_ip = ""
-    if forwarded_for:
-        client_ip = forwarded_for.split(",", 1)[0].strip()
-    if not client_ip:
-        client_ip = str(environ.get("REMOTE_ADDR", "")).strip()
+    headers = retain_request_headers(raw_headers)
+    peer_ip = _normalize_peer_ip(str(environ.get("REMOTE_ADDR", "")))
 
     trace_id, span_id = parse_traceparent(traceparent)
     if not request_id:
@@ -155,7 +158,8 @@ def _build_wsgi_context(
         request_id=request_id,
         trace_id=trace_id,
         span_id=span_id,
-        client_ip=client_ip,
+        client_ip=peer_ip,
+        peer_ip=peer_ip,
         method=method,
         path=path,
         route=route,
@@ -465,9 +469,8 @@ class ASGIRaspMiddleware:
         else:
             query = str(raw_qs)
 
-        headers: list[tuple[str, str]] = []
+        raw_headers: list[tuple[str, str]] = []
         traceparent = ""
-        forwarded_for = ""
         request_id = ""
         user_id = ""
         content_type = ""
@@ -483,12 +486,9 @@ class ASGIRaspMiddleware:
                 if isinstance(raw_val, (bytes, bytearray))
                 else str(raw_val)
             )
-            if len(headers) < MAX_HEADERS:
-                headers.append((name, val))
+            raw_headers.append((name, val))
             if name == "traceparent":
                 traceparent = val
-            elif name == "x-forwarded-for":
-                forwarded_for = val
             elif name == "x-request-id":
                 request_id = val
             elif name == "x-user-id":
@@ -496,13 +496,12 @@ class ASGIRaspMiddleware:
             elif name == "content-type":
                 content_type = val
 
-        client_ip = ""
-        if forwarded_for:
-            client_ip = forwarded_for.split(",", 1)[0].strip()
-        if not client_ip:
-            client = scope.get("client")
-            if isinstance(client, (tuple, list)) and client:
-                client_ip = str(client[0])
+        headers = retain_request_headers(raw_headers)
+
+        peer_ip = ""
+        client = scope.get("client")
+        if isinstance(client, (tuple, list)) and client:
+            peer_ip = _normalize_peer_ip(str(client[0]))
 
         trace_id, span_id = parse_traceparent(traceparent)
         if not request_id:
@@ -512,7 +511,8 @@ class ASGIRaspMiddleware:
             request_id=request_id,
             trace_id=trace_id,
             span_id=span_id,
-            client_ip=client_ip,
+            client_ip=peer_ip,
+            peer_ip=peer_ip,
             method=method,
             path=path,
             route=route,

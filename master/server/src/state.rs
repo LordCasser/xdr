@@ -2,7 +2,7 @@
 //! TemporalEngine, FilterPipeline, CascadeManager, ActiveBackChecker, ArtifactStore,
 //! NorthboundExporter, 80%/20% atomic ingestion queue, watchdog loop, and upstream sub-Master loop.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,8 +23,8 @@ use xdr_proto::pb::agent_service_client::AgentServiceClient;
 use xdr_proto::pb::otel::collector::logs::v1::logs_service_client::LogsServiceClient;
 use xdr_proto::topology::{DataSinkKind, normalize_otlp_http_url};
 use xdr_proto::trust::{
-    POLICY_KIND_AGENT_CONFIG, POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK,
-    TrustRotationSummary,
+    POLICY_KIND_AGENT_CONFIG, POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK, PolicyScope,
+    TrustRotationSummary, parse_policy_scope,
 };
 
 use crate::cascade::{
@@ -42,7 +42,8 @@ use crate::filter_pipeline::{FilterContext, FilterPipeline, ScopedSuppressionRul
 use crate::fleet::{FleetRegistry, ParsedHealthUpdate, ProbeRecord, RegistrationInput};
 use crate::northbound::{NorthboundExporter, NorthboundMetricsSnapshot};
 use crate::rollout::{
-    DispatchedCommand, RolloutManager, RolloutRecord, RolloutSubmission, layer_matches_policy_kind,
+    DispatchedCommand, PolicyScopeClearError, PolicyScopeClearResult, RolloutManager,
+    RolloutRecord, RolloutSubmission, layer_matches_policy_kind,
 };
 use crate::temporal::TemporalEngine;
 
@@ -51,10 +52,22 @@ use crate::temporal::TemporalEngine;
 pub const PAYLOAD_TYPE_MASTER_RING_DISPATCH: &str =
     "application/vnd.xdr.master-ring-dispatch.v1+json";
 
+/// Internal parent-to-sub-Master transport wrapper for cascading persisted policy scope clears.
+pub const PAYLOAD_TYPE_MASTER_SCOPE_CLEAR: &str = "application/vnd.xdr.master-scope-clear.v1+json";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct MasterRingDispatchPayload {
     target_agent_ids: Vec<String>,
     policy_bundle_dsse: DsseDoc,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MasterScopeClearPayload {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared_max_version: Option<u64>,
 }
 
 /// Standardized authorization / validation error mapped identically to gRPC `Status` and HTTP status.
@@ -470,6 +483,53 @@ impl MasterState {
             let _ = rollout.requeue_workload_isolation_on_reconnect(&record.agent_id, now_unix);
         }
 
+        // R1-HIGH-03 / R2A-CRIT-01 / R2A-HIGH-03: Catch up reconnecting sub-Masters by replaying
+        // persisted monotonic scope-clear tombstones BEFORE active persisted bundles (omitting
+        // any agent_bundles superseded by a strictly higher persisted baseline).
+        // Strictly adheres to global lock order `fleet -> cascade -> rollout`.
+        if record.is_sub_master() {
+            {
+                let fleet = self.fleet.lock().unwrap();
+                let cas = self.cascade.lock().unwrap();
+                let mut rollout = self.rollout.lock().unwrap();
+                let descendant_ids: BTreeSet<String> = cas
+                    .all_routes()
+                    .filter(|r| r.via_child_master_id == record.agent_id)
+                    .map(|r| r.agent_id.clone())
+                    .collect();
+                for (scope_str, kind, cleared_ver) in rollout.persisted_cleared_scope_tombstones() {
+                    let owned_by_other_branch = parse_policy_scope(&scope_str, Some(&kind))
+                        .ok()
+                        .and_then(|s| match s {
+                            PolicyScope::Agent(id) => cas
+                                .get_route(&id)
+                                .map(|r| r.via_child_master_id != record.agent_id),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    if owned_by_other_branch {
+                        continue;
+                    }
+                    if let Some(clear_doc) =
+                        build_scope_clear_doc(scope_str, Some(kind), Some(cleared_ver))
+                    {
+                        rollout.enqueue_envelope_dedup(&record.agent_id, clear_doc);
+                    }
+                }
+                let (raw_docs, wrapped_agent_docs) =
+                    rollout.persisted_bundles_for_submaster_catchup(&descendant_ids, &fleet, &cas);
+                for doc in raw_docs {
+                    rollout.enqueue_envelope_dedup(&record.agent_id, doc);
+                }
+                for (aid, doc) in wrapped_agent_docs {
+                    if let Some(wrapped) = build_ring_dispatch_doc(vec![aid], doc) {
+                        rollout.enqueue_envelope_dedup(&record.agent_id, wrapped);
+                    }
+                }
+            }
+            self.push_live_if_connected(&record.agent_id);
+        }
+
         let bundle = self.build_delivery_bundle(&record.agent_id, false);
         Ok(bundle)
     }
@@ -541,11 +601,17 @@ impl MasterState {
         };
 
         let mut immediate_alerts: Vec<WatchdogAlert> = Vec::new();
+        let mut newly_added_descendants: BTreeSet<String> = BTreeSet::new();
         {
             if let Some((hop_path, nodes)) = parsed_subtree {
                 // Global lock order: fleet FIRST, THEN cascade! (Zero AB-BA deadlock!)
                 let mut fleet = self.fleet.lock().unwrap();
                 let mut cas = self.cascade.lock().unwrap();
+                let previously_known: BTreeSet<String> = nodes
+                    .iter()
+                    .filter(|n| cas.get_route(&n.agent_id).is_some())
+                    .map(|n| n.agent_id.clone())
+                    .collect();
                 match cas.update_subtree_report_tracked(
                     agent_id,
                     peer.cert_fp.as_deref(),
@@ -559,6 +625,15 @@ impl MasterState {
                         if routes_changed {
                             subtree_dirty = true;
                         }
+                        for n in &nodes {
+                            if !previously_known.contains(&n.agent_id)
+                                && cas
+                                    .get_route(&n.agent_id)
+                                    .is_some_and(|r| r.via_child_master_id == agent_id)
+                            {
+                                newly_added_descendants.insert(n.agent_id.clone());
+                            }
+                        }
                     }
                     Err(e) => return Err(ControlError::InvalidArgument(e)),
                 }
@@ -567,6 +642,45 @@ impl MasterState {
                     .lock()
                     .unwrap()
                     .record_healthy_keepalive(agent_id, now_ms);
+            }
+        }
+
+        // Sync persisted single-agent bundles for any newly learned descendants to this sub-Master.
+        // Strictly adheres to global lock order `fleet -> cascade -> rollout`.
+        if !newly_added_descendants.is_empty() {
+            let mut enqueued_any = false;
+            {
+                let fleet = self.fleet.lock().unwrap();
+                let cas = self.cascade.lock().unwrap();
+                let mut rollout = self.rollout.lock().unwrap();
+                let (raw_docs, wrapped_agent_docs) = rollout
+                    .persisted_bundles_for_submaster_catchup(
+                        &newly_added_descendants,
+                        &fleet,
+                        &cas,
+                    );
+                // Only enqueue Agent-scoped docs for newly added descendants (global/service/group
+                // were already synced on Register or completion broadcast).
+                for doc in raw_docs {
+                    if let Some(p) = crate::rollout::extract_bundle_payload(&doc)
+                        && matches!(
+                            parse_policy_scope(&p.scope, Some(&p.policy_kind)),
+                            Ok(PolicyScope::Agent(_))
+                        )
+                    {
+                        rollout.enqueue_envelope_dedup(agent_id, doc);
+                        enqueued_any = true;
+                    }
+                }
+                for (aid, doc) in wrapped_agent_docs {
+                    if let Some(wrapped) = build_ring_dispatch_doc(vec![aid], doc) {
+                        rollout.enqueue_envelope_dedup(agent_id, wrapped);
+                        enqueued_any = true;
+                    }
+                }
+            }
+            if enqueued_any {
+                self.push_live_if_connected(agent_id);
             }
         }
 
@@ -580,19 +694,8 @@ impl MasterState {
         }
 
         // Evaluate staged rollouts against fresh health snapshot & SubtreeRouteTable (`fleet -> cascade -> rollout`)
-        // and immediately push affected Halted rollbacks or next-ring promotions over live gRPC streams!
-        let deliveries = {
-            let fleet = self.fleet.lock().unwrap();
-            let cas = self.cascade.lock().unwrap();
-            let mut rollout = self.rollout.lock().unwrap();
-            rollout
-                .evaluate_rollouts(&fleet, &cas, now_ms)
-                .map(|r| r.deliveries)
-                .unwrap_or_default()
-        };
-        if !deliveries.is_empty() {
-            self.dispatch_policy_deliveries(&deliveries);
-        }
+        // and immediately push affected Halted rollbacks, ring promotions, or completed scope broadcasts!
+        self.evaluate_rollouts_tick(now_ms);
 
         Ok(self.build_delivery_bundle(agent_id, drain_commands))
     }
@@ -674,6 +777,14 @@ impl MasterState {
     }
 
     fn build_delivery_bundle(&self, agent_id: &str, drain_commands: bool) -> ControlDeliveryBundle {
+        // Read probe metadata from fleet and drop fleet lock IMMEDIATELY before locking rollout!
+        let probe_meta = self
+            .fleet
+            .lock()
+            .unwrap()
+            .get(agent_id)
+            .map(|p| (p.probe_layer_enum(), p.app_name.clone(), p.group.clone()));
+
         let mut rollout = self.rollout.lock().unwrap();
         let commands = if drain_commands {
             rollout.drain_envelopes(agent_id)
@@ -681,16 +792,194 @@ impl MasterState {
             Vec::new()
         };
         let workload_isolated = rollout.is_workload_isolated(agent_id, unix_now_secs());
+        let (
+            config_bundle_dsse,
+            policy_bundle_dsse,
+            app_policy_bundle_dsse,
+            network_policy_bundle_dsse,
+        ) = if let Some((layer, app_name, group)) = probe_meta {
+            (
+                rollout.desired_bundle_for_probe(
+                    agent_id,
+                    layer,
+                    &app_name,
+                    &group,
+                    POLICY_KIND_AGENT_CONFIG,
+                ),
+                rollout.desired_bundle_for_probe(
+                    agent_id,
+                    layer,
+                    &app_name,
+                    &group,
+                    POLICY_KIND_LSM,
+                ),
+                rollout.desired_bundle_for_probe(
+                    agent_id,
+                    layer,
+                    &app_name,
+                    &group,
+                    POLICY_KIND_APP,
+                ),
+                rollout.desired_bundle_for_probe(
+                    agent_id,
+                    layer,
+                    &app_name,
+                    &group,
+                    POLICY_KIND_NETWORK,
+                ),
+            )
+        } else {
+            // R1-LOW-01: fail-closed when probe metadata is missing from FleetRegistry.
+            (None, None, None, None)
+        };
         ControlDeliveryBundle {
             agent_id: agent_id.to_string(),
             commands,
             trust_rotation_dsse: rollout.latest_trust_rotation(),
-            config_bundle_dsse: rollout.desired_bundle_for(agent_id, POLICY_KIND_AGENT_CONFIG),
-            policy_bundle_dsse: rollout.desired_bundle_for(agent_id, POLICY_KIND_LSM),
-            app_policy_bundle_dsse: rollout.desired_bundle_for(agent_id, POLICY_KIND_APP),
-            network_policy_bundle_dsse: rollout.desired_bundle_for(agent_id, POLICY_KIND_NETWORK),
+            config_bundle_dsse,
+            policy_bundle_dsse,
+            app_policy_bundle_dsse,
+            network_policy_bundle_dsse,
             workload_isolated,
         }
+    }
+
+    /// Evaluates active rollouts under global lock order `fleet -> cascade -> rollout`, then
+    /// dispatches ring/rollback deliveries and broadcasts completed scoped bundles to sub-Masters.
+    pub fn evaluate_rollouts_tick(&self, now_ms: u64) {
+        let report = {
+            let fleet = self.fleet.lock().unwrap();
+            let cas = self.cascade.lock().unwrap();
+            let mut rollout = self.rollout.lock().unwrap();
+            rollout
+                .evaluate_rollouts(&fleet, &cas, now_ms)
+                .unwrap_or_default()
+        };
+        if !report.deliveries.is_empty() {
+            self.dispatch_policy_deliveries(&report.deliveries);
+        }
+        if !report.completed_scope_broadcasts.is_empty()
+            || !report.completed_submaster_syncs.is_empty()
+        {
+            self.broadcast_completed_scopes(
+                &report.completed_scope_broadcasts,
+                &report.completed_submaster_syncs,
+            );
+        }
+    }
+
+    fn broadcast_completed_scopes(
+        &self,
+        broadcasts: &[DsseDoc],
+        targeted_syncs: &[(String, DsseDoc)],
+    ) {
+        let sub_masters: Vec<String> = if broadcasts.is_empty() {
+            Vec::new()
+        } else {
+            self.fleet
+                .lock()
+                .unwrap()
+                .all_probes()
+                .into_iter()
+                .filter(|p| p.is_sub_master())
+                .map(|p| p.agent_id)
+                .collect()
+        };
+        let mut to_push: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut rollout = self.rollout.lock().unwrap();
+            for sm_id in &sub_masters {
+                for doc in broadcasts {
+                    rollout.enqueue_envelope(sm_id, doc.clone());
+                }
+                to_push.insert(sm_id.clone());
+            }
+            for (sm_id, doc) in targeted_syncs {
+                rollout.enqueue_envelope(sm_id, doc.clone());
+                to_push.insert(sm_id.clone());
+            }
+        }
+        for sm_id in to_push {
+            self.push_live_if_connected(&sm_id);
+        }
+    }
+
+    /// Clears a non-fleet persisted policy scope locally and propagates versioned
+    /// `PAYLOAD_TYPE_MASTER_SCOPE_CLEAR` downward to all direct sub-Masters (`R1-CRIT-02`, `R2A-HIGH-03`).
+    pub fn clear_policy_scope(
+        &self,
+        raw_scope: &str,
+        policy_kind: Option<&str>,
+    ) -> Result<PolicyScopeClearResult, PolicyScopeClearError> {
+        self.clear_policy_scope_inner(raw_scope, policy_kind, None)
+    }
+
+    fn clear_policy_scope_inner(
+        &self,
+        raw_scope: &str,
+        policy_kind: Option<&str>,
+        max_version: Option<u64>,
+    ) -> Result<PolicyScopeClearResult, PolicyScopeClearError> {
+        let (res, propagate_docs) = {
+            let mut rollout = self.rollout.lock().unwrap();
+            let (res, recorded_tombstones) =
+                rollout.clear_policy_scope_with_max_version(raw_scope, policy_kind, max_version)?;
+            let mut docs = Vec::new();
+            if !recorded_tombstones.is_empty() {
+                for (kind, ver) in recorded_tombstones {
+                    if let Some(doc) =
+                        build_scope_clear_doc(res.scope.clone(), Some(kind), Some(ver))
+                    {
+                        docs.push(doc);
+                    }
+                }
+            } else {
+                let existing_tombstones =
+                    rollout.cleared_scope_tombstones_for(&res.scope, policy_kind);
+                if !existing_tombstones.is_empty() {
+                    for (kind, ver) in existing_tombstones {
+                        if let Some(doc) =
+                            build_scope_clear_doc(res.scope.clone(), Some(kind), Some(ver))
+                        {
+                            docs.push(doc);
+                        }
+                    }
+                } else if let Some(doc) = build_scope_clear_doc(
+                    res.scope.clone(),
+                    policy_kind.map(ToString::to_string),
+                    max_version.or(res.cleared_version),
+                ) {
+                    docs.push(doc);
+                }
+            }
+            (res, docs)
+        };
+
+        if !propagate_docs.is_empty() {
+            let sub_masters: Vec<String> = self
+                .fleet
+                .lock()
+                .unwrap()
+                .all_probes()
+                .into_iter()
+                .filter(|p| p.is_sub_master())
+                .map(|p| p.agent_id)
+                .collect();
+            if !sub_masters.is_empty() {
+                {
+                    let mut rollout = self.rollout.lock().unwrap();
+                    for sm_id in &sub_masters {
+                        for doc in &propagate_docs {
+                            rollout.enqueue_envelope_dedup(sm_id, doc.clone());
+                        }
+                    }
+                }
+                for sm_id in &sub_masters {
+                    self.push_live_if_connected(sm_id);
+                }
+            }
+        }
+        Ok(res)
     }
 
     /// Registers a live gRPC `Commands` stream sender for `child_id` with a monotonic `stream_id`,
@@ -1163,18 +1452,7 @@ impl MasterState {
 
         // Re-evaluate rollouts (e.g., shifting to PausedAwaitingQuorum when probes are BehindBrokenMaster!)
         // Strictly adheres to global lock order: fleet -> cascade -> rollout!
-        let rollout_deliveries = {
-            let fleet = self.fleet.lock().unwrap();
-            let cas = self.cascade.lock().unwrap();
-            let mut rollout = self.rollout.lock().unwrap();
-            rollout
-                .evaluate_rollouts(&fleet, &cas, now_ms)
-                .map(|r| r.deliveries)
-                .unwrap_or_default()
-        };
-        if !rollout_deliveries.is_empty() {
-            self.dispatch_policy_deliveries(&rollout_deliveries);
-        }
+        self.evaluate_rollouts_tick(now_ms);
 
         // Flush expired unpromoted Low noise into compact 5020 rollups
         let rollups = {
@@ -1712,7 +1990,11 @@ impl MasterState {
                     Ok(p) => p,
                     Err(_) => return,
                 };
-                let mut direct_targets = Vec::new();
+                let Ok(scope) = parse_policy_scope(&payload.scope, Some(&payload.policy_kind))
+                else {
+                    return;
+                };
+                let mut direct_targets: Vec<(String, pb::ProbeLayer, String, String)> = Vec::new();
                 let mut child_submaster_targets: HashMap<String, Vec<String>> = HashMap::new();
                 {
                     let fleet = self.fleet.lock().unwrap();
@@ -1722,14 +2004,25 @@ impl MasterState {
                             continue;
                         };
                         if hop == target_id {
-                            if fleet.get(&target_id).is_some_and(|p| {
-                                !p.is_sub_master()
-                                    && layer_matches_policy_kind(
-                                        p.probe_layer_enum(),
-                                        &payload.policy_kind,
-                                    )
-                            }) {
-                                direct_targets.push(target_id);
+                            if let Some(p) = fleet.get(&target_id)
+                                && !p.is_sub_master()
+                                && layer_matches_policy_kind(
+                                    p.probe_layer_enum(),
+                                    &payload.policy_kind,
+                                )
+                                && match &scope {
+                                    PolicyScope::Fleet => true,
+                                    PolicyScope::Agent(id) => p.agent_id == *id,
+                                    PolicyScope::Service(svc) => p.app_name == *svc,
+                                    PolicyScope::Group(grp) => p.group == *grp,
+                                }
+                            {
+                                direct_targets.push((
+                                    target_id,
+                                    p.probe_layer_enum(),
+                                    p.app_name.clone(),
+                                    p.group.clone(),
+                                ));
                             }
                         } else {
                             let list = child_submaster_targets.entry(hop).or_default();
@@ -1742,14 +2035,23 @@ impl MasterState {
                 let mut to_push: Vec<String> = Vec::new();
                 {
                     let mut rollout = self.rollout.lock().unwrap();
-                    for target_id in &direct_targets {
-                        rollout.set_agent_policy_override(
+                    for (target_id, layer, app_name, group) in &direct_targets {
+                        // R2A-CRIT-01: refuse to overwrite/push stale ring dispatch over a strictly
+                        // higher-version desired policy (e.g. emergency Fleet v5), while allowing
+                        // forward-monotonic rollbacks (rb_ver > target_ver).
+                        if rollout.set_agent_policy_override_if_not_superseded(
                             target_id,
+                            *layer,
+                            app_name,
+                            group,
                             &payload.policy_kind,
+                            payload.policy_version,
                             dispatch.policy_bundle_dsse.clone(),
-                        );
-                        rollout.enqueue_envelope(target_id, dispatch.policy_bundle_dsse.clone());
-                        to_push.push(target_id.clone());
+                        ) {
+                            rollout
+                                .enqueue_envelope(target_id, dispatch.policy_bundle_dsse.clone());
+                            to_push.push(target_id.clone());
+                        }
                     }
                     for (hop, targets) in child_submaster_targets {
                         if let Some(wrapped) =
@@ -1764,8 +2066,24 @@ impl MasterState {
                     self.push_live_if_connected(&hop);
                 }
             }
+            PAYLOAD_TYPE_MASTER_SCOPE_CLEAR => {
+                let Ok(clear_req) = serde_json::from_slice::<MasterScopeClearPayload>(&env.payload)
+                else {
+                    return;
+                };
+                if let Err(err) = self.clear_policy_scope_inner(
+                    &clear_req.scope,
+                    clear_req.policy_kind.as_deref(),
+                    clear_req.cleared_max_version,
+                ) {
+                    eprintln!(
+                        "xdr-master ({}) ignored parent scope clear ({:?}): {err:?}",
+                        self.config.master_node_id, clear_req.scope
+                    );
+                }
+            }
             PAYLOAD_TYPE_POLICY_BUNDLE => {
-                // ALWAYS run full Zero-Key DSSE + Tier 1 compiler pre-flight BEFORE forwarding!
+                // ALWAYS run full Zero-Key DSSE + Tier 1 compiler + PolicyScope pre-flight BEFORE persisting/forwarding!
                 let payload = match self
                     .rollout
                     .lock()
@@ -1775,60 +2093,150 @@ impl MasterState {
                     Ok(p) => p,
                     Err(_) => return,
                 };
-                if payload.scope != "fleet" {
-                    // Single-agent scoped bundle: route ONLY to the exact targeted agent's next_hop!
-                    let next_hop = {
-                        let fleet = self.fleet.lock().unwrap();
-                        let cas = self.cascade.lock().unwrap();
-                        cas.resolve_next_hop(&payload.scope, &fleet)
-                    };
-                    if let Some(hop) = next_hop {
-                        {
-                            let mut rollout = self.rollout.lock().unwrap();
-                            if hop == payload.scope {
-                                rollout.set_agent_policy_override(
-                                    &payload.scope,
-                                    &payload.policy_kind,
-                                    doc.clone(),
-                                );
-                            }
-                            rollout.enqueue_envelope(&hop, doc);
-                        }
-                        self.push_live_if_connected(&hop);
-                    }
+                let Ok(scope) = parse_policy_scope(&payload.scope, Some(&payload.policy_kind))
+                else {
                     return;
-                }
-                // Fleet-scoped bundle: forward byte-for-byte ONLY to matching-layer children & sub-Masters
-                let eligible_children: Vec<(String, bool)> = self
-                    .fleet
-                    .lock()
-                    .unwrap()
-                    .all_probes()
-                    .into_iter()
-                    .filter(|p| {
-                        p.is_sub_master()
-                            || layer_matches_policy_kind(p.probe_layer_enum(), &payload.policy_kind)
-                    })
-                    .map(|p| {
-                        let is_sm = p.is_sub_master();
-                        (p.agent_id, is_sm)
-                    })
-                    .collect();
+                };
+
+                // Persist monotonically into this sub-Master's scoped store & clear superseded overrides (R1-CRIT-02, R1-HIGH-03, R2A-HIGH-03).
                 {
                     let mut rollout = self.rollout.lock().unwrap();
-                    for (child, is_sm) in &eligible_children {
-                        if !*is_sm {
-                            rollout.set_agent_policy_override(
-                                child,
-                                &payload.policy_kind,
-                                doc.clone(),
-                            );
-                        }
-                        rollout.enqueue_envelope(child, doc.clone());
+                    if rollout.is_superseded_by_cleared_tombstone(
+                        &scope,
+                        &payload.policy_kind,
+                        payload.policy_version,
+                    ) {
+                        return;
+                    }
+                    if let Err(err) = rollout.record_cascaded_policy_bundle(
+                        &scope,
+                        &payload.policy_kind,
+                        payload.policy_version,
+                        doc.clone(),
+                    ) {
+                        eprintln!(
+                            "xdr-master ({}) failed persisting cascaded policy bundle ({}): {err}",
+                            self.config.master_node_id, scope
+                        );
+                        return;
                     }
                 }
-                for (child, _) in &eligible_children {
-                    self.push_live_if_connected(child);
+
+                match &scope {
+                    PolicyScope::Agent(id) => {
+                        // Single-agent scoped bundle (bare or "agent:<id>"): route ONLY to exact target's next_hop!
+                        let next_hop = {
+                            let fleet = self.fleet.lock().unwrap();
+                            let cas = self.cascade.lock().unwrap();
+                            cas.resolve_next_hop(id, &fleet).filter(|hop| {
+                                if hop == id {
+                                    fleet.get(id).is_some_and(|p| {
+                                        !p.is_sub_master()
+                                            && layer_matches_policy_kind(
+                                                p.probe_layer_enum(),
+                                                &payload.policy_kind,
+                                            )
+                                    })
+                                } else {
+                                    true
+                                }
+                            })
+                        };
+                        if let Some(hop) = next_hop {
+                            self.rollout.lock().unwrap().enqueue_envelope(&hop, doc);
+                            self.push_live_if_connected(&hop);
+                        }
+                    }
+                    PolicyScope::Service(svc) => {
+                        let (direct_leaves, sub_masters): (Vec<String>, Vec<String>) = {
+                            let fleet = self.fleet.lock().unwrap();
+                            let mut leaves = Vec::new();
+                            let mut sms = Vec::new();
+                            for p in fleet.all_probes() {
+                                if p.is_sub_master() {
+                                    sms.push(p.agent_id);
+                                } else if p.probe_layer_enum() == pb::ProbeLayer::Application
+                                    && p.app_name == *svc
+                                {
+                                    leaves.push(p.agent_id);
+                                }
+                            }
+                            (leaves, sms)
+                        };
+                        {
+                            let mut rollout = self.rollout.lock().unwrap();
+                            rollout.clear_superseded_overrides_for_agents(
+                                &direct_leaves,
+                                &payload.policy_kind,
+                                payload.policy_version,
+                            );
+                            for target in direct_leaves.iter().chain(sub_masters.iter()) {
+                                rollout.enqueue_envelope(target, doc.clone());
+                            }
+                        }
+                        for target in direct_leaves.iter().chain(sub_masters.iter()) {
+                            self.push_live_if_connected(target);
+                        }
+                    }
+                    PolicyScope::Group(grp) => {
+                        let (direct_leaves, sub_masters): (Vec<String>, Vec<String>) = {
+                            let fleet = self.fleet.lock().unwrap();
+                            let mut leaves = Vec::new();
+                            let mut sms = Vec::new();
+                            for p in fleet.all_probes() {
+                                if p.is_sub_master() {
+                                    sms.push(p.agent_id);
+                                } else if layer_matches_policy_kind(
+                                    p.probe_layer_enum(),
+                                    &payload.policy_kind,
+                                ) && p.group == *grp
+                                {
+                                    leaves.push(p.agent_id);
+                                }
+                            }
+                            (leaves, sms)
+                        };
+                        {
+                            let mut rollout = self.rollout.lock().unwrap();
+                            rollout.clear_superseded_overrides_for_agents(
+                                &direct_leaves,
+                                &payload.policy_kind,
+                                payload.policy_version,
+                            );
+                            for target in direct_leaves.iter().chain(sub_masters.iter()) {
+                                rollout.enqueue_envelope(target, doc.clone());
+                            }
+                        }
+                        for target in direct_leaves.iter().chain(sub_masters.iter()) {
+                            self.push_live_if_connected(target);
+                        }
+                    }
+                    PolicyScope::Fleet => {
+                        let eligible_children: Vec<String> = self
+                            .fleet
+                            .lock()
+                            .unwrap()
+                            .all_probes()
+                            .into_iter()
+                            .filter(|p| {
+                                p.is_sub_master()
+                                    || layer_matches_policy_kind(
+                                        p.probe_layer_enum(),
+                                        &payload.policy_kind,
+                                    )
+                            })
+                            .map(|p| p.agent_id)
+                            .collect();
+                        {
+                            let mut rollout = self.rollout.lock().unwrap();
+                            for child in &eligible_children {
+                                rollout.enqueue_envelope(child, doc.clone());
+                            }
+                        }
+                        for child in &eligible_children {
+                            self.push_live_if_connected(child);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1934,6 +2342,24 @@ fn build_ring_dispatch_doc(target_agent_ids: Vec<String>, bundle: DsseDoc) -> Op
     let bytes = serde_json::to_vec(&payload).ok()?;
     Some(DsseDoc {
         payload_type: PAYLOAD_TYPE_MASTER_RING_DISPATCH.to_string(),
+        payload: STANDARD.encode(bytes),
+        signatures: Vec::new(),
+    })
+}
+
+fn build_scope_clear_doc(
+    scope: String,
+    policy_kind: Option<String>,
+    cleared_max_version: Option<u64>,
+) -> Option<DsseDoc> {
+    let payload = MasterScopeClearPayload {
+        scope,
+        policy_kind,
+        cleared_max_version,
+    };
+    let bytes = serde_json::to_vec(&payload).ok()?;
+    Some(DsseDoc {
+        payload_type: PAYLOAD_TYPE_MASTER_SCOPE_CLEAR.to_string(),
         payload: STANDARD.encode(bytes),
         signatures: Vec::new(),
     })

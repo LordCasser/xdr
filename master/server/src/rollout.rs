@@ -16,7 +16,7 @@ use xdr_proto::openc2::{OpenC2Action, OpenC2CommandEnvelope, OpenC2Receipt, Open
 use xdr_proto::pb;
 use xdr_proto::trust::{
     OpenedOpenC2, POLICY_KIND_AGENT_CONFIG, POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK,
-    PolicyBundlePayload, TrustRotationSummary, TrustState,
+    PolicyBundlePayload, PolicyScope, TrustRotationSummary, TrustState, parse_policy_scope,
 };
 
 use crate::cascade::CascadeManager;
@@ -35,6 +35,19 @@ pub const MAX_DISPATCHED_COMMANDS: usize = 4_096;
 
 /// Hard cap on retained terminal (`Completed` / `Halted`) rollout records (`REV-M13`).
 pub const MAX_TERMINAL_ROLLOUTS: usize = 256;
+
+/// Hard cap on distinct agent keys retained in `PersistedRolloutStore::agent_bundles` (`R1-MED-01`).
+pub const MAX_SCOPED_AGENT_BUNDLES: usize = 4_096;
+
+/// Hard cap on distinct service keys retained in `PersistedRolloutStore::service_bundles` (`R1-MED-01`).
+pub const MAX_SCOPED_SERVICE_BUNDLES: usize = 1_024;
+
+/// Hard cap on distinct group keys retained in `PersistedRolloutStore::group_bundles` (`R1-MED-01`).
+pub const MAX_SCOPED_GROUP_BUNDLES: usize = 1_024;
+
+/// Hard cap on total `(canonical_scope, policy_kind)` tombstone entries retained in
+/// `PersistedRolloutStore::cleared_scopes` (`R2A-HIGH-03`).
+pub const MAX_CLEARED_SCOPE_TOMBSTONES: usize = 4_096;
 
 /// Stage of a phased cluster rollout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -207,13 +220,43 @@ pub struct RecordedReceipt {
     pub originated_from_parent: bool,
 }
 
+/// Outcome of clearing a persisted scoped policy override via Admin API / parent cascade.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyScopeClearResult {
+    pub cleared: bool,
+    pub scope: String,
+    pub removed_count: usize,
+    pub cleared_version: Option<u64>,
+}
+
+/// Error returned by [`RolloutManager::clear_policy_scope`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicyScopeClearError {
+    InvalidArgument(String),
+    Conflict(String),
+    Internal(String),
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedRolloutStore {
     rollouts: BTreeMap<String, RolloutRecord>,
     dispatched_commands: BTreeMap<String, DispatchedCommand>,
     latest_trust_rotation: Option<DsseDoc>,
-    /// Latest accepted cluster policy bundles by `policy_kind` (for enroll/poll delivery).
+    /// Latest accepted global cluster policy bundles by `policy_kind` (for enroll/poll delivery).
     latest_bundles: BTreeMap<String, DsseDoc>,
+    /// Persisted single-agent / explicit-subset policy bundles (`canonical_agent_id -> policy_kind -> DsseDoc`).
+    #[serde(default)]
+    agent_bundles: BTreeMap<String, BTreeMap<String, DsseDoc>>,
+    /// Persisted service-scoped policy bundles (`service_name -> policy_kind -> DsseDoc`).
+    #[serde(default)]
+    service_bundles: BTreeMap<String, BTreeMap<String, DsseDoc>>,
+    /// Persisted group-scoped policy bundles (`group_name -> policy_kind -> DsseDoc`).
+    #[serde(default)]
+    group_bundles: BTreeMap<String, BTreeMap<String, DsseDoc>>,
+    /// Persisted monotonic scope-clear tombstones (`canonical_scope -> policy_kind -> cleared_max_version`)
+    /// replayed to offline/restarted sub-Masters before active bundles on reconnect (`R2A-HIGH-03`).
+    #[serde(default)]
+    cleared_scopes: BTreeMap<String, BTreeMap<String, u64>>,
     /// Retained latest signed `SET_WORKLOAD_ISOLATION` (`isolated = true`) DSSE command and its
     /// expiry timestamp per agent (`REV-M13`), re-enqueued on reconnect so zero-trust probes
     /// receive cryptographic isolation authority rather than trusting `RegisterResponse.workload_isolated`.
@@ -231,6 +274,12 @@ pub struct RolloutEvalReport {
     /// Affected `(target_agent_id, bundle)` deliveries produced by Halted rollbacks or ring promotions
     /// so `MasterState` can resolve `next_hop` and push immediately over live gRPC streams!
     pub deliveries: Vec<(String, DsseDoc)>,
+    /// Completed `Fleet` / `Service` / `Group` policy bundles to broadcast to all direct sub-Masters
+    /// so sub-Masters persist them locally and clear stale in-memory overrides (`R1-CRIT-02`, `R1-HIGH-03`).
+    pub completed_scope_broadcasts: Vec<DsseDoc>,
+    /// Completed single-agent scoped bundles `(direct_submaster_id, doc)` targeted solely at the
+    /// sub-Master owning that descendant agent.
+    pub completed_submaster_syncs: Vec<(String, DsseDoc)>,
 }
 
 /// Manages Zero-Key `TrustState`, pre-flight policy/command verification, staged rollouts,
@@ -289,7 +338,8 @@ impl RolloutManager {
         };
 
         // 1. Re-populate target overrides for active InProgress / PausedAwaitingQuorum rollouts
-        let active_targets: Vec<(String, Vec<String>, DsseDoc)> = mgr
+        //    (recording highest version if multiple active rollouts ever touched the same slot).
+        let active_targets: Vec<(String, u64, Vec<String>, DsseDoc)> = mgr
             .store
             .rollouts
             .values()
@@ -300,6 +350,7 @@ impl RolloutManager {
                 ) {
                     Some((
                         r.policy_kind.clone(),
+                        r.target_version,
                         r.dispatched_agents.iter().cloned().collect(),
                         r.target_bundle.clone(),
                     ))
@@ -308,44 +359,244 @@ impl RolloutManager {
                 }
             })
             .collect();
-        for (kind, agents, tb) in active_targets {
+        for (kind, target_ver, agents, tb) in active_targets {
             for agent in agents {
-                mgr.agent_policy_overrides
-                    .insert((agent, kind.clone()), tb.clone());
+                let key = (agent, kind.clone());
+                let existing_ver = mgr
+                    .agent_policy_overrides
+                    .get(&key)
+                    .and_then(extract_bundle_version)
+                    .unwrap_or(0);
+                if target_ver >= existing_ver {
+                    mgr.agent_policy_overrides.insert(key, tb.clone());
+                }
             }
         }
 
-        // 2. Re-populate rollback overrides for any previously Halted rollouts (NEVER resume target push!).
-        let halted_rollbacks: Vec<(String, Vec<String>, DsseDoc)> = mgr
+        // 2. Re-populate rollback overrides ONLY for un-superseded Halted rollouts (NEVER resume
+        //    target push, and NEVER regress a newer InProgress target or newer Completed persisted
+        //    bundle — R2A-HIGH-01!).
+        let halted_rollbacks: Vec<(String, u64, Vec<String>, DsseDoc)> = mgr
             .store
             .rollouts
             .values()
             .filter_map(|r| {
-                if let RolloutState::Halted {
-                    rollback_dispatched: true,
-                    ..
-                } = &r.state
-                {
-                    r.rollback_bundle.as_ref().map(|rb| {
-                        (
-                            r.policy_kind.clone(),
-                            r.rollback_agents.iter().cloned().collect(),
-                            rb.clone(),
-                        )
-                    })
-                } else {
+                let rb_ver = r.rollback_version?;
+                let rb = r.rollback_bundle.as_ref()?;
+                let active_agents: Vec<String> = r
+                    .rollback_agents
+                    .iter()
+                    .filter(|agent| mgr.is_halted_rollback_active(r, Some(agent.as_str())))
+                    .cloned()
+                    .collect();
+                if active_agents.is_empty() {
                     None
+                } else {
+                    Some((r.policy_kind.clone(), rb_ver, active_agents, rb.clone()))
                 }
             })
             .collect();
-        for (kind, agents, rb) in halted_rollbacks {
+        for (kind, rb_ver, agents, rb) in halted_rollbacks {
             for agent in agents {
-                mgr.agent_policy_overrides
-                    .insert((agent, kind.clone()), rb.clone());
+                let key = (agent, kind.clone());
+                let existing_ver = mgr
+                    .agent_policy_overrides
+                    .get(&key)
+                    .and_then(extract_bundle_version)
+                    .unwrap_or(0);
+                if rb_ver > existing_ver {
+                    mgr.agent_policy_overrides.insert(key, rb.clone());
+                }
             }
         }
 
         Ok(mgr)
+    }
+
+    /// Returns `true` iff `rec` is a `Halted { rollback_dispatched: true, .. }` rollout whose
+    /// forward-monotonic rollback (`rollback_version`) has NOT been superseded by a strictly newer
+    /// persisted bundle (or higher cleared tombstone) or a strictly newer `InProgress` /
+    /// `PausedAwaitingQuorum` / `Completed` rollout covering the same scope/agent and `policy_kind`
+    /// (`R2A-HIGH-01`).
+    pub fn is_halted_rollback_active(&self, rec: &RolloutRecord, agent_id: Option<&str>) -> bool {
+        if !matches!(
+            rec.state,
+            RolloutState::Halted {
+                rollback_dispatched: true,
+                ..
+            }
+        ) {
+            return false;
+        }
+        let Some(rb_ver) = rec.rollback_version else {
+            return false;
+        };
+        if rec.rollback_bundle.is_none() {
+            return false;
+        }
+        let kind = rec.policy_kind.as_str();
+        let rec_scope = extract_bundle_payload(&rec.target_bundle)
+            .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok());
+
+        // 1. Check strictly newer persisted bundles (or higher cleared tombstones) covering this scope/agent.
+        if self
+            .store
+            .latest_bundles
+            .get(kind)
+            .and_then(extract_bundle_version)
+            .is_some_and(|v| v > rb_ver)
+        {
+            return false;
+        }
+        match &rec_scope {
+            Some(PolicyScope::Service(svc)) => {
+                if self
+                    .store
+                    .service_bundles
+                    .get(svc)
+                    .and_then(|m| m.get(kind))
+                    .and_then(extract_bundle_version)
+                    .is_some_and(|v| v > rb_ver)
+                {
+                    return false;
+                }
+            }
+            Some(PolicyScope::Group(grp)) => {
+                if self
+                    .store
+                    .group_bundles
+                    .get(grp)
+                    .and_then(|m| m.get(kind))
+                    .and_then(extract_bundle_version)
+                    .is_some_and(|v| v > rb_ver)
+                {
+                    return false;
+                }
+            }
+            Some(PolicyScope::Agent(id)) => {
+                if self
+                    .store
+                    .agent_bundles
+                    .get(id)
+                    .and_then(|m| m.get(kind))
+                    .and_then(extract_bundle_version)
+                    .is_some_and(|v| v > rb_ver)
+                {
+                    return false;
+                }
+            }
+            Some(PolicyScope::Fleet) | None => {
+                if rec.circuit_breaker.target_group != "*"
+                    && self
+                        .store
+                        .group_bundles
+                        .get(&rec.circuit_breaker.target_group)
+                        .and_then(|m| m.get(kind))
+                        .and_then(extract_bundle_version)
+                        .is_some_and(|v| v > rb_ver)
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(ref scope) = rec_scope
+            && *scope != PolicyScope::Fleet
+            && self
+                .store
+                .cleared_scopes
+                .get(&scope.canonical_string())
+                .and_then(|m| m.get(kind))
+                .is_some_and(|&v| v > rb_ver)
+        {
+            return false;
+        }
+        if let Some(aid) = agent_id {
+            if self
+                .store
+                .agent_bundles
+                .get(aid)
+                .and_then(|m| m.get(kind))
+                .and_then(extract_bundle_version)
+                .is_some_and(|v| v > rb_ver)
+            {
+                return false;
+            }
+            let agent_scope_key = PolicyScope::Agent(aid.to_string()).canonical_string();
+            if self
+                .store
+                .cleared_scopes
+                .get(&agent_scope_key)
+                .and_then(|m| m.get(kind))
+                .is_some_and(|&v| v > rb_ver)
+            {
+                return false;
+            }
+        }
+
+        // 2. Check strictly newer InProgress / PausedAwaitingQuorum / Completed rollouts.
+        let superseded_by_other = self.store.rollouts.values().any(|other| {
+            if other.rollout_id == rec.rollout_id
+                || other.policy_kind != kind
+                || other.target_version <= rb_ver
+            {
+                return false;
+            }
+            let is_completed = matches!(other.state, RolloutState::Completed { .. });
+            let is_active = matches!(
+                other.state,
+                RolloutState::InProgress { .. } | RolloutState::PausedAwaitingQuorum { .. }
+            );
+            if !is_completed && !is_active {
+                return false;
+            }
+            let other_scope = extract_bundle_payload(&other.target_bundle)
+                .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok());
+            let other_is_global_fleet = other_scope == Some(PolicyScope::Fleet)
+                && other.circuit_breaker.ring_targets.is_empty()
+                && other.circuit_breaker.target_group == "*";
+
+            if let Some(aid) = agent_id {
+                if is_completed && other_is_global_fleet {
+                    return true;
+                }
+                if other.dispatched_agents.contains(aid) {
+                    return true;
+                }
+                if is_completed {
+                    if other_scope.as_ref() == Some(&PolicyScope::Agent(aid.to_string())) {
+                        return true;
+                    }
+                    if rec_scope.is_some()
+                        && other_scope == rec_scope
+                        && other.circuit_breaker.ring_targets.is_empty()
+                    {
+                        return true;
+                    }
+                }
+                false
+            } else {
+                if is_completed && other_is_global_fleet {
+                    return true;
+                }
+                if rec_scope.is_some()
+                    && other_scope == rec_scope
+                    && other.circuit_breaker.ring_targets.is_empty()
+                {
+                    return true;
+                }
+                if !rec.rollback_agents.is_empty()
+                    && rec
+                        .rollback_agents
+                        .iter()
+                        .all(|a| other.dispatched_agents.contains(a))
+                {
+                    return true;
+                }
+                false
+            }
+        });
+
+        !superseded_by_other
     }
 
     pub fn trust_state(&self) -> Arc<TrustState> {
@@ -386,8 +637,9 @@ impl RolloutManager {
         Ok(summary)
     }
 
-    /// Pre-flight verifies a pre-signed CNCF DSSE policy bundle for a multi-host/fleet rollout
-    /// (requiring `payload.scope == "fleet"`), verifying Ed25519 signature, `key_epoch`, and Tier 1 compiler.
+    /// Pre-flight verifies a pre-signed CNCF DSSE policy bundle for a multi-host/scoped rollout
+    /// (`fleet`, `service:<name>` [for `app_policy`], or `group:<name>`), verifying Ed25519 signature,
+    /// `key_epoch`, `PolicyScope`, and Tier 1 compiler.
     pub fn verify_policy_bundle_preflight(
         &self,
         doc: &DsseDoc,
@@ -397,10 +649,11 @@ impl RolloutManager {
     }
 
     /// Pre-flight verifies a pre-signed CNCF DSSE policy bundle with explicit target scope validation:
-    /// - When `single_target_agent` is `None` (multi-host/group rollout): requires `payload.scope == "fleet"`;
-    /// - When `single_target_agent` is `Some(id)`: allows `payload.scope == "fleet"` OR exact `payload.scope == id`.
-    ///
-    /// Always rejects `"group:*"`, empty scopes, wildcards, and mismatched single-host scopes.
+    /// - Always parses `payload.scope` via `xdr_proto::parse_policy_scope(&payload.scope, Some(expected_kind))`;
+    /// - When `single_target_agent` is `None` (multi-host/service/group rollout): accepts `Fleet`,
+    ///   `Service(_)` (only for `app_policy`), and `Group(_)`, rejecting single-agent scopes;
+    /// - When `single_target_agent` is `Some(id)`: accepts `Fleet`, `Service(_)`, `Group(_)`, or
+    ///   `Agent(target_id)` iff `target_id == id` (both bare `<id>` and `"agent:<id>"`).
     pub fn verify_policy_bundle_preflight_for_target(
         &self,
         doc: &DsseDoc,
@@ -408,25 +661,45 @@ impl RolloutManager {
         single_target_agent: Option<&str>,
     ) -> Result<PolicyBundlePayload, String> {
         let payload = self.verify_policy_bundle_inner(doc, Some(expected_kind))?;
-        validate_policy_bundle_scope(&payload.scope, single_target_agent)?;
+        let scope = parse_policy_scope(&payload.scope, Some(expected_kind))?;
+        match (&scope, single_target_agent) {
+            (PolicyScope::Agent(id), None) => {
+                return Err(format!(
+                    "single-agent PolicyBundlePayload.scope ({id:?}) cannot be used for multi-host rollout"
+                ));
+            }
+            (PolicyScope::Agent(id), Some(target)) if id != target => {
+                return Err(format!(
+                    "PolicyBundlePayload.scope {:?} does not match target agent_id {target:?}",
+                    payload.scope
+                ));
+            }
+            _ => {}
+        }
         Ok(payload)
     }
 
     /// Pre-flight verifies a pre-signed CNCF DSSE policy bundle of any supported `policy_kind`
     /// (verifying Ed25519 signature BEFORE parsing JSON payload!). Used by sub-Masters before forwarding:
-    /// - `target_agents == Some([single])`: allows `"fleet"` or exact `single`;
-    /// - `target_agents == Some(multi)`: multi-host ring dispatch REQUIRES `payload.scope == "fleet"`;
-    /// - `target_agents == None`: raw downstream bundle allows `"fleet"` or concrete non-wildcard `agent_id`.
+    /// - Parses `scope = parse_policy_scope(&payload.scope, Some(&payload.policy_kind))?`;
+    /// - `target_agents == Some(targets)`: `PolicyScope::Agent(id)` requires `targets.len() == 1 && targets[0] == id`;
+    ///   `PolicyScope::Fleet`, `PolicyScope::Service(_)`, and `PolicyScope::Group(_)` are valid for multi-target rings (`R1-HIGH-03`);
+    /// - `target_agents == None`: accepts any valid `PolicyScope`.
     pub fn verify_policy_bundle_preflight_any_kind(
         &self,
         doc: &DsseDoc,
         target_agents: Option<&[String]>,
     ) -> Result<PolicyBundlePayload, String> {
         let payload = self.verify_policy_bundle_inner(doc, None)?;
-        match target_agents {
-            Some([single]) => validate_policy_bundle_scope(&payload.scope, Some(single))?,
-            Some(_) => validate_policy_bundle_scope(&payload.scope, None)?,
-            None => validate_concrete_or_fleet_scope(&payload.scope)?,
+        let scope = parse_policy_scope(&payload.scope, Some(&payload.policy_kind))?;
+        if let Some(targets) = target_agents
+            && let PolicyScope::Agent(id) = &scope
+            && !(targets.len() == 1 && targets[0] == *id)
+        {
+            return Err(format!(
+                "PolicyBundlePayload.scope {:?} requires single exact target {:?}, got {:?}",
+                payload.scope, id, targets
+            ));
         }
         Ok(payload)
     }
@@ -626,8 +899,8 @@ impl RolloutManager {
         Ok(opened)
     }
 
-    /// Submits a staged rollout after full Zero-Key DSSE + scope + Tier 1 compiler + circuit-breaker +
-    /// forward-monotonic rollback validation. Captures pre-ring baseline health of Ring 0 (`Canary`).
+    /// Submits a staged rollout after full Zero-Key DSSE + `PolicyScope` + Tier 1 compiler +
+    /// circuit-breaker + forward-monotonic rollback validation. Captures pre-ring baseline health of Ring 0 (`Canary`).
     pub fn submit_rollout(
         &mut self,
         submission: RolloutSubmission,
@@ -637,44 +910,42 @@ impl RolloutManager {
     ) -> Result<RolloutRecord, String> {
         submission.circuit_breaker.validate()?;
 
-        // Determine if rollout explicitly targets a single unique agent_id (otherwise requires scope == "fleet")
-        let explicit_unique_agents: BTreeSet<&str> = submission
-            .circuit_breaker
-            .ring_targets
-            .values()
-            .flat_map(|v| v.iter().map(String::as_str))
-            .collect();
-        let single_target_agent = if !submission.circuit_breaker.ring_targets.is_empty()
-            && explicit_unique_agents.len() == 1
-        {
-            explicit_unique_agents.into_iter().next()
-        } else {
-            None
-        };
-
-        let target_payload = self.verify_policy_bundle_preflight_for_target(
-            &submission.target_bundle,
-            &submission.policy_kind,
-            single_target_agent,
-        )?;
+        let target_payload = self
+            .verify_policy_bundle_inner(&submission.target_bundle, Some(&submission.policy_kind))?;
+        let target_scope =
+            parse_policy_scope(&target_payload.scope, Some(&submission.policy_kind))?;
         let target_version = target_payload.policy_version;
 
+        // Validate target_scope against circuit_breaker.target_group and explicit ring_targets (R1-HIGH-03, R1-HIGH-04)
+        validate_rollout_scope_against_cb(
+            &target_scope,
+            &submission.policy_kind,
+            &submission.circuit_breaker,
+            fleet,
+            cascade,
+        )?;
+
         let rollback_version = if let Some(rb) = &submission.rollback_bundle {
-            let rb_payload = self.verify_policy_bundle_preflight_for_target(
-                rb,
-                &submission.policy_kind,
-                single_target_agent,
-            )?;
+            let rb_payload = self.verify_policy_bundle_inner(rb, Some(&submission.policy_kind))?;
+            let rb_scope = parse_policy_scope(&rb_payload.scope, Some(&submission.policy_kind))?;
             if rb_payload.policy_version <= target_version {
                 return Err(format!(
                     "forward-monotonic rollback invariant violated: rollback_version ({}) MUST be strictly greater than target_version ({target_version})",
                     rb_payload.policy_version
                 ));
             }
+            if rb_scope != target_scope && rb_scope != PolicyScope::Fleet {
+                return Err(format!(
+                    "rollback_bundle scope ({rb_scope}) must match target_bundle scope ({target_scope}) or be \"fleet\""
+                ));
+            }
             Some(rb_payload.policy_version)
         } else {
             None
         };
+
+        // Pre-check scoped persisted map capacity so excess new scope keys fail fast (R1-MED-01).
+        self.check_scoped_store_capacity(&target_scope, &submission.circuit_breaker)?;
 
         let rollout_id = submission
             .rollout_id
@@ -688,6 +959,7 @@ impl RolloutManager {
         let members = resolve_ring_members(
             initial_ring,
             &submission.policy_kind,
+            &target_scope,
             &submission.circuit_breaker,
             fleet,
             cascade,
@@ -730,6 +1002,70 @@ impl RolloutManager {
         self.store.rollouts.insert(rollout_id, record.clone());
         self.persist_store()?;
         Ok(record)
+    }
+
+    fn check_scoped_store_capacity(
+        &self,
+        target_scope: &PolicyScope,
+        cb: &CircuitBreakerPolicy,
+    ) -> Result<(), String> {
+        if !cb.ring_targets.is_empty() {
+            let unique_new = cb
+                .ring_targets
+                .values()
+                .flat_map(|v| v.iter())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|id| !self.store.agent_bundles.contains_key(id.as_str()))
+                .count();
+            if self.store.agent_bundles.len().saturating_add(unique_new) > MAX_SCOPED_AGENT_BUNDLES
+            {
+                return Err(format!(
+                    "scoped agent_bundles store cap exceeded (max {MAX_SCOPED_AGENT_BUNDLES})"
+                ));
+            }
+            return Ok(());
+        }
+        match target_scope {
+            PolicyScope::Fleet if cb.target_group != "*" => {
+                if !self.store.group_bundles.contains_key(&cb.target_group)
+                    && self.store.group_bundles.len() >= MAX_SCOPED_GROUP_BUNDLES
+                {
+                    return Err(format!(
+                        "scoped group_bundles store cap exceeded (max {MAX_SCOPED_GROUP_BUNDLES})"
+                    ));
+                }
+            }
+            PolicyScope::Fleet => {}
+            PolicyScope::Service(svc) => {
+                if !self.store.service_bundles.contains_key(svc)
+                    && self.store.service_bundles.len() >= MAX_SCOPED_SERVICE_BUNDLES
+                {
+                    return Err(format!(
+                        "scoped service_bundles store cap exceeded (max {MAX_SCOPED_SERVICE_BUNDLES})"
+                    ));
+                }
+            }
+            PolicyScope::Group(grp) => {
+                if !self.store.group_bundles.contains_key(grp)
+                    && self.store.group_bundles.len() >= MAX_SCOPED_GROUP_BUNDLES
+                {
+                    return Err(format!(
+                        "scoped group_bundles store cap exceeded (max {MAX_SCOPED_GROUP_BUNDLES})"
+                    ));
+                }
+            }
+            PolicyScope::Agent(id) => {
+                if !self.store.agent_bundles.contains_key(id)
+                    && self.store.agent_bundles.len() >= MAX_SCOPED_AGENT_BUNDLES
+                {
+                    return Err(format!(
+                        "scoped agent_bundles store cap exceeded (max {MAX_SCOPED_AGENT_BUNDLES})"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Evaluates active staged rollouts against live fleet health AND multi-tier `SubtreeRouteTable`:
@@ -898,10 +1234,15 @@ impl RolloutManager {
             let all_applied =
                 baseline_healthy_eligible > 0 && applied_count >= baseline_healthy_eligible;
             if bake_elapsed && (all_applied || ring_size == 0) {
+                let target_scope = extract_bundle_payload(&rec.target_bundle)
+                    .and_then(|p| parse_policy_scope(&p.scope, Some(&rec.policy_kind)).ok())
+                    .unwrap_or(PolicyScope::Fleet);
+
                 if let Some(next_ring) = current_ring.next() {
                     let next_members = resolve_ring_members(
                         next_ring,
                         &rec.policy_kind,
+                        &target_scope,
                         &rec.circuit_breaker,
                         fleet,
                         cascade,
@@ -931,14 +1272,163 @@ impl RolloutManager {
                     report.advanced_rollouts.push(rid.clone());
                     dirty = true;
                 } else {
+                    // Strict completion write matrix with monotonic version & cap protection (R1-CRIT-02, R1-MED-01).
+                    if !rec.circuit_breaker.ring_targets.is_empty() {
+                        let mut targets_to_persist: BTreeSet<String> =
+                            rec.dispatched_agents.clone();
+                        if let PolicyScope::Agent(ref id) = target_scope {
+                            targets_to_persist.insert(id.clone());
+                        }
+                        let new_keys = targets_to_persist
+                            .iter()
+                            .filter(|aid| !self.store.agent_bundles.contains_key(aid.as_str()))
+                            .count();
+                        if self.store.agent_bundles.len().saturating_add(new_keys)
+                            > MAX_SCOPED_AGENT_BUNDLES
+                        {
+                            return Err(format!(
+                                "scoped agent_bundles store cap exceeded (max {MAX_SCOPED_AGENT_BUNDLES})"
+                            ));
+                        }
+                        for aid in &targets_to_persist {
+                            upsert_scoped_bundle(
+                                &mut self.store.agent_bundles,
+                                MAX_SCOPED_AGENT_BUNDLES,
+                                aid,
+                                &rec.policy_kind,
+                                rec.target_bundle.clone(),
+                                rec.target_version,
+                            )?;
+                            self.clear_tombstone_if_superseded(
+                                &PolicyScope::Agent(aid.clone()).canonical_string(),
+                                &rec.policy_kind,
+                                rec.target_version,
+                            );
+                            if let PolicyScope::Agent(ref id) = target_scope
+                                && aid == id
+                                && let Some(route) = cascade.get_route(aid)
+                            {
+                                report.completed_submaster_syncs.push((
+                                    route.via_child_master_id.clone(),
+                                    rec.target_bundle.clone(),
+                                ));
+                            }
+                        }
+                    } else {
+                        match &target_scope {
+                            PolicyScope::Fleet if rec.circuit_breaker.target_group == "*" => {
+                                upsert_fleet_bundle(
+                                    &mut self.store.latest_bundles,
+                                    &rec.policy_kind,
+                                    rec.target_bundle.clone(),
+                                    rec.target_version,
+                                );
+                                report
+                                    .completed_scope_broadcasts
+                                    .push(rec.target_bundle.clone());
+                            }
+                            PolicyScope::Fleet => {
+                                upsert_scoped_bundle(
+                                    &mut self.store.group_bundles,
+                                    MAX_SCOPED_GROUP_BUNDLES,
+                                    &rec.circuit_breaker.target_group,
+                                    &rec.policy_kind,
+                                    rec.target_bundle.clone(),
+                                    rec.target_version,
+                                )?;
+                                self.clear_tombstone_if_superseded(
+                                    &PolicyScope::Group(rec.circuit_breaker.target_group.clone())
+                                        .canonical_string(),
+                                    &rec.policy_kind,
+                                    rec.target_version,
+                                );
+                            }
+                            PolicyScope::Service(svc) => {
+                                upsert_scoped_bundle(
+                                    &mut self.store.service_bundles,
+                                    MAX_SCOPED_SERVICE_BUNDLES,
+                                    svc,
+                                    &rec.policy_kind,
+                                    rec.target_bundle.clone(),
+                                    rec.target_version,
+                                )?;
+                                self.clear_tombstone_if_superseded(
+                                    &target_scope.canonical_string(),
+                                    &rec.policy_kind,
+                                    rec.target_version,
+                                );
+                                report
+                                    .completed_scope_broadcasts
+                                    .push(rec.target_bundle.clone());
+                            }
+                            PolicyScope::Group(grp) => {
+                                upsert_scoped_bundle(
+                                    &mut self.store.group_bundles,
+                                    MAX_SCOPED_GROUP_BUNDLES,
+                                    grp,
+                                    &rec.policy_kind,
+                                    rec.target_bundle.clone(),
+                                    rec.target_version,
+                                )?;
+                                self.clear_tombstone_if_superseded(
+                                    &target_scope.canonical_string(),
+                                    &rec.policy_kind,
+                                    rec.target_version,
+                                );
+                                report
+                                    .completed_scope_broadcasts
+                                    .push(rec.target_bundle.clone());
+                            }
+                            PolicyScope::Agent(id) => {
+                                upsert_scoped_bundle(
+                                    &mut self.store.agent_bundles,
+                                    MAX_SCOPED_AGENT_BUNDLES,
+                                    id,
+                                    &rec.policy_kind,
+                                    rec.target_bundle.clone(),
+                                    rec.target_version,
+                                )?;
+                                self.clear_tombstone_if_superseded(
+                                    &target_scope.canonical_string(),
+                                    &rec.policy_kind,
+                                    rec.target_version,
+                                );
+                                if let Some(route) = cascade.get_route(id) {
+                                    report.completed_submaster_syncs.push((
+                                        route.via_child_master_id.clone(),
+                                        rec.target_bundle.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
                     if let Some(slot) = self.store.rollouts.get_mut(&rid) {
                         slot.state = RolloutState::Completed {
                             completed_at_ms: now_ms,
                         };
                     }
-                    self.store
-                        .latest_bundles
-                        .insert(rec.policy_kind.clone(), rec.target_bundle.clone());
+
+                    // Override cleanup (R1-CRIT-02): remove (aid, policy_kind) ONLY IF it still holds
+                    // this rollout's target_bundle AND no other active/paused/halted-rollback rollout claims it!
+                    for aid in &rec.dispatched_agents {
+                        let key = (aid.clone(), rec.policy_kind.clone());
+                        let matches_this_target = self
+                            .agent_policy_overrides
+                            .get(&key)
+                            .is_some_and(|existing| *existing == rec.target_bundle);
+                        if !matches_this_target {
+                            continue;
+                        }
+                        if !self.is_agent_claimed_by_other_active_rollout(
+                            Some(&rid),
+                            aid,
+                            &rec.policy_kind,
+                        ) {
+                            self.agent_policy_overrides.remove(&key);
+                        }
+                    }
+
                     report.completed_rollouts.push(rid.clone());
                     dirty = true;
                 }
@@ -1228,6 +1718,17 @@ impl RolloutManager {
             .push_back(doc);
     }
 
+    /// Enqueues `doc` for `child_id` only if an identical envelope is not already queued.
+    pub fn enqueue_envelope_dedup(&mut self, child_id: &str, doc: DsseDoc) {
+        let q = self
+            .pending_envelopes
+            .entry(child_id.to_string())
+            .or_default();
+        if !q.iter().any(|existing| existing == &doc) {
+            q.push_back(doc);
+        }
+    }
+
     /// Re-enqueues unsent DSSE envelopes at the front of `child_id`'s queue (preserving FIFO order
     /// when a live gRPC stream channel was full).
     pub fn requeue_envelopes_front(&mut self, child_id: &str, docs: Vec<DsseDoc>) {
@@ -1249,6 +1750,47 @@ impl RolloutManager {
             .insert((agent_id.to_string(), policy_kind.to_string()), doc);
     }
 
+    /// Version-aware per-agent override insertion (`R2A-CRIT-01`):
+    /// checks the probe's existing `desired_bundle_for_probe(...)` version and ONLY inserts into
+    /// `agent_policy_overrides` (returning `true`) when `incoming_version >= existing_version` and
+    /// the target agent slot is not suppressed by a higher-or-equal persisted clear tombstone.
+    /// Refuses to regress a higher-version persisted baseline (e.g. emergency `Fleet` `v5`) with
+    /// a stale ring dispatch (`v2`), while allowing forward-monotonic rollbacks (`rb_ver > target_ver`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_agent_policy_override_if_not_superseded(
+        &mut self,
+        agent_id: &str,
+        probe_layer: pb::ProbeLayer,
+        app_name: &str,
+        group: &str,
+        policy_kind: &str,
+        incoming_version: u64,
+        doc: DsseDoc,
+    ) -> bool {
+        if probe_layer == pb::ProbeLayer::Master
+            || !layer_matches_policy_kind(probe_layer, policy_kind)
+        {
+            return false;
+        }
+        if self.is_superseded_by_cleared_tombstone(
+            &PolicyScope::Agent(agent_id.to_string()),
+            policy_kind,
+            incoming_version,
+        ) {
+            return false;
+        }
+        let existing_version = self
+            .desired_bundle_for_probe(agent_id, probe_layer, app_name, group, policy_kind)
+            .and_then(|existing| extract_bundle_version(&existing))
+            .unwrap_or(0);
+        if incoming_version < existing_version {
+            return false;
+        }
+        self.agent_policy_overrides
+            .insert((agent_id.to_string(), policy_kind.to_string()), doc);
+        true
+    }
+
     /// Pops all currently queued DSSE envelopes for `child_id` (used by gRPC stream and HTTP poll).
     pub fn drain_envelopes(&mut self, child_id: &str) -> Vec<DsseDoc> {
         self.pending_envelopes
@@ -1257,12 +1799,761 @@ impl RolloutManager {
             .unwrap_or_default()
     }
 
-    /// Returns desired policy bundle DSSE for `(agent_id, policy_kind)` if any override or global bundle exists.
+    /// Resolves the desired policy bundle for a specific registered probe using strict
+    /// layer gating, active/halted override precedence, and version-first / specificity-tiebreak
+    /// resolution across persisted scoped slots (`R1-CRIT-02`).
+    pub fn desired_bundle_for_probe(
+        &self,
+        agent_id: &str,
+        probe_layer: pb::ProbeLayer,
+        app_name: &str,
+        group: &str,
+        policy_kind: &str,
+    ) -> Option<DsseDoc> {
+        if probe_layer == pb::ProbeLayer::Master
+            || !layer_matches_policy_kind(probe_layer, policy_kind)
+        {
+            return None;
+        }
+        if let Some(ov) = self
+            .agent_policy_overrides
+            .get(&(agent_id.to_string(), policy_kind.to_string()))
+        {
+            return Some(ov.clone());
+        }
+
+        let candidates: [(Option<&DsseDoc>, u8); 4] = [
+            (
+                self.store
+                    .agent_bundles
+                    .get(agent_id)
+                    .and_then(|m| m.get(policy_kind)),
+                3,
+            ),
+            (
+                if policy_kind == POLICY_KIND_APP && !app_name.is_empty() {
+                    self.store
+                        .service_bundles
+                        .get(app_name)
+                        .and_then(|m| m.get(policy_kind))
+                } else {
+                    None
+                },
+                2,
+            ),
+            (
+                if !group.is_empty() {
+                    self.store
+                        .group_bundles
+                        .get(group)
+                        .and_then(|m| m.get(policy_kind))
+                } else {
+                    None
+                },
+                1,
+            ),
+            (self.store.latest_bundles.get(policy_kind), 0),
+        ];
+
+        candidates
+            .into_iter()
+            .filter_map(|(doc_opt, rank)| {
+                let doc = doc_opt?;
+                let ver = extract_bundle_version(doc).unwrap_or(0);
+                Some((ver, rank, doc))
+            })
+            .max_by_key(|(ver, rank, _)| (*ver, *rank))
+            .map(|(_, _, doc)| doc.clone())
+    }
+
+    /// Returns desired policy bundle DSSE for `(agent_id, policy_kind)` checking active/halted
+    /// overrides first, then version-first resolution across `(agent_bundles[agent_id], latest_bundles)`.
     pub fn desired_bundle_for(&self, agent_id: &str, policy_kind: &str) -> Option<DsseDoc> {
+        if let Some(ov) = self
+            .agent_policy_overrides
+            .get(&(agent_id.to_string(), policy_kind.to_string()))
+        {
+            return Some(ov.clone());
+        }
+        let agent_doc = self
+            .store
+            .agent_bundles
+            .get(agent_id)
+            .and_then(|m| m.get(policy_kind));
+        let fleet_doc = self.store.latest_bundles.get(policy_kind);
+        match (agent_doc, fleet_doc) {
+            (Some(a), Some(f)) => {
+                let va = extract_bundle_version(a).unwrap_or(0);
+                let vf = extract_bundle_version(f).unwrap_or(0);
+                if (va, 3u8) >= (vf, 0u8) {
+                    Some(a.clone())
+                } else {
+                    Some(f.clone())
+                }
+            }
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(f)) => Some(f.clone()),
+            (None, None) => None,
+        }
+    }
+
+    /// Returns `true` iff a persisted scope-clear tombstone for `(scope, policy_kind)` has
+    /// `cleared_max_version >= version`, meaning `version` was already cleared and must not be
+    /// resurrected by a stale cascaded envelope (`R2A-HIGH-03`).
+    pub fn is_superseded_by_cleared_tombstone(
+        &self,
+        scope: &PolicyScope,
+        policy_kind: &str,
+        version: u64,
+    ) -> bool {
+        if *scope == PolicyScope::Fleet {
+            return false;
+        }
+        self.store
+            .cleared_scopes
+            .get(&scope.canonical_string())
+            .and_then(|m| m.get(policy_kind))
+            .is_some_and(|&cleared_ver| version <= cleared_ver)
+    }
+
+    /// Returns all persisted monotonic scope-clear tombstones `(canonical_scope, policy_kind, cleared_max_version)`
+    /// for sub-Master reconnect catch-up replay BEFORE active persisted bundles (`R2A-HIGH-03`).
+    pub fn persisted_cleared_scope_tombstones(&self) -> Vec<(String, String, u64)> {
+        let mut out = Vec::new();
+        for (scope_str, inner) in &self.store.cleared_scopes {
+            for (kind, &ver) in inner {
+                out.push((scope_str.clone(), kind.clone(), ver));
+            }
+        }
+        out
+    }
+
+    /// Returns persisted tombstones matching `(canonical_scope, policy_kind)` if any.
+    pub fn cleared_scope_tombstones_for(
+        &self,
+        canonical_scope: &str,
+        policy_kind: Option<&str>,
+    ) -> Vec<(String, u64)> {
+        let Some(inner) = self.store.cleared_scopes.get(canonical_scope) else {
+            return Vec::new();
+        };
+        if let Some(kind) = policy_kind {
+            inner
+                .get(kind)
+                .map(|&v| vec![(kind.to_string(), v)])
+                .unwrap_or_default()
+        } else {
+            inner.iter().map(|(k, &v)| (k.clone(), v)).collect()
+        }
+    }
+
+    fn record_cleared_scope_tombstone(
+        &mut self,
+        canonical_scope: &str,
+        policy_kind: &str,
+        max_version: u64,
+    ) -> bool {
+        if let Some(existing) = self
+            .store
+            .cleared_scopes
+            .get(canonical_scope)
+            .and_then(|m| m.get(policy_kind))
+        {
+            if max_version <= *existing {
+                return false;
+            }
+            if let Some(inner) = self.store.cleared_scopes.get_mut(canonical_scope) {
+                inner.insert(policy_kind.to_string(), max_version);
+            }
+            return true;
+        }
+
+        // Evict lowest-version tombstone(s) if at capacity (R2A-HIGH-03).
+        while self.total_cleared_scope_tombstones() >= MAX_CLEARED_SCOPE_TOMBSTONES {
+            let victim = self
+                .store
+                .cleared_scopes
+                .iter()
+                .flat_map(|(s, inner)| inner.iter().map(move |(k, &v)| (v, s.clone(), k.clone())))
+                .min_by(|a, b| {
+                    a.0.cmp(&b.0)
+                        .then_with(|| a.1.cmp(&b.1))
+                        .then_with(|| a.2.cmp(&b.2))
+                })
+                .map(|(_, s, k)| (s, k));
+            let Some((vic_scope, vic_kind)) = victim else {
+                break;
+            };
+            if let Some(inner) = self.store.cleared_scopes.get_mut(&vic_scope) {
+                inner.remove(&vic_kind);
+                if inner.is_empty() {
+                    self.store.cleared_scopes.remove(&vic_scope);
+                }
+            }
+        }
+
+        self.store
+            .cleared_scopes
+            .entry(canonical_scope.to_string())
+            .or_default()
+            .insert(policy_kind.to_string(), max_version);
+        true
+    }
+
+    fn total_cleared_scope_tombstones(&self) -> usize {
+        self.store.cleared_scopes.values().map(BTreeMap::len).sum()
+    }
+
+    fn clear_tombstone_if_superseded(
+        &mut self,
+        canonical_scope: &str,
+        policy_kind: &str,
+        new_version: u64,
+    ) -> bool {
+        let Some(inner) = self.store.cleared_scopes.get_mut(canonical_scope) else {
+            return false;
+        };
+        let removed = if inner
+            .get(policy_kind)
+            .is_some_and(|&cleared_ver| new_version > cleared_ver)
+        {
+            inner.remove(policy_kind).is_some()
+        } else {
+            false
+        };
+        if inner.is_empty() {
+            self.store.cleared_scopes.remove(canonical_scope);
+        }
+        removed
+    }
+
+    /// Persists a cascaded `PAYLOAD_TYPE_POLICY_BUNDLE` received from parent Master monotonically
+    /// into `latest_bundles` / `service_bundles` / `group_bundles` / `agent_bundles`, honors
+    /// persisted scope-clear tombstones (`R2A-HIGH-03`), AND removes superseded in-memory
+    /// `agent_policy_overrides` (`override_version <= version`) matching `scope` (`R1-CRIT-02`, `R1-HIGH-03`).
+    pub fn record_cascaded_policy_bundle(
+        &mut self,
+        scope: &PolicyScope,
+        policy_kind: &str,
+        version: u64,
+        doc: DsseDoc,
+    ) -> Result<(), String> {
+        if self.is_superseded_by_cleared_tombstone(scope, policy_kind, version) {
+            return Ok(());
+        }
+        let updated = match scope {
+            PolicyScope::Fleet => {
+                upsert_fleet_bundle(&mut self.store.latest_bundles, policy_kind, doc, version)
+            }
+            PolicyScope::Service(svc) => upsert_scoped_bundle(
+                &mut self.store.service_bundles,
+                MAX_SCOPED_SERVICE_BUNDLES,
+                svc,
+                policy_kind,
+                doc,
+                version,
+            )?,
+            PolicyScope::Group(grp) => upsert_scoped_bundle(
+                &mut self.store.group_bundles,
+                MAX_SCOPED_GROUP_BUNDLES,
+                grp,
+                policy_kind,
+                doc,
+                version,
+            )?,
+            PolicyScope::Agent(id) => upsert_scoped_bundle(
+                &mut self.store.agent_bundles,
+                MAX_SCOPED_AGENT_BUNDLES,
+                id,
+                policy_kind,
+                doc,
+                version,
+            )?,
+        };
+        let tombstone_removed = if *scope != PolicyScope::Fleet {
+            self.clear_tombstone_if_superseded(&scope.canonical_string(), policy_kind, version)
+        } else {
+            false
+        };
+
+        // Remove superseded in-memory overrides matching `scope` whose version <= `version`
+        // (unless owned by a local active/paused/un-superseded halted-rollback rollout).
+        let to_remove: Vec<(String, String)> = self
+            .agent_policy_overrides
+            .iter()
+            .filter_map(|((aid, kind), existing)| {
+                if kind != policy_kind {
+                    return None;
+                }
+                let existing_ver = extract_bundle_version(existing).unwrap_or(0);
+                if existing_ver > version {
+                    return None;
+                }
+                let scope_matches = match scope {
+                    PolicyScope::Fleet => true,
+                    PolicyScope::Agent(id) => aid == id,
+                    PolicyScope::Service(_) | PolicyScope::Group(_) => {
+                        extract_bundle_payload(existing)
+                            .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok())
+                            .as_ref()
+                            == Some(scope)
+                    }
+                };
+                if !scope_matches {
+                    return None;
+                }
+                if self.is_agent_claimed_by_other_active_rollout(None, aid, kind) {
+                    return None;
+                }
+                Some((aid.clone(), kind.clone()))
+            })
+            .collect();
+        for key in to_remove {
+            self.agent_policy_overrides.remove(&key);
+        }
+
+        if updated || tombstone_removed {
+            self.persist_store()?;
+        }
+        Ok(())
+    }
+
+    /// Removes superseded in-memory overrides (`override_version <= min_version`) for an explicit
+    /// list of matching direct leaf probes (e.g. direct probes whose `app_name` or `group` matched
+    /// a cascaded `Service`/`Group` policy bundle).
+    pub fn clear_superseded_overrides_for_agents(
+        &mut self,
+        agents: &[String],
+        policy_kind: &str,
+        min_version: u64,
+    ) {
+        for aid in agents {
+            let key = (aid.clone(), policy_kind.to_string());
+            let should_remove = self
+                .agent_policy_overrides
+                .get(&key)
+                .is_some_and(|existing| {
+                    extract_bundle_version(existing).unwrap_or(0) <= min_version
+                })
+                && !self.is_agent_claimed_by_other_active_rollout(None, aid, policy_kind);
+            if should_remove {
+                self.agent_policy_overrides.remove(&key);
+            }
+        }
+    }
+
+    /// Clears persisted scoped policy entries for a non-fleet `PolicyScope` (optionally restricted to
+    /// a single `policy_kind`), rejecting `"fleet"` (`InvalidArgument`) and blocking if any active,
+    /// paused, or un-superseded halted-with-rollback rollout targets that scope (`Conflict`)
+    /// (`R1-CRIT-02`, `R2A-HIGH-01`, `R2A-HIGH-02`, `R2A-HIGH-03`).
+    pub fn clear_policy_scope(
+        &mut self,
+        raw_scope: &str,
+        policy_kind: Option<&str>,
+    ) -> Result<PolicyScopeClearResult, PolicyScopeClearError> {
+        self.clear_policy_scope_with_max_version(raw_scope, policy_kind, None)
+            .map(|(res, _)| res)
+    }
+
+    /// Version-bounded variant of [`Self::clear_policy_scope`] used by Admin clears (`max_version = None`)
+    /// and cascaded `PAYLOAD_TYPE_MASTER_SCOPE_CLEAR` envelopes (`max_version = Some(cleared_max_version)`).
+    /// Returns `(result, recorded_tombstones)` where `recorded_tombstones` lists `(policy_kind, cleared_max_version)`
+    /// entries to propagate downward to sub-Masters (`R2A-HIGH-03`).
+    pub fn clear_policy_scope_with_max_version(
+        &mut self,
+        raw_scope: &str,
+        policy_kind: Option<&str>,
+        max_version: Option<u64>,
+    ) -> Result<(PolicyScopeClearResult, Vec<(String, u64)>), PolicyScopeClearError> {
+        if let Some(kind) = policy_kind
+            && !is_supported_policy_kind(kind)
+        {
+            return Err(PolicyScopeClearError::InvalidArgument(format!(
+                "unsupported policy_kind {kind:?}"
+            )));
+        }
+        let scope = parse_policy_scope(raw_scope, policy_kind)
+            .map_err(PolicyScopeClearError::InvalidArgument)?;
+        if scope == PolicyScope::Fleet {
+            return Err(PolicyScopeClearError::InvalidArgument(
+                "clearing global fleet baseline scope is forbidden".into(),
+            ));
+        }
+
+        let check_agent = match &scope {
+            PolicyScope::Agent(id) => Some(id.as_str()),
+            _ => None,
+        };
+        for (rid, rec) in &self.store.rollouts {
+            let is_blocking = match &rec.state {
+                RolloutState::InProgress { .. } | RolloutState::PausedAwaitingQuorum { .. } => true,
+                RolloutState::Halted {
+                    rollback_dispatched: true,
+                    ..
+                } => self.is_halted_rollback_active(rec, check_agent),
+                _ => false,
+            };
+            if !is_blocking {
+                continue;
+            }
+            if policy_kind.is_some_and(|k| k != rec.policy_kind) {
+                continue;
+            }
+            if rollout_targets_scope(rec, &scope) {
+                return Err(PolicyScopeClearError::Conflict(format!(
+                    "cannot clear scope {} while rollout {rid:?} is active or holds un-superseded rollback state",
+                    scope.canonical_string()
+                )));
+            }
+        }
+
+        let canonical_scope = scope.canonical_string();
+        let mut removed_count = 0usize;
+        let mut cleared_version: Option<u64> = None;
+        let mut removed_kinds: Vec<(String, u64)> = Vec::new();
+        let mut retained_newer_kinds: BTreeSet<String> = BTreeSet::new();
+
+        {
+            let (target_map, outer_key) = match &scope {
+                PolicyScope::Agent(id) => (&mut self.store.agent_bundles, id.as_str()),
+                PolicyScope::Service(svc) => (&mut self.store.service_bundles, svc.as_str()),
+                PolicyScope::Group(grp) => (&mut self.store.group_bundles, grp.as_str()),
+                PolicyScope::Fleet => unreachable!(),
+            };
+
+            if let Some(kind) = policy_kind {
+                if let Some(inner) = target_map.get_mut(outer_key) {
+                    if let Some(stored_doc) = inner.get(kind) {
+                        let stored_ver = extract_bundle_version(stored_doc).unwrap_or(0);
+                        if max_version.is_none_or(|mv| stored_ver <= mv) {
+                            inner.remove(kind);
+                            removed_count += 1;
+                            removed_kinds.push((kind.to_string(), stored_ver));
+                            if stored_ver > 0 {
+                                cleared_version = Some(
+                                    cleared_version.map_or(stored_ver, |cur| cur.max(stored_ver)),
+                                );
+                            }
+                        } else {
+                            retained_newer_kinds.insert(kind.to_string());
+                        }
+                    }
+                    if inner.is_empty() {
+                        target_map.remove(outer_key);
+                    }
+                }
+            } else if let Some(inner) = target_map.get_mut(outer_key) {
+                let mut to_remove_keys = Vec::new();
+                for (k, stored_doc) in inner.iter() {
+                    let stored_ver = extract_bundle_version(stored_doc).unwrap_or(0);
+                    if max_version.is_none_or(|mv| stored_ver <= mv) {
+                        to_remove_keys.push((k.clone(), stored_ver));
+                    } else {
+                        retained_newer_kinds.insert(k.clone());
+                    }
+                }
+                for (k, stored_ver) in to_remove_keys {
+                    inner.remove(&k);
+                    removed_count += 1;
+                    removed_kinds.push((k, stored_ver));
+                    if stored_ver > 0 {
+                        cleared_version =
+                            Some(cleared_version.map_or(stored_ver, |cur| cur.max(stored_ver)));
+                    }
+                }
+                if inner.is_empty() {
+                    target_map.remove(outer_key);
+                }
+            }
+        }
+
+        // Record persisted monotonic tombstones (R2A-HIGH-03).
+        let mut tombstones_to_propagate: Vec<(String, u64)> = Vec::new();
+        let mut tombstone_changed = false;
+        if let Some(kind) = policy_kind {
+            if !retained_newer_kinds.contains(kind) {
+                let removed_ver = removed_kinds
+                    .iter()
+                    .find(|(k, _)| k == kind)
+                    .map(|(_, v)| *v)
+                    .filter(|&v| v > 0);
+                let tomb_ver = match (removed_ver, max_version) {
+                    (Some(rv), Some(mv)) => Some(rv.max(mv)),
+                    (Some(rv), None) => Some(rv),
+                    (None, Some(mv)) => Some(mv),
+                    (None, None) => None,
+                };
+                if let Some(tv) = tomb_ver {
+                    if self.record_cleared_scope_tombstone(&canonical_scope, kind, tv) {
+                        tombstone_changed = true;
+                    }
+                    let effective = self
+                        .store
+                        .cleared_scopes
+                        .get(&canonical_scope)
+                        .and_then(|m| m.get(kind))
+                        .copied()
+                        .unwrap_or(tv);
+                    tombstones_to_propagate.push((kind.to_string(), effective));
+                }
+            }
+        } else {
+            for (k, rv) in &removed_kinds {
+                let tv = max_version.map_or(*rv, |mv| mv.max(*rv));
+                if tv > 0 {
+                    if self.record_cleared_scope_tombstone(&canonical_scope, k, tv) {
+                        tombstone_changed = true;
+                    }
+                    let effective = self
+                        .store
+                        .cleared_scopes
+                        .get(&canonical_scope)
+                        .and_then(|m| m.get(k))
+                        .copied()
+                        .unwrap_or(tv);
+                    tombstones_to_propagate.push((k.clone(), effective));
+                }
+            }
+            // Transit sub-Master with no local stored bundle still records & forwards versioned tombstones.
+            if let Some(mv) = max_version
+                && removed_kinds.is_empty()
+            {
+                let applicable_kinds: &[&str] = match &scope {
+                    PolicyScope::Service(_) => &[POLICY_KIND_APP],
+                    PolicyScope::Group(_) | PolicyScope::Agent(_) => &[
+                        POLICY_KIND_LSM,
+                        POLICY_KIND_APP,
+                        POLICY_KIND_NETWORK,
+                        POLICY_KIND_AGENT_CONFIG,
+                    ],
+                    PolicyScope::Fleet => &[],
+                };
+                for &k in applicable_kinds {
+                    if !retained_newer_kinds.contains(k) {
+                        if self.record_cleared_scope_tombstone(&canonical_scope, k, mv) {
+                            tombstone_changed = true;
+                        }
+                        let effective = self
+                            .store
+                            .cleared_scopes
+                            .get(&canonical_scope)
+                            .and_then(|m| m.get(k))
+                            .copied()
+                            .unwrap_or(mv);
+                        tombstones_to_propagate.push((k.to_string(), effective));
+                    }
+                }
+            }
+        }
+
+        // Defense-in-depth (R2A-HIGH-02): drop stale in-memory overrides belonging to this cleared scope,
+        // NEVER removing any `(aid, kind)` claimed by an active/paused/un-superseded halted-rollback rollout
+        // or exceeding `max_version`!
+        let overrides_to_remove: Vec<(String, String)> = self
+            .agent_policy_overrides
+            .iter()
+            .filter_map(|((aid, kind), doc)| {
+                if policy_kind.is_some_and(|k| k != kind) {
+                    return None;
+                }
+                if let Some(mv) = max_version {
+                    let ov_ver = extract_bundle_version(doc).unwrap_or(0);
+                    if ov_ver > mv {
+                        return None;
+                    }
+                }
+                let matches_scope = match &scope {
+                    PolicyScope::Agent(id) => aid == id,
+                    PolicyScope::Service(_) | PolicyScope::Group(_) => {
+                        let doc_scope = extract_bundle_payload(doc)
+                            .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok());
+                        doc_scope.as_ref() == Some(&scope)
+                    }
+                    PolicyScope::Fleet => false,
+                };
+                if !matches_scope {
+                    return None;
+                }
+                if self.is_agent_claimed_by_other_active_rollout(None, aid, kind) {
+                    return None;
+                }
+                Some((aid.clone(), kind.clone()))
+            })
+            .collect();
+        for key in overrides_to_remove {
+            self.agent_policy_overrides.remove(&key);
+        }
+
+        if removed_count > 0 || tombstone_changed {
+            self.persist_store()
+                .map_err(PolicyScopeClearError::Internal)?;
+        }
+
+        Ok((
+            PolicyScopeClearResult {
+                cleared: removed_count > 0,
+                scope: canonical_scope,
+                removed_count,
+                cleared_version,
+            },
+            tombstones_to_propagate,
+        ))
+    }
+
+    /// Collects all persisted bundles a reconnecting sub-Master needs to catch up (`R1-HIGH-03`, `R2A-CRIT-01`):
+    /// - First element: raw `PAYLOAD_TYPE_POLICY_BUNDLE` docs whose inner cryptographic `PolicyScope`
+    ///   matches their storage slot (`Fleet`, `Group`, `Service`, and non-superseded descendant `Agent(id)`),
+    ///   safe for direct persistence on the sub-Master without scope widening;
+    /// - Second element: `(descendant_agent_id, doc)` pairs for explicit-subset `agent_bundles` whose
+    ///   inner `PolicyScope` is broader than `Agent(id)` (e.g. `"fleet"` from `ring_targets`), which
+    ///   the caller wraps in `MasterRingDispatchPayload` so they never widen globally on sub-Masters.
+    /// - Any `agent_bundles[aid][kind]` whose `policy_version` is strictly lower than the highest
+    ///   persisted baseline across `latest_bundles[kind]` (and matching `group_bundles`/`service_bundles`
+    ///   when probe metadata is known from `fleet`/`cascade`) is OMITTED so reconnect catch-up NEVER
+    ///   resurrects stale `agent_policy_overrides` over a higher-version baseline (`R2A-CRIT-01`).
+    pub fn persisted_bundles_for_submaster_catchup(
+        &self,
+        descendant_ids: &BTreeSet<String>,
+        fleet: &FleetRegistry,
+        cascade: &CascadeManager,
+    ) -> (Vec<DsseDoc>, Vec<(String, DsseDoc)>) {
+        let mut raw_docs = Vec::new();
+        let mut wrapped_agent_docs = Vec::new();
+
+        for (kind, doc) in &self.store.latest_bundles {
+            if extract_bundle_payload(doc)
+                .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok())
+                == Some(PolicyScope::Fleet)
+            {
+                raw_docs.push(doc.clone());
+            }
+        }
+        for (grp, inner) in &self.store.group_bundles {
+            for (kind, doc) in inner {
+                if extract_bundle_payload(doc)
+                    .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok())
+                    == Some(PolicyScope::Group(grp.clone()))
+                {
+                    raw_docs.push(doc.clone());
+                }
+            }
+        }
+        for (svc, inner) in &self.store.service_bundles {
+            for (kind, doc) in inner {
+                if extract_bundle_payload(doc)
+                    .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok())
+                    == Some(PolicyScope::Service(svc.clone()))
+                {
+                    raw_docs.push(doc.clone());
+                }
+            }
+        }
+        for aid in descendant_ids {
+            if let Some(inner) = self.store.agent_bundles.get(aid) {
+                let meta = probe_meta_known(aid, fleet, cascade);
+                for (kind, doc) in inner {
+                    let doc_ver = extract_bundle_version(doc).unwrap_or(0);
+                    let mut baseline_ver = self
+                        .store
+                        .latest_bundles
+                        .get(kind)
+                        .and_then(extract_bundle_version)
+                        .unwrap_or(0);
+                    if let Some((_, ref app_name, ref group)) = meta {
+                        if !group.is_empty()
+                            && let Some(g_ver) = self
+                                .store
+                                .group_bundles
+                                .get(group)
+                                .and_then(|m| m.get(kind))
+                                .and_then(extract_bundle_version)
+                        {
+                            baseline_ver = baseline_ver.max(g_ver);
+                        }
+                        if kind == POLICY_KIND_APP
+                            && !app_name.is_empty()
+                            && let Some(s_ver) = self
+                                .store
+                                .service_bundles
+                                .get(app_name)
+                                .and_then(|m| m.get(kind))
+                                .and_then(extract_bundle_version)
+                        {
+                            baseline_ver = baseline_ver.max(s_ver);
+                        }
+                    }
+                    if doc_ver < baseline_ver {
+                        continue;
+                    }
+                    let parsed = extract_bundle_payload(doc)
+                        .and_then(|p| parse_policy_scope(&p.scope, Some(kind)).ok());
+                    if parsed == Some(PolicyScope::Agent(aid.clone())) {
+                        raw_docs.push(doc.clone());
+                    } else {
+                        wrapped_agent_docs.push((aid.clone(), doc.clone()));
+                    }
+                }
+            }
+        }
+        (raw_docs, wrapped_agent_docs)
+    }
+
+    fn is_agent_claimed_by_other_active_rollout(
+        &self,
+        exclude_rollout_id: Option<&str>,
+        agent_id: &str,
+        policy_kind: &str,
+    ) -> bool {
+        self.store.rollouts.iter().any(|(other_id, other)| {
+            if exclude_rollout_id.is_some_and(|ex| other_id == ex)
+                || other.policy_kind != policy_kind
+            {
+                return false;
+            }
+            match &other.state {
+                RolloutState::InProgress { .. } | RolloutState::PausedAwaitingQuorum { .. } => {
+                    other.dispatched_agents.contains(agent_id)
+                }
+                RolloutState::Halted {
+                    rollback_dispatched: true,
+                    ..
+                } => {
+                    other.rollback_agents.contains(agent_id)
+                        && self.is_halted_rollback_active(other, Some(agent_id))
+                }
+                _ => false,
+            }
+        })
+    }
+
+    pub fn latest_fleet_bundle(&self, policy_kind: &str) -> Option<&DsseDoc> {
+        self.store.latest_bundles.get(policy_kind)
+    }
+
+    pub fn scoped_service_bundle(&self, service: &str, policy_kind: &str) -> Option<&DsseDoc> {
+        self.store
+            .service_bundles
+            .get(service)
+            .and_then(|m| m.get(policy_kind))
+    }
+
+    pub fn scoped_group_bundle(&self, group: &str, policy_kind: &str) -> Option<&DsseDoc> {
+        self.store
+            .group_bundles
+            .get(group)
+            .and_then(|m| m.get(policy_kind))
+    }
+
+    pub fn scoped_agent_bundle(&self, agent_id: &str, policy_kind: &str) -> Option<&DsseDoc> {
+        self.store
+            .agent_bundles
+            .get(agent_id)
+            .and_then(|m| m.get(policy_kind))
+    }
+
+    pub fn agent_override_for(&self, agent_id: &str, policy_kind: &str) -> Option<&DsseDoc> {
         self.agent_policy_overrides
             .get(&(agent_id.to_string(), policy_kind.to_string()))
-            .cloned()
-            .or_else(|| self.store.latest_bundles.get(policy_kind).cloned())
     }
 
     pub fn latest_trust_rotation(&self) -> Option<DsseDoc> {
@@ -1414,63 +2705,274 @@ pub fn layer_matches_policy_kind(layer: pb::ProbeLayer, policy_kind: &str) -> bo
     }
 }
 
-fn validate_policy_bundle_scope(
-    scope: &str,
-    single_target_agent: Option<&str>,
-) -> Result<(), String> {
-    let trimmed = scope.trim();
-    if trimmed.is_empty() {
-        return Err("PolicyBundlePayload.scope cannot be empty".into());
+pub(crate) fn extract_bundle_payload(doc: &DsseDoc) -> Option<PolicyBundlePayload> {
+    let pb_env = doc.to_pb().ok()?;
+    serde_json::from_slice::<PolicyBundlePayload>(&pb_env.payload).ok()
+}
+
+pub(crate) fn extract_bundle_version(doc: &DsseDoc) -> Option<u64> {
+    extract_bundle_payload(doc).map(|p| p.policy_version)
+}
+
+fn is_supported_policy_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        POLICY_KIND_LSM | POLICY_KIND_APP | POLICY_KIND_NETWORK | POLICY_KIND_AGENT_CONFIG
+    )
+}
+
+fn upsert_fleet_bundle(
+    map: &mut BTreeMap<String, DsseDoc>,
+    policy_kind: &str,
+    doc: DsseDoc,
+    new_version: u64,
+) -> bool {
+    if let Some(existing) = map.get(policy_kind)
+        && let Some(existing_ver) = extract_bundle_version(existing)
+        && new_version < existing_ver
+    {
+        return false;
     }
-    if trimmed.starts_with("group:") || trimmed.contains('*') {
+    map.insert(policy_kind.to_string(), doc);
+    true
+}
+
+fn upsert_scoped_bundle(
+    map: &mut BTreeMap<String, BTreeMap<String, DsseDoc>>,
+    max_outer: usize,
+    outer_key: &str,
+    policy_kind: &str,
+    doc: DsseDoc,
+    new_version: u64,
+) -> Result<bool, String> {
+    if !map.contains_key(outer_key) && map.len() >= max_outer {
         return Err(format!(
-            "PolicyBundlePayload.scope {trimmed:?} is rejected: probes accept only \"fleet\" or exact target agent_id"
+            "scoped policy bundle store cap exceeded ({max_outer} distinct keys)"
         ));
     }
-    match single_target_agent {
-        None => {
-            if trimmed != "fleet" {
+    let inner = map.entry(outer_key.to_string()).or_default();
+    if let Some(existing) = inner.get(policy_kind)
+        && let Some(existing_ver) = extract_bundle_version(existing)
+        && new_version < existing_ver
+    {
+        return Ok(false);
+    }
+    inner.insert(policy_kind.to_string(), doc);
+    Ok(true)
+}
+
+fn probe_meta_known(
+    id: &str,
+    fleet: &FleetRegistry,
+    cascade: &CascadeManager,
+) -> Option<(pb::ProbeLayer, String, String)> {
+    if let Some(p) = fleet.get(id) {
+        Some((p.probe_layer_enum(), p.app_name.clone(), p.group.clone()))
+    } else if let Some(r) = cascade.get_route(id) {
+        let layer = pb::ProbeLayer::try_from(r.probe_layer).unwrap_or(pb::ProbeLayer::Unspecified);
+        let grp = if r.group.is_empty() {
+            xdr_proto::DEFAULT_GROUP.to_string()
+        } else {
+            r.group.clone()
+        };
+        Some((layer, r.app_name.clone(), grp))
+    } else {
+        None
+    }
+}
+
+fn probe_matches_scope_and_group(
+    layer: pb::ProbeLayer,
+    app_name: &str,
+    group: &str,
+    policy_kind: &str,
+    target_scope: &PolicyScope,
+    target_group: &str,
+) -> bool {
+    if layer == pb::ProbeLayer::Master || !layer_matches_policy_kind(layer, policy_kind) {
+        return false;
+    }
+    match target_scope {
+        PolicyScope::Fleet => target_group == "*" || group == target_group,
+        PolicyScope::Service(svc) => policy_kind == POLICY_KIND_APP && app_name == svc,
+        PolicyScope::Group(grp) => group == grp && (target_group == "*" || target_group == grp),
+        PolicyScope::Agent(_) => true,
+    }
+}
+
+fn validate_rollout_scope_against_cb(
+    target_scope: &PolicyScope,
+    policy_kind: &str,
+    cb: &CircuitBreakerPolicy,
+    fleet: &FleetRegistry,
+    cascade: &CascadeManager,
+) -> Result<(), String> {
+    // R2A-MED-03: fail-closed validation of EVERY explicit ring_targets agent_id.
+    for id in cb.ring_targets.values().flatten() {
+        xdr_proto::parse_scope_target_name("ring_targets agent_id", id)?;
+    }
+
+    match target_scope {
+        PolicyScope::Service(svc) => {
+            if policy_kind != POLICY_KIND_APP {
                 return Err(format!(
-                    "multi-host/group rollout requires PolicyBundlePayload.scope == \"fleet\", got {trimmed:?}"
+                    "service scope {svc:?} is only allowed for {POLICY_KIND_APP:?}, got {policy_kind:?}"
                 ));
             }
-        }
-        Some(target) => {
-            if trimmed != "fleet" && trimmed != target {
+            if cb.target_group != "*" {
                 return Err(format!(
-                    "PolicyBundlePayload.scope {trimmed:?} does not match target agent_id {target:?}"
+                    "service-scoped rollout ({svc:?}) requires circuit_breaker.target_group == \"*\", got {:?}",
+                    cb.target_group
                 ));
+            }
+            for id in cb.ring_targets.values().flatten() {
+                if let Some((layer, app_name, _)) = probe_meta_known(id, fleet, cascade) {
+                    if !layer_matches_policy_kind(layer, policy_kind) {
+                        return Err(format!(
+                            "ring_targets probe {id:?} layer {layer:?} does not match policy_kind {policy_kind:?}"
+                        ));
+                    }
+                    if app_name != *svc {
+                        return Err(format!(
+                            "ring_targets probe {id:?} app_name {app_name:?} does not match service scope {svc:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        PolicyScope::Group(grp) => {
+            if cb.target_group != "*" && cb.target_group != *grp {
+                return Err(format!(
+                    "group-scoped rollout ({grp:?}) conflicts with circuit_breaker.target_group {:?}",
+                    cb.target_group
+                ));
+            }
+            for id in cb.ring_targets.values().flatten() {
+                if let Some((layer, _, group)) = probe_meta_known(id, fleet, cascade) {
+                    if !layer_matches_policy_kind(layer, policy_kind) {
+                        return Err(format!(
+                            "ring_targets probe {id:?} layer {layer:?} does not match policy_kind {policy_kind:?}"
+                        ));
+                    }
+                    if group != *grp {
+                        return Err(format!(
+                            "ring_targets probe {id:?} group {group:?} does not match group scope {grp:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        PolicyScope::Agent(id) => {
+            if cb.target_group != "*" {
+                return Err(format!(
+                    "agent-scoped rollout ({id:?}) requires circuit_breaker.target_group == \"*\", got {:?}",
+                    cb.target_group
+                ));
+            }
+            if !cb.ring_targets.is_empty() {
+                for listed in cb.ring_targets.values().flatten() {
+                    if listed != id {
+                        return Err(format!(
+                            "agent-scoped rollout ({id:?}) conflicts with ring_targets entry {listed:?}"
+                        ));
+                    }
+                    if let Some((layer, _, _)) = probe_meta_known(listed, fleet, cascade)
+                        && !layer_matches_policy_kind(layer, policy_kind)
+                    {
+                        return Err(format!(
+                            "ring_targets probe {listed:?} layer {layer:?} does not match policy_kind {policy_kind:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        PolicyScope::Fleet => {
+            if cb.target_group != "*" {
+                // R2A-MED-01: forbid group-filtered Fleet split-brain; enforce end-to-end cryptographic
+                // group binding by requiring `scope = "group:<target_group>"` when ring_targets is empty.
+                if cb.ring_targets.is_empty() {
+                    return Err(format!(
+                        "fleet-scoped rollout cannot filter by circuit_breaker.target_group ({:?}) without explicit ring_targets; sign the policy bundle with scope \"group:{}\" for end-to-end cryptographic group binding",
+                        cb.target_group, cb.target_group
+                    ));
+                }
+                xdr_proto::parse_group_name(&cb.target_group)?;
+            }
+            for id in cb.ring_targets.values().flatten() {
+                if let Some((layer, _, group)) = probe_meta_known(id, fleet, cascade) {
+                    if !layer_matches_policy_kind(layer, policy_kind) {
+                        return Err(format!(
+                            "ring_targets probe {id:?} layer {layer:?} does not match policy_kind {policy_kind:?}"
+                        ));
+                    }
+                    if cb.target_group != "*" && group != cb.target_group {
+                        return Err(format!(
+                            "ring_targets probe {id:?} group {group:?} does not match circuit_breaker.target_group {:?}",
+                            cb.target_group
+                        ));
+                    }
+                }
             }
         }
     }
     Ok(())
 }
 
-fn validate_concrete_or_fleet_scope(scope: &str) -> Result<(), String> {
-    let trimmed = scope.trim();
-    if trimmed.is_empty() || trimmed.starts_with("group:") || trimmed.contains('*') {
-        return Err(format!(
-            "PolicyBundlePayload.scope {trimmed:?} is invalid (must be \"fleet\" or concrete agent_id)"
-        ));
+fn rollout_targets_scope(rec: &RolloutRecord, clear_scope: &PolicyScope) -> bool {
+    let rec_scope = extract_bundle_payload(&rec.target_bundle)
+        .and_then(|p| parse_policy_scope(&p.scope, Some(&rec.policy_kind)).ok());
+    match clear_scope {
+        PolicyScope::Fleet => rec_scope == Some(PolicyScope::Fleet),
+        PolicyScope::Service(svc) => rec_scope.as_ref() == Some(&PolicyScope::Service(svc.clone())),
+        PolicyScope::Group(grp) => {
+            rec_scope.as_ref() == Some(&PolicyScope::Group(grp.clone()))
+                || (rec_scope == Some(PolicyScope::Fleet)
+                    && rec.circuit_breaker.ring_targets.is_empty()
+                    && rec.circuit_breaker.target_group == *grp)
+        }
+        PolicyScope::Agent(id) => {
+            // R2A-HIGH-02: check unconditionally across both explicit ring_targets AND auto-ringed rollouts!
+            rec_scope.as_ref() == Some(&PolicyScope::Agent(id.clone()))
+                || rec
+                    .circuit_breaker
+                    .ring_targets
+                    .values()
+                    .any(|v| v.iter().any(|x| x == id))
+                || rec.dispatched_agents.contains(id)
+                || rec.rollback_agents.contains(id)
+        }
     }
-    Ok(())
 }
 
 fn resolve_ring_members(
     ring: RolloutRing,
     policy_kind: &str,
+    target_scope: &PolicyScope,
     cb: &CircuitBreakerPolicy,
     fleet: &FleetRegistry,
     cascade: &CascadeManager,
 ) -> Vec<String> {
-    if let Some(explicit) = cb.ring_targets.get(&ring) {
+    if !cb.ring_targets.is_empty() {
+        let Some(explicit) = cb.ring_targets.get(&ring) else {
+            return Vec::new();
+        };
         return explicit
             .iter()
             .filter(|id| {
-                if let Some(p) = fleet.get(id) {
-                    layer_matches_policy_kind(p.probe_layer_enum(), policy_kind)
-                } else if let Some(layer) = cascade.route_probe_layer(id) {
-                    layer_matches_policy_kind(layer, policy_kind)
+                if let PolicyScope::Agent(target_id) = target_scope
+                    && id.as_str() != target_id.as_str()
+                {
+                    return false;
+                }
+                if let Some((layer, app_name, group)) = probe_meta_known(id, fleet, cascade) {
+                    probe_matches_scope_and_group(
+                        layer,
+                        &app_name,
+                        &group,
+                        policy_kind,
+                        target_scope,
+                        &cb.target_group,
+                    )
                 } else {
                     true
                 }
@@ -1478,24 +2980,94 @@ fn resolve_ring_members(
             .cloned()
             .collect();
     }
-    let mut eligible: BTreeSet<String> = fleet
-        .probes_in_group(&cb.target_group)
-        .into_iter()
-        .filter(|id| {
-            fleet
-                .get(id)
-                .is_some_and(|p| layer_matches_policy_kind(p.probe_layer_enum(), policy_kind))
-        })
-        .collect();
-    if cb.target_group == "*" {
-        for r in cascade.all_routes() {
-            let layer =
-                pb::ProbeLayer::try_from(r.probe_layer).unwrap_or(pb::ProbeLayer::Unspecified);
-            if layer != pb::ProbeLayer::Master && layer_matches_policy_kind(layer, policy_kind) {
-                eligible.insert(r.agent_id.clone());
+
+    let mut eligible: BTreeSet<String> = BTreeSet::new();
+    match target_scope {
+        PolicyScope::Agent(id) => {
+            let layer_ok = match probe_meta_known(id, fleet, cascade) {
+                Some((layer, _, _)) => {
+                    layer != pb::ProbeLayer::Master && layer_matches_policy_kind(layer, policy_kind)
+                }
+                None => true,
+            };
+            if layer_ok {
+                eligible.insert(id.clone());
+            }
+        }
+        PolicyScope::Service(svc) => {
+            if policy_kind == POLICY_KIND_APP {
+                for p in fleet.all_probes() {
+                    if !p.is_sub_master()
+                        && layer_matches_policy_kind(p.probe_layer_enum(), policy_kind)
+                        && p.app_name == *svc
+                    {
+                        eligible.insert(p.agent_id);
+                    }
+                }
+                for r in cascade.all_routes() {
+                    let layer = pb::ProbeLayer::try_from(r.probe_layer)
+                        .unwrap_or(pb::ProbeLayer::Unspecified);
+                    if layer != pb::ProbeLayer::Master
+                        && layer_matches_policy_kind(layer, policy_kind)
+                        && r.app_name == *svc
+                    {
+                        eligible.insert(r.agent_id.clone());
+                    }
+                }
+            }
+        }
+        PolicyScope::Group(grp) => {
+            for p in fleet.all_probes() {
+                if !p.is_sub_master()
+                    && layer_matches_policy_kind(p.probe_layer_enum(), policy_kind)
+                    && p.group == *grp
+                {
+                    eligible.insert(p.agent_id);
+                }
+            }
+            for r in cascade.all_routes() {
+                let layer =
+                    pb::ProbeLayer::try_from(r.probe_layer).unwrap_or(pb::ProbeLayer::Unspecified);
+                let route_group = if r.group.is_empty() {
+                    xdr_proto::DEFAULT_GROUP
+                } else {
+                    r.group.as_str()
+                };
+                if layer != pb::ProbeLayer::Master
+                    && layer_matches_policy_kind(layer, policy_kind)
+                    && route_group == grp.as_str()
+                {
+                    eligible.insert(r.agent_id.clone());
+                }
+            }
+        }
+        PolicyScope::Fleet => {
+            for p in fleet.all_probes() {
+                if !p.is_sub_master()
+                    && layer_matches_policy_kind(p.probe_layer_enum(), policy_kind)
+                    && (cb.target_group == "*" || p.group == cb.target_group)
+                {
+                    eligible.insert(p.agent_id);
+                }
+            }
+            for r in cascade.all_routes() {
+                let layer =
+                    pb::ProbeLayer::try_from(r.probe_layer).unwrap_or(pb::ProbeLayer::Unspecified);
+                let route_group = if r.group.is_empty() {
+                    xdr_proto::DEFAULT_GROUP
+                } else {
+                    r.group.as_str()
+                };
+                if layer != pb::ProbeLayer::Master
+                    && layer_matches_policy_kind(layer, policy_kind)
+                    && (cb.target_group == "*" || route_group == cb.target_group.as_str())
+                {
+                    eligible.insert(r.agent_id.clone());
+                }
             }
         }
     }
+
     let all: Vec<String> = eligible.into_iter().collect();
     if all.is_empty() {
         return Vec::new();
@@ -1801,12 +3373,22 @@ mod tests {
         }
 
         let valid_v1 = r#"{"version": 1, "mode": "observe_only", "rules": []}"#;
-        // 1. Reject "group:*" scope and mismatched single-host scope!
+        // 1. Validate PolicyScope preflight: valid group scope passes, wildcard/unknown/wrong-kind
+        //    and single-host scope on multi-host rollout are rejected!
         let group_scope = sign_policy_with_scope(&sk, "group:prod", POLICY_KIND_LSM, 1, valid_v1);
         assert!(
             mgr.verify_policy_bundle_preflight(&group_scope, POLICY_KIND_LSM)
-                .is_err()
+                .is_ok(),
+            "valid group:<name> scope must be accepted on multi-host preflight"
         );
+        for bad_scope in ["group:*", "tenant:foo", "service:crm/espocrm"] {
+            let bad_doc = sign_policy_with_scope(&sk, bad_scope, POLICY_KIND_LSM, 1, valid_v1);
+            assert!(
+                mgr.verify_policy_bundle_preflight(&bad_doc, POLICY_KIND_LSM)
+                    .is_err(),
+                "invalid scope {bad_scope:?} for lsm_policy must be rejected"
+            );
+        }
         let single_scope = sign_policy_with_scope(&sk, "host-1", POLICY_KIND_LSM, 1, valid_v1);
         assert!(
             mgr.verify_policy_bundle_preflight(&single_scope, POLICY_KIND_LSM)
@@ -1828,6 +3410,24 @@ mod tests {
                 Some("host-1")
             )
             .is_ok()
+        );
+        let prefixed_agent =
+            sign_policy_with_scope(&sk, "agent:host-1", POLICY_KIND_LSM, 1, valid_v1);
+        assert!(
+            mgr.verify_policy_bundle_preflight_for_target(
+                &prefixed_agent,
+                POLICY_KIND_LSM,
+                Some("host-1")
+            )
+            .is_ok()
+        );
+        assert!(
+            mgr.verify_policy_bundle_preflight_for_target(
+                &prefixed_agent,
+                POLICY_KIND_LSM,
+                Some("host-2")
+            )
+            .is_err()
         );
 
         // 2. Inline OpenC2 XdrPolicy with bundle_dsse=None containing self-locking /bin/bash MUST fail pre-flight!
@@ -2328,6 +3928,1006 @@ mod tests {
             "legacy non-UUID isolation doc must be pruned"
         );
         assert!(mgr.drain_envelopes("host-1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_rollouts_isolation_version_first_resolution_clear_caps_and_v012_compat() {
+        let dir = std::env::temp_dir().join(format!("xdr-rollout-scoped-{}", uuid::Uuid::new_v4()));
+        let sk = SigningKey::from_bytes(&[47u8; 32]);
+        let mut mgr = RolloutManager::open(&dir, None, Some(trust_for(&sk))).unwrap();
+        let cas = CascadeManager::open("M", &dir, Vec::new(), Default::default()).unwrap();
+        let mut fleet = FleetRegistry::new(16, 1800, 3600);
+        let now = 1_700_000_000_000u64;
+
+        let register_app = |fleet: &mut FleetRegistry, id: &str, app: &str, grp: &str| {
+            let mut labels = BTreeMap::new();
+            labels.insert("group".into(), grp.into());
+            fleet
+                .register(
+                    &PeerIdentity::plaintext("10.10.0.5:50000".parse().unwrap()),
+                    RegistrationInput {
+                        requested_agent_id: Some(id.into()),
+                        hostname: id.into(),
+                        probe_layer: pb::ProbeLayer::Application as i32,
+                        app_name: app.into(),
+                        labels,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+        };
+        register_app(&mut fleet, "agent-a", "crm/espocrm", "prod");
+        register_app(&mut fleet, "agent-pay", "payments-api", "prod");
+        fleet
+            .register(
+                &PeerIdentity::plaintext("10.10.0.6:50000".parse().unwrap()),
+                RegistrationInput {
+                    requested_agent_id: Some("host-1".into()),
+                    hostname: "host-1".into(),
+                    probe_layer: pb::ProbeLayer::Host as i32,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+
+        let app_json = |v: u64| format!(r#"{{"version":{v},"mode":"observe_only"}}"#);
+        let lsm_json = |v: u64| format!(r#"{{"version":{v},"mode":"observe_only","rules":[]}}"#);
+
+        let app_fleet_v1 = sign_policy_with_scope(&sk, "fleet", POLICY_KIND_APP, 1, &app_json(1));
+        let app_crm_v2 =
+            sign_policy_with_scope(&sk, "service:crm/espocrm", POLICY_KIND_APP, 2, &app_json(2));
+        let app_agent_a_v3 =
+            sign_policy_with_scope(&sk, "agent:agent-a", POLICY_KIND_APP, 3, &app_json(3));
+        let app_fleet_v5 = sign_policy_with_scope(&sk, "fleet", POLICY_KIND_APP, 5, &app_json(5));
+        let app_crm_v6 =
+            sign_policy_with_scope(&sk, "service:crm/espocrm", POLICY_KIND_APP, 6, &app_json(6));
+
+        // 0. Validation matrix rejections (R1-HIGH-03, R1-HIGH-04):
+        //    - service scope on lsm_policy rejected
+        let bad_lsm_svc =
+            sign_policy_with_scope(&sk, "service:crm/espocrm", POLICY_KIND_LSM, 1, &lsm_json(1));
+        assert!(
+            mgr.submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("bad-lsm-svc".into()),
+                    policy_kind: POLICY_KIND_LSM.into(),
+                    target_bundle: bad_lsm_svc,
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy::default(),
+                },
+                &fleet,
+                &cas,
+                now,
+            )
+            .is_err()
+        );
+        //    - service scope with target_group != "*" rejected
+        assert!(
+            mgr.submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("bad-svc-grp".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: app_crm_v2.clone(),
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy {
+                        target_group: "prod".into(),
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                now,
+            )
+            .is_err()
+        );
+        //    - service scope with mismatched ring_targets app_name rejected
+        let mut bad_rt = BTreeMap::new();
+        bad_rt.insert(RolloutRing::Canary, vec!["agent-pay".into()]);
+        assert!(
+            mgr.submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("bad-svc-rt".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: app_crm_v2.clone(),
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy {
+                        ring_targets: bad_rt,
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                now,
+            )
+            .is_err()
+        );
+        //    - service scope with mismatched service rollback bundle rejected
+        let bad_other_svc_v9 = sign_policy_with_scope(
+            &sk,
+            "service:payments-api",
+            POLICY_KIND_APP,
+            9,
+            &app_json(9),
+        );
+        assert!(
+            mgr.submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("bad-svc-rb".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: app_crm_v2.clone(),
+                    rollback_bundle: Some(bad_other_svc_v9),
+                    circuit_breaker: CircuitBreakerPolicy::default(),
+                },
+                &fleet,
+                &cas,
+                now,
+            )
+            .is_err()
+        );
+        //    - group scope with conflicting target_group rejected
+        let grp_prod_v1 =
+            sign_policy_with_scope(&sk, "group:prod", POLICY_KIND_APP, 1, &app_json(1));
+        assert!(
+            mgr.submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("bad-grp-conflict".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: grp_prod_v1,
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy {
+                        target_group: "staging".into(),
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                now,
+            )
+            .is_err()
+        );
+        //    - agent scope with conflicting ring_targets rejected
+        let mut bad_agent_rt = BTreeMap::new();
+        bad_agent_rt.insert(RolloutRing::Canary, vec!["agent-pay".into()]);
+        assert!(
+            mgr.submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("bad-agent-rt".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: app_agent_a_v3.clone(),
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy {
+                        ring_targets: bad_agent_rt,
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                now,
+            )
+            .is_err()
+        );
+
+        let drive_to_completion = |mgr: &mut RolloutManager,
+                                   fleet: &mut FleetRegistry,
+                                   cas: &CascadeManager,
+                                   rid: &str,
+                                   agents: &[&str],
+                                   ver: u64,
+                                   ts: &mut u64| {
+            for _ in 0..8 {
+                for &aid in agents {
+                    fleet
+                        .record_health(
+                            aid,
+                            ParsedHealthUpdate {
+                                app_policy_version: Some(ver),
+                                ..Default::default()
+                            },
+                            *ts,
+                        )
+                        .unwrap();
+                }
+                *ts += 1000;
+                let _ = mgr.evaluate_rollouts(fleet, cas, *ts).unwrap();
+                if matches!(
+                    mgr.get_rollout(rid).unwrap().state,
+                    RolloutState::Completed { .. }
+                ) {
+                    return;
+                }
+            }
+            panic!("rollout {rid} did not complete");
+        };
+
+        let mut ts = now + 1000;
+
+        // 1. Complete global fleet v1 -> persisted in latest_bundles
+        mgr.submit_rollout(
+            RolloutSubmission {
+                rollout_id: Some("r-fleet-v1".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: app_fleet_v1.clone(),
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            },
+            &fleet,
+            &cas,
+            ts,
+        )
+        .unwrap();
+        drive_to_completion(
+            &mut mgr,
+            &mut fleet,
+            &cas,
+            "r-fleet-v1",
+            &["agent-a", "agent-pay"],
+            1,
+            &mut ts,
+        );
+        assert_eq!(
+            mgr.latest_fleet_bundle(POLICY_KIND_APP),
+            Some(&app_fleet_v1)
+        );
+
+        // 2. Complete scoped service:crm/espocrm v2 -> does NOT overwrite latest_bundles (still v1)!
+        mgr.submit_rollout(
+            RolloutSubmission {
+                rollout_id: Some("r-crm-v2".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: app_crm_v2.clone(),
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            },
+            &fleet,
+            &cas,
+            ts,
+        )
+        .unwrap();
+        // While active, clearing service:crm/espocrm MUST return Conflict!
+        assert!(matches!(
+            mgr.clear_policy_scope("service:crm/espocrm", Some(POLICY_KIND_APP)),
+            Err(PolicyScopeClearError::Conflict(_))
+        ));
+        drive_to_completion(
+            &mut mgr,
+            &mut fleet,
+            &cas,
+            "r-crm-v2",
+            &["agent-a"],
+            2,
+            &mut ts,
+        );
+        assert_eq!(
+            mgr.latest_fleet_bundle(POLICY_KIND_APP),
+            Some(&app_fleet_v1)
+        );
+        assert_eq!(
+            mgr.scoped_service_bundle("crm/espocrm", POLICY_KIND_APP),
+            Some(&app_crm_v2)
+        );
+        assert!(
+            mgr.agent_override_for("agent-a", POLICY_KIND_APP).is_none(),
+            "R1-CRIT-02: completed rollout must clear matching agent_policy_overrides"
+        );
+
+        // 3. Complete single-agent agent:agent-a v3 (without explicit ring_targets!) -> keyed by bare "agent-a", does NOT overwrite fleet v1 or service v2!
+        mgr.submit_rollout(
+            RolloutSubmission {
+                rollout_id: Some("r-agent-a-v3".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: app_agent_a_v3.clone(),
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            },
+            &fleet,
+            &cas,
+            ts,
+        )
+        .unwrap();
+        drive_to_completion(
+            &mut mgr,
+            &mut fleet,
+            &cas,
+            "r-agent-a-v3",
+            &["agent-a"],
+            3,
+            &mut ts,
+        );
+        assert_eq!(
+            mgr.latest_fleet_bundle(POLICY_KIND_APP),
+            Some(&app_fleet_v1)
+        );
+        assert_eq!(
+            mgr.scoped_service_bundle("crm/espocrm", POLICY_KIND_APP),
+            Some(&app_crm_v2)
+        );
+        assert_eq!(
+            mgr.scoped_agent_bundle("agent-a", POLICY_KIND_APP),
+            Some(&app_agent_a_v3)
+        );
+
+        // 4. Restart RolloutManager -> verify persistence & container recreate resolution!
+        let mut reopened = RolloutManager::open(&dir, None, Some(trust_for(&sk))).unwrap();
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "agent-a",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(app_agent_a_v3.clone())
+        );
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "agent-crm-new",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(app_crm_v2.clone()),
+            "recreated pod with new UUID must inherit persisted service_bundles[crm/espocrm] v2"
+        );
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "agent-pay",
+                pb::ProbeLayer::Application,
+                "payments-api",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(app_fleet_v1.clone())
+        );
+        // Host layer probe must NEVER receive app_policy!
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "host-1",
+                pb::ProbeLayer::Host,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            None
+        );
+
+        // 5. Emergency global fleet v5 beats stale service v2 AND stale agent v3 (R1-CRIT-02)!
+        reopened
+            .submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("r-fleet-v5".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: app_fleet_v5.clone(),
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy {
+                        bake_secs: 0,
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                ts,
+            )
+            .unwrap();
+        drive_to_completion(
+            &mut reopened,
+            &mut fleet,
+            &cas,
+            "r-fleet-v5",
+            &["agent-a", "agent-pay"],
+            5,
+            &mut ts,
+        );
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "agent-crm-v5",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(app_fleet_v5.clone()),
+            "R1-CRIT-02: higher-version global fleet v5 MUST win over stale service:crm/espocrm v2"
+        );
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "agent-a",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(app_fleet_v5.clone()),
+            "R1-CRIT-02: higher-version global fleet v5 MUST win over stale agent-a v3"
+        );
+
+        // Newer scoped service v6 beats fleet v5; equal-version tiebreak prefers narrower scope!
+        reopened
+            .record_cascaded_policy_bundle(
+                &PolicyScope::Service("crm/espocrm".into()),
+                POLICY_KIND_APP,
+                6,
+                app_crm_v6.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "agent-crm-v6",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(app_crm_v6.clone())
+        );
+
+        // 6. clear_policy_scope rejects "fleet" and clears service:crm/espocrm with cleared_version=Some(6)
+        assert!(matches!(
+            reopened.clear_policy_scope("fleet", None),
+            Err(PolicyScopeClearError::InvalidArgument(_))
+        ));
+        let cleared = reopened
+            .clear_policy_scope("service:crm/espocrm", Some(POLICY_KIND_APP))
+            .unwrap();
+        assert!(cleared.cleared);
+        assert_eq!(cleared.scope, "service:crm/espocrm");
+        assert_eq!(cleared.removed_count, 1);
+        assert_eq!(cleared.cleared_version, Some(6));
+        assert_eq!(
+            reopened.desired_bundle_for_probe(
+                "agent-crm-after-clear",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(app_fleet_v5.clone())
+        );
+
+        // 7. Backward compatibility: load a v0.1.2 rollouts.json WITHOUT agent_bundles/service_bundles/group_bundles!
+        let dir_compat =
+            std::env::temp_dir().join(format!("xdr-rollout-v012-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir_compat).unwrap();
+        let v012_json = serde_json::json!({
+            "rollouts": {},
+            "dispatched_commands": {},
+            "latest_trust_rotation": null,
+            "latest_bundles": {
+                "app_policy": app_fleet_v1,
+            },
+            "workload_isolation_commands": {}
+        });
+        std::fs::write(
+            dir_compat.join("rollouts.json"),
+            serde_json::to_vec_pretty(&v012_json).unwrap(),
+        )
+        .unwrap();
+        let compat_mgr = RolloutManager::open(&dir_compat, None, Some(trust_for(&sk))).unwrap();
+        assert_eq!(
+            compat_mgr.desired_bundle_for_probe(
+                "any-app",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "default",
+                POLICY_KIND_APP,
+            ),
+            Some(app_fleet_v1.clone())
+        );
+
+        // 8. Scoped bundle map cap enforcement (R1-MED-01): 1,025th distinct service key is rejected!
+        for i in 0..MAX_SCOPED_SERVICE_BUNDLES {
+            reopened
+                .store
+                .service_bundles
+                .entry(format!("svc-cap-{i}"))
+                .or_default()
+                .insert(POLICY_KIND_APP.into(), app_crm_v2.clone());
+        }
+        let overflow_svc = sign_policy_with_scope(
+            &sk,
+            "service:svc-cap-overflow",
+            POLICY_KIND_APP,
+            2,
+            &app_json(2),
+        );
+        assert!(
+            reopened
+                .record_cascaded_policy_bundle(
+                    &PolicyScope::Service("svc-cap-overflow".into()),
+                    POLICY_KIND_APP,
+                    2,
+                    overflow_svc.clone(),
+                )
+                .is_err(),
+            "R1-MED-01: exceeding MAX_SCOPED_SERVICE_BUNDLES must fail closed"
+        );
+        assert!(
+            reopened
+                .submit_rollout(
+                    RolloutSubmission {
+                        rollout_id: Some("r-overflow-svc".into()),
+                        policy_kind: POLICY_KIND_APP.into(),
+                        target_bundle: overflow_svc,
+                        rollback_bundle: None,
+                        circuit_breaker: CircuitBreakerPolicy::default(),
+                    },
+                    &fleet,
+                    &cas,
+                    ts,
+                )
+                .is_err(),
+            "R1-MED-01: submit_rollout must reject new service scope when cap is reached"
+        );
+        // Updating an EXISTING key within the cap still succeeds monotonically!
+        assert!(
+            reopened
+                .record_cascaded_policy_bundle(
+                    &PolicyScope::Service("svc-cap-0".into()),
+                    POLICY_KIND_APP,
+                    6,
+                    app_crm_v6,
+                )
+                .is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir_compat);
+    }
+
+    #[test]
+    fn gate_r2_scope_a_adversarial_regressions() {
+        let dir = std::env::temp_dir().join(format!("xdr-rollout-r2a-{}", uuid::Uuid::new_v4()));
+        let sk = SigningKey::from_bytes(&[73u8; 32]);
+        let mut mgr = RolloutManager::open(&dir, None, Some(trust_for(&sk))).unwrap();
+        let cas = CascadeManager::open("M", &dir, Vec::new(), Default::default()).unwrap();
+        let mut fleet = FleetRegistry::new(16, 1800, 3600);
+        let now = 1_700_000_000_000u64;
+
+        let register_app = |fleet: &mut FleetRegistry, id: &str, app: &str, grp: &str| {
+            let mut labels = BTreeMap::new();
+            labels.insert("group".into(), grp.into());
+            fleet
+                .register(
+                    &PeerIdentity::plaintext("10.20.0.5:50000".parse().unwrap()),
+                    RegistrationInput {
+                        requested_agent_id: Some(id.into()),
+                        hostname: id.into(),
+                        probe_layer: pb::ProbeLayer::Application as i32,
+                        app_name: app.into(),
+                        labels,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .unwrap();
+        };
+        register_app(&mut fleet, "agent-a", "crm/espocrm", "prod");
+        register_app(&mut fleet, "agent-b", "crm/espocrm", "prod");
+        register_app(&mut fleet, "agent-other", "payments-api", "staging");
+
+        let app_json = |v: u64| format!(r#"{{"version":{v},"mode":"observe_only"}}"#);
+        let fleet_v1 = sign_policy_with_scope(&sk, "fleet", POLICY_KIND_APP, 1, &app_json(1));
+        let fleet_v2 = sign_policy_with_scope(&sk, "fleet", POLICY_KIND_APP, 2, &app_json(2));
+        let fleet_v5 = sign_policy_with_scope(&sk, "fleet", POLICY_KIND_APP, 5, &app_json(5));
+        let fleet_v6 = sign_policy_with_scope(&sk, "fleet", POLICY_KIND_APP, 6, &app_json(6));
+        let crm_v2 =
+            sign_policy_with_scope(&sk, "service:crm/espocrm", POLICY_KIND_APP, 2, &app_json(2));
+        let crm_v3 =
+            sign_policy_with_scope(&sk, "service:crm/espocrm", POLICY_KIND_APP, 3, &app_json(3));
+        let crm_v4 =
+            sign_policy_with_scope(&sk, "service:crm/espocrm", POLICY_KIND_APP, 4, &app_json(4));
+        let crm_v7 =
+            sign_policy_with_scope(&sk, "service:crm/espocrm", POLICY_KIND_APP, 7, &app_json(7));
+
+        let drive_complete = |mgr: &mut RolloutManager,
+                              fleet: &mut FleetRegistry,
+                              cas: &CascadeManager,
+                              rid: &str,
+                              agents: &[&str],
+                              ver: u64,
+                              ts: &mut u64| {
+            for _ in 0..8 {
+                for &aid in agents {
+                    fleet
+                        .record_health(
+                            aid,
+                            ParsedHealthUpdate {
+                                app_policy_version: Some(ver),
+                                ..Default::default()
+                            },
+                            *ts,
+                        )
+                        .unwrap();
+                }
+                *ts += 1000;
+                let _ = mgr.evaluate_rollouts(fleet, cas, *ts).unwrap();
+                if matches!(
+                    mgr.get_rollout(rid).unwrap().state,
+                    RolloutState::Completed { .. }
+                ) {
+                    return;
+                }
+            }
+            panic!("rollout {rid} did not complete");
+        };
+
+        // 1. R2A-MED-01: Fleet with target_group != "*" and empty ring_targets MUST be rejected!
+        let err_m1 = mgr
+            .submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("r-fleet-grp-split".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: fleet_v1.clone(),
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy {
+                        target_group: "prod".into(),
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                now,
+            )
+            .unwrap_err();
+        assert!(
+            err_m1.contains("group:prod"),
+            "R2A-MED-01 error must direct caller to sign with scope \"group:prod\", got: {err_m1}"
+        );
+
+        // 2. R2A-MED-03: Every explicit ring_targets ID MUST pass parse_scope_target_name!
+        for bad_id in [
+            "",
+            "fleet",
+            "agent:agent-a",
+            "bad*agent",
+            "bad\nagent",
+            " leading",
+            &"a".repeat(129),
+        ] {
+            let mut rt = BTreeMap::new();
+            rt.insert(RolloutRing::Canary, vec![bad_id.to_string()]);
+            assert!(
+                mgr.submit_rollout(
+                    RolloutSubmission {
+                        rollout_id: Some(format!("r-bad-rt-{}", bad_id.len())),
+                        policy_kind: POLICY_KIND_APP.into(),
+                        target_bundle: fleet_v1.clone(),
+                        rollback_bundle: None,
+                        circuit_breaker: CircuitBreakerPolicy {
+                            ring_targets: rt,
+                            ..Default::default()
+                        },
+                    },
+                    &fleet,
+                    &cas,
+                    now,
+                )
+                .is_err(),
+                "R2A-MED-03 must reject invalid ring_targets ID {bad_id:?}"
+            );
+        }
+
+        // 3. R2A-HIGH-02: Auto-ringed rollout (ring_targets empty) MUST block clear_policy_scope("agent:<id>") with 409!
+        let mut ts = now + 1000;
+        let auto_rec = mgr
+            .submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("r-auto-crm-v2".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: crm_v2.clone(),
+                    rollback_bundle: Some(crm_v3.clone()),
+                    circuit_breaker: CircuitBreakerPolicy {
+                        min_degraded_count: 1,
+                        max_degraded_ratio: 0.5,
+                        bake_secs: 0,
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                ts,
+            )
+            .unwrap();
+        assert!(auto_rec.circuit_breaker.ring_targets.is_empty());
+        let first_dispatched = auto_rec.active_ring_members[0].clone();
+        assert!(
+            matches!(
+                mgr.clear_policy_scope(&format!("agent:{first_dispatched}"), Some(POLICY_KIND_APP)),
+                Err(PolicyScopeClearError::Conflict(_))
+            ),
+            "R2A-HIGH-02: clear_policy_scope(\"agent:<id>\") must return 409 Conflict for active auto-ringed rollout"
+        );
+        assert!(
+            mgr.agent_override_for(&first_dispatched, POLICY_KIND_APP)
+                .is_some(),
+            "R2A-HIGH-02: active auto-ringed override must remain intact after rejected clear"
+        );
+
+        // 4. R2A-HIGH-01: Trip Halted rollback (v3) on r-auto-crm-v2, then verify:
+        //    (a) un-superseded Halted blocks clear_policy_scope for BOTH service and affected agent (409);
+        //    (b) newer InProgress v4 survives restart WITHOUT regressing to v3;
+        //    (c) newer Completed v4 survives restart WITHOUT resurrecting v3 AND unlocks clear_policy_scope (200);
+        //    (d) after clear + restart (even if Completed rollout is pruned!), old Halted v3 NEVER resurrects!
+        ts += 1000;
+        fleet
+            .record_health(
+                &first_dispatched,
+                ParsedHealthUpdate {
+                    explicit_degraded: true,
+                    degraded_reason: Some("bad canary".into()),
+                    ..Default::default()
+                },
+                ts,
+            )
+            .unwrap();
+        let halt_rep = mgr.evaluate_rollouts(&fleet, &cas, ts).unwrap();
+        assert_eq!(halt_rep.halted_rollouts, vec!["r-auto-crm-v2".to_string()]);
+        assert!(
+            matches!(
+                mgr.clear_policy_scope("service:crm/espocrm", Some(POLICY_KIND_APP)),
+                Err(PolicyScopeClearError::Conflict(_))
+            ),
+            "un-superseded Halted rollback must block service clear with 409"
+        );
+        assert!(
+            matches!(
+                mgr.clear_policy_scope(&format!("agent:{first_dispatched}"), Some(POLICY_KIND_APP)),
+                Err(PolicyScopeClearError::Conflict(_))
+            ),
+            "R2A-HIGH-02: un-superseded auto-ringed Halted rollback must block agent clear with 409"
+        );
+
+        // Recover probe health and launch newer v4 rollout (InProgress)
+        ts += 1000;
+        fleet
+            .record_health(
+                &first_dispatched,
+                ParsedHealthUpdate {
+                    explicit_degraded: false,
+                    ..Default::default()
+                },
+                ts,
+            )
+            .unwrap();
+        mgr.submit_rollout(
+            RolloutSubmission {
+                rollout_id: Some("r-crm-v4".into()),
+                policy_kind: POLICY_KIND_APP.into(),
+                target_bundle: crm_v4.clone(),
+                rollback_bundle: None,
+                circuit_breaker: CircuitBreakerPolicy {
+                    bake_secs: 0,
+                    ..Default::default()
+                },
+            },
+            &fleet,
+            &cas,
+            ts,
+        )
+        .unwrap();
+
+        // Restart while v4 is InProgress: MUST keep v4 override (NEVER regress to halted v3!)
+        let mut reopened_inprog = RolloutManager::open(&dir, None, Some(trust_for(&sk))).unwrap();
+        assert_eq!(
+            reopened_inprog.desired_bundle_for_probe(
+                &first_dispatched,
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(crm_v4.clone()),
+            "R2A-HIGH-01: restart during newer InProgress v4 MUST NOT regress to historical Halted v3"
+        );
+
+        // Complete v4 and restart again: MUST serve v4 AND allow clear_policy_scope (NOT permanent 409!)
+        drive_complete(
+            &mut reopened_inprog,
+            &mut fleet,
+            &cas,
+            "r-crm-v4",
+            &["agent-a", "agent-b"],
+            4,
+            &mut ts,
+        );
+        let mut reopened_done = RolloutManager::open(&dir, None, Some(trust_for(&sk))).unwrap();
+        assert!(
+            reopened_done
+                .agent_override_for(&first_dispatched, POLICY_KIND_APP)
+                .is_none(),
+            "R2A-HIGH-01: superseded Halted v3 must NOT re-populate agent_policy_overrides on restart"
+        );
+        assert_eq!(
+            reopened_done.desired_bundle_for_probe(
+                &first_dispatched,
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+            ),
+            Some(crm_v4.clone())
+        );
+
+        // R2A-HIGH-01 & R2A-HIGH-03: clear_policy_scope succeeds and persists tombstone (v4)
+        let cleared_crm = reopened_done
+            .clear_policy_scope("service:crm/espocrm", Some(POLICY_KIND_APP))
+            .unwrap();
+        assert!(cleared_crm.cleared);
+        assert_eq!(cleared_crm.cleared_version, Some(4));
+        assert_eq!(
+            reopened_done.persisted_cleared_scope_tombstones(),
+            vec![(
+                "service:crm/espocrm".to_string(),
+                POLICY_KIND_APP.to_string(),
+                4
+            )]
+        );
+        // Simulate r-crm-v4 being evicted by terminal pruning while r-auto-crm-v2 (Halted v3) remains!
+        reopened_done.store.rollouts.remove("r-crm-v4");
+        reopened_done.persist_store().unwrap();
+        let mut reopened_after_clear =
+            RolloutManager::open(&dir, None, Some(trust_for(&sk))).unwrap();
+        assert!(
+            reopened_after_clear
+                .agent_override_for(&first_dispatched, POLICY_KIND_APP)
+                .is_none(),
+            "R2A-HIGH-01: cleared tombstone v4 > halted v3 must keep halted v3 suppressed even if Completed rollout was pruned"
+        );
+
+        // 5. R2A-HIGH-03: Monotonic tombstone semantics (reject stale v2, clear tombstone on v7 > v4,
+        //    and version-bounded clear refuses to delete v7 when cleared_max_version = Some(4))
+        reopened_after_clear
+            .record_cascaded_policy_bundle(
+                &PolicyScope::Service("crm/espocrm".into()),
+                POLICY_KIND_APP,
+                2,
+                crm_v2.clone(),
+            )
+            .unwrap();
+        assert!(
+            reopened_after_clear
+                .scoped_service_bundle("crm/espocrm", POLICY_KIND_APP)
+                .is_none(),
+            "R2A-HIGH-03: stale cascaded v2 <= tombstone v4 must not resurrect cleared scope"
+        );
+        reopened_after_clear
+            .record_cascaded_policy_bundle(
+                &PolicyScope::Service("crm/espocrm".into()),
+                POLICY_KIND_APP,
+                7,
+                crm_v7.clone(),
+            )
+            .unwrap();
+        assert_eq!(
+            reopened_after_clear.scoped_service_bundle("crm/espocrm", POLICY_KIND_APP),
+            Some(&crm_v7)
+        );
+        assert!(
+            reopened_after_clear
+                .persisted_cleared_scope_tombstones()
+                .is_empty(),
+            "R2A-HIGH-03: strictly newer persisted v7 > v4 must remove tombstone"
+        );
+        let (stale_clear_res, _) = reopened_after_clear
+            .clear_policy_scope_with_max_version(
+                "service:crm/espocrm",
+                Some(POLICY_KIND_APP),
+                Some(4),
+            )
+            .unwrap();
+        assert!(!stale_clear_res.cleared);
+        assert_eq!(
+            reopened_after_clear.scoped_service_bundle("crm/espocrm", POLICY_KIND_APP),
+            Some(&crm_v7),
+            "R2A-HIGH-03: stale MasterScopeClearPayload(cleared_max_version=4) must NOT delete newer local v7"
+        );
+
+        // 6. R2A-CRIT-01: Sub-Master catch-up omits stale agent_bundles under higher baseline &
+        //    set_agent_policy_override_if_not_superseded rejects v2 over v5 while allowing rollback v6 > v5!
+        reopened_after_clear
+            .clear_policy_scope("service:crm/espocrm", Some(POLICY_KIND_APP))
+            .unwrap();
+        let mut subset_rt = BTreeMap::new();
+        subset_rt.insert(RolloutRing::Canary, vec!["agent-a".into()]);
+        reopened_after_clear
+            .submit_rollout(
+                RolloutSubmission {
+                    rollout_id: Some("r-subset-v2".into()),
+                    policy_kind: POLICY_KIND_APP.into(),
+                    target_bundle: fleet_v2.clone(),
+                    rollback_bundle: None,
+                    circuit_breaker: CircuitBreakerPolicy {
+                        ring_targets: subset_rt,
+                        bake_secs: 0,
+                        ..Default::default()
+                    },
+                },
+                &fleet,
+                &cas,
+                ts,
+            )
+            .unwrap();
+        drive_complete(
+            &mut reopened_after_clear,
+            &mut fleet,
+            &cas,
+            "r-subset-v2",
+            &["agent-a"],
+            2,
+            &mut ts,
+        );
+        assert_eq!(
+            reopened_after_clear.scoped_agent_bundle("agent-a", POLICY_KIND_APP),
+            Some(&fleet_v2)
+        );
+        // Emergency global Fleet v5 completes!
+        reopened_after_clear
+            .record_cascaded_policy_bundle(
+                &PolicyScope::Fleet,
+                POLICY_KIND_APP,
+                5,
+                fleet_v5.clone(),
+            )
+            .unwrap();
+        let descendants: BTreeSet<String> = ["agent-a".to_string()].into_iter().collect();
+        let (raw_docs, wrapped_agent_docs) = reopened_after_clear
+            .persisted_bundles_for_submaster_catchup(&descendants, &fleet, &cas);
+        assert!(
+            raw_docs.contains(&fleet_v5),
+            "catch-up must include emergency Fleet v5"
+        );
+        assert!(
+            wrapped_agent_docs.is_empty(),
+            "R2A-CRIT-01: catch-up MUST omit stale agent_bundles[agent-a] v2 when latest_bundles has v5"
+        );
+        // Directly calling set_agent_policy_override_if_not_superseded with stale v2 over v5 returns false!
+        assert!(
+            !reopened_after_clear.set_agent_policy_override_if_not_superseded(
+                "agent-a",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+                2,
+                fleet_v2.clone(),
+            ),
+            "R2A-CRIT-01: stale v2 ring dispatch must NOT overwrite Fleet v5 baseline"
+        );
+        assert!(
+            reopened_after_clear
+                .agent_override_for("agent-a", POLICY_KIND_APP)
+                .is_none()
+        );
+        // Forward-monotonic rollback v6 > v5 MUST succeed!
+        assert!(
+            reopened_after_clear.set_agent_policy_override_if_not_superseded(
+                "agent-a",
+                pb::ProbeLayer::Application,
+                "crm/espocrm",
+                "prod",
+                POLICY_KIND_APP,
+                6,
+                fleet_v6.clone(),
+            ),
+            "R2A-CRIT-01: forward-monotonic v6 > v5 must be accepted"
+        );
+        assert_eq!(
+            reopened_after_clear.agent_override_for("agent-a", POLICY_KIND_APP),
+            Some(&fleet_v6)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

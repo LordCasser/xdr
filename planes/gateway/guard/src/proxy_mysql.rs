@@ -15,8 +15,8 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, watch};
 use xdr_appsec_engine::{
-    AppProtectionMode, OCSF_CLASS_RASP_DETECTION, RequestContext, SinkPayload, SqlDialect,
-    VerdictAction,
+    AppProtectionMode, ClientIpTrust, OCSF_CLASS_RASP_DETECTION, RequestContext, SinkPayload,
+    SqlDialect, VerdictAction,
 };
 use xdr_appsec_ffi::{GatewaySecurityEvent, RaspRuntime};
 
@@ -770,6 +770,8 @@ async fn run_c2s_command_phase(
                     trace_id: trace_id.clone(),
                     span_id: span_id.clone(),
                     client_ip: client_ip.to_string(),
+                    peer_ip: client_ip.to_string(),
+                    client_ip_trust: ClientIpTrust::DirectSocket,
                     method: "MYSQL".to_string(),
                     path: cmd_path.clone(),
                     route: cmd_path.clone(),

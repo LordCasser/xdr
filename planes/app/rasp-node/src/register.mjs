@@ -60,11 +60,24 @@ function buildConfigFromEnv(overrides = {}) {
     state_dir: process.env.XDR_STATE_DIR,
     static_policy_dsse_path: process.env.XDR_STATIC_POLICY_DSSE_PATH,
     dump_dir: process.env.XDR_RASP_DUMP_DIR,
+    trusted_proxies: process.env.XDR_TRUSTED_PROXIES,
   };
 
   for (const [key, value] of Object.entries(envMap)) {
     if (typeof value === "string" && value.trim().length > 0 && base[key] === undefined) {
       base[key] = value.trim();
+    }
+  }
+
+  if (typeof process.env.XDR_GROUP === "string" && process.env.XDR_GROUP.length > 0) {
+    const existingLabels =
+      base.labels && typeof base.labels === "object" && !Array.isArray(base.labels)
+        ? base.labels
+        : null;
+    const hasGroup = existingLabels !== null
+      && Object.keys(existingLabels).some((k) => k.toLowerCase() === "group");
+    if (!hasGroup && (base.labels === undefined || existingLabels !== null)) {
+      base.labels = { ...(existingLabels || {}), group: process.env.XDR_GROUP };
     }
   }
 

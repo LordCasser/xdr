@@ -1014,10 +1014,11 @@ pub async fn run_daemon(cfg: SensorConfig, pcap_loop_path: Option<PathBuf>) -> R
     let shared_agent_id = Arc::new(ArcSwap::from_pointee(cached_agent_id.clone()));
 
     let local_control_endpoints = resolve_configured_endpoints(&cfg);
-    let policy_mgr = PolicyManager::new_with_beacon_exclusions(
+    let policy_mgr = PolicyManager::new_with_beacon_exclusions_and_group(
         cfg.policy_dsse_path.clone(),
         cfg.community_id_seed,
         local_control_endpoints.clone(),
+        cfg.group.clone(),
     )?;
     let tamper_alert = policy_mgr.restore_on_boot(
         &trust_state,

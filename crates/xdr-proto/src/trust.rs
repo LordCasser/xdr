@@ -242,13 +242,120 @@ pub struct TrustRotationSummary {
 /// `application/vnd.xdr.policy-bundle.v1+json` DSSE 内部载荷（持久化配置与内核策略包）
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PolicyBundlePayload {
-    /// `"fleet"` 或具体 `agent_id`
+    /// `"fleet"`、`"<agent_id>"`、`"agent:<agent_id>"`、`"service:<service_name>"`（仅 `app_policy`）或 `"group:<group_name>"`
     pub scope: String,
     /// 例如 `"lsm_policy"`、`"agent_config"`、`"app_policy"` 或 `"network_policy"`
     pub policy_kind: String,
     pub policy_version: u64,
     pub key_epoch: u64,
     pub raw_policy: String,
+}
+
+/// 持久化策略包（[`PolicyBundlePayload::scope`]）的端到端密码学作用域。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PolicyScope {
+    /// 集群全局基线策略（`"fleet"`）
+    Fleet,
+    /// 单探针精确覆写（`"<agent_id>"` 或 `"agent:<agent_id>"`）
+    Agent(String),
+    /// 应用/协议网关服务级策略（`"service:<service_name>"`，仅限 `app_policy`）
+    Service(String),
+    /// 分组级策略（`"group:<group_name>"`）
+    Group(String),
+}
+
+impl PolicyScope {
+    /// 返回作用域的规范字符串表示：`"fleet"`、`"agent:<id>"`、`"service:<svc>"` 或 `"group:<grp>"`。
+    pub fn canonical_string(&self) -> String {
+        match self {
+            Self::Fleet => "fleet".to_string(),
+            Self::Agent(id) => format!("agent:{id}"),
+            Self::Service(svc) => format!("service:{svc}"),
+            Self::Group(grp) => format!("group:{grp}"),
+        }
+    }
+
+    pub fn agent_id(&self) -> Option<&str> {
+        match self {
+            Self::Agent(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn service_name(&self) -> Option<&str> {
+        match self {
+            Self::Service(svc) => Some(svc.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn group_name(&self) -> Option<&str> {
+        match self {
+            Self::Group(grp) => Some(grp.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PolicyScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fleet => f.write_str("fleet"),
+            Self::Agent(id) => write!(f, "agent:{id}"),
+            Self::Service(svc) => write!(f, "service:{svc}"),
+            Self::Group(grp) => write!(f, "group:{grp}"),
+        }
+    }
+}
+
+/// Fail-closed 解析并校验 `PolicyBundlePayload.scope`：
+/// - `"fleet"` -> [`PolicyScope::Fleet`]；
+/// - `"service:<name>"` -> [`PolicyScope::Service`]（仅允许 `policy_kind` 为 `None` 或 `Some("app_policy")`）；
+/// - `"group:<name>"` -> [`PolicyScope::Group`]；
+/// - `"agent:<id>"` 或裸 `"<id>"` -> [`PolicyScope::Agent`]；
+/// - 任何空串、首尾空白、未知 `<prefix>:`、保留字 `"fleet"` 作为目标值、通配符 `'*'`、额外 `':'`、
+///   超 `128` 字节或含控制/空白/零宽/双向字符的值一律 fail-closed 拒绝，绝不降级为裸 `agent_id`。
+pub fn parse_policy_scope(raw: &str, policy_kind: Option<&str>) -> Result<PolicyScope, String> {
+    if raw.is_empty() {
+        return Err("策略包作用域不能为空".into());
+    }
+    if raw != raw.trim() {
+        return Err(format!("策略包作用域不得包含首尾空白：{raw:?}"));
+    }
+    if raw == "fleet" {
+        return Ok(PolicyScope::Fleet);
+    }
+    if let Some(rest) = raw.strip_prefix("service:") {
+        let svc = crate::topology::parse_scope_target_name("policy service scope", rest)?;
+        if policy_kind.is_some_and(|k| k != POLICY_KIND_APP) {
+            return Err("service:<name> 作用域仅允许用于 app_policy".into());
+        }
+        return Ok(PolicyScope::Service(svc));
+    }
+    if let Some(rest) = raw.strip_prefix("group:") {
+        let grp = crate::topology::parse_scope_target_name("policy group scope", rest)?;
+        return Ok(PolicyScope::Group(grp));
+    }
+    if let Some(rest) = raw.strip_prefix("agent:") {
+        let id = crate::topology::parse_scope_target_name("policy agent scope", rest)?;
+        return Ok(PolicyScope::Agent(id));
+    }
+    if raw.contains(':') {
+        return Err(format!("未知的策略包作用域前缀：{raw:?}"));
+    }
+    let id = crate::topology::parse_scope_target_name("policy agent scope", raw)?;
+    Ok(PolicyScope::Agent(id))
+}
+
+/// 探针端执行 [`TrustState::verify_policy_bundle_with_context`] 所需的本地认证上下文。
+///
+/// 未注册冷启动阶段 `agent_id` MUST 传入空串 `""`（绝不传 `"fleet"`），确保 `agent:*` 策略包被拒，
+/// 而 `"fleet"` 与匹配本机分组/服务名的作用域仍可按端到端签名正常校验。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PolicyScopeContext<'a> {
+    pub agent_id: &'a str,
+    pub service_name: Option<&'a str>,
+    pub group: Option<&'a str>,
 }
 
 /// `application/vnd.xdr.release-manifest.v1+json` DSSE 内部载荷（离线发布升级清单）
@@ -634,12 +741,14 @@ impl TrustState {
         }
     }
 
-    /// 校验持久化策略/配置 DSSE 包（无短 TTL，保障离线重启数月后仍可通过本地复验；
-    /// 强制校验 `payloadType` 域隔离、有效策略公钥签名、`min_valid_key_epoch <= key_epoch <= signer.key_epoch`、`scope` 与 `policy_kind`）。
-    pub fn verify_policy_bundle(
+    /// 校验持久化策略/配置 DSSE 包，并按本机认证上下文 `ctx` 执行端到端密码学作用域匹配
+    /// （无短 TTL，保障离线重启数月后仍可通过本地复验；强制校验 `payloadType` 域隔离、
+    /// 有效策略公钥签名、`min_valid_key_epoch <= key_epoch <= signer.key_epoch`、`policy_kind`
+    /// 与 [`PolicyScope`] 作用域绑定）。
+    pub fn verify_policy_bundle_with_context(
         &self,
         env: &pb::DsseEnvelope,
-        agent_id: &str,
+        ctx: PolicyScopeContext<'_>,
         expected_kind: &str,
     ) -> Result<PolicyBundlePayload, String> {
         if env.payload_type != PAYLOAD_TYPE_POLICY_BUNDLE {
@@ -668,16 +777,45 @@ impl TrustState {
                 payload.key_epoch, signer.key_epoch
             ));
         }
-        if !scope_matches(&payload.scope, agent_id) {
-            return Err(format!("策略包作用域 {:?} 不适用于本机", payload.scope));
-        }
         if payload.policy_kind != expected_kind {
             return Err(format!(
                 "策略包类型不匹配：期望 {expected_kind:?}，实际 {:?}",
                 payload.policy_kind
             ));
         }
+        let scope = parse_policy_scope(&payload.scope, Some(expected_kind))?;
+        let matched = match &scope {
+            PolicyScope::Fleet => true,
+            PolicyScope::Agent(id) => !ctx.agent_id.is_empty() && ctx.agent_id == id,
+            PolicyScope::Service(svc) => {
+                expected_kind == POLICY_KIND_APP
+                    && ctx.service_name.is_some_and(|s| !s.is_empty() && s == svc)
+            }
+            PolicyScope::Group(grp) => ctx.group.is_some_and(|g| !g.is_empty() && g == grp),
+        };
+        if !matched {
+            return Err(format!("策略包作用域 {:?} 不适用于本机", payload.scope));
+        }
         Ok(payload)
+    }
+
+    /// 校验持久化策略/配置 DSSE 包（向后兼容入口：`service_name = None`、`group = None`，
+    /// 对 `service:*` 与 `group:*` 策略包 fail-closed 拒绝）。
+    pub fn verify_policy_bundle(
+        &self,
+        env: &pb::DsseEnvelope,
+        agent_id: &str,
+        expected_kind: &str,
+    ) -> Result<PolicyBundlePayload, String> {
+        self.verify_policy_bundle_with_context(
+            env,
+            PolicyScopeContext {
+                agent_id,
+                service_name: None,
+                group: None,
+            },
+            expected_kind,
+        )
     }
 
     /// 校验离线发布升级清单 DSSE 包：强制 fail-closed 验证有效发布公钥（委派 `release_signer` 或
@@ -930,8 +1068,10 @@ pub fn seal_trust_rotation(
     Ok(env)
 }
 
+/// 仅用于 `TrustRotationPayload.scope`：严格仅接受 `"fleet"` 或精确 `agent_id`，
+/// 绝不开放 `service:` / `group:` / 任意含 `:` 前缀作用域。
 fn scope_matches(scope: &str, agent_id: &str) -> bool {
-    scope == "fleet" || (!agent_id.is_empty() && scope == agent_id)
+    scope == "fleet" || (!agent_id.is_empty() && !scope.contains(':') && scope == agent_id)
 }
 
 fn is_false(v: &bool) -> bool {
@@ -2168,5 +2308,490 @@ mod tests {
         assert_eq!(st.root.as_ref().unwrap().version, 2);
         assert_eq!(st.root.as_ref().unwrap().threshold, 16);
         assert_eq!(st.root.as_ref().unwrap().root_pubkeys, new_pks);
+    }
+
+    #[test]
+    fn parses_policy_scope_valid_and_adversarial_inputs_fail_closed() {
+        // 1. Fleet
+        for kind in [
+            None,
+            Some(POLICY_KIND_LSM),
+            Some(POLICY_KIND_AGENT_CONFIG),
+            Some(POLICY_KIND_APP),
+            Some(POLICY_KIND_NETWORK),
+        ] {
+            let s = parse_policy_scope("fleet", kind).unwrap();
+            assert_eq!(s, PolicyScope::Fleet);
+            assert_eq!(s.canonical_string(), "fleet");
+            assert_eq!(s.to_string(), "fleet");
+            assert_eq!(s.agent_id(), None);
+            assert_eq!(s.service_name(), None);
+            assert_eq!(s.group_name(), None);
+        }
+
+        // 2. service:<name> allows '/' and ONLY app_policy (or None)
+        for kind in [None, Some(POLICY_KIND_APP)] {
+            let s = parse_policy_scope("service:crm/espocrm", kind).unwrap();
+            assert_eq!(s, PolicyScope::Service("crm/espocrm".into()));
+            assert_eq!(s.canonical_string(), "service:crm/espocrm");
+            assert_eq!(s.to_string(), "service:crm/espocrm");
+            assert_eq!(s.service_name(), Some("crm/espocrm"));
+            assert_eq!(s.agent_id(), None);
+            assert_eq!(s.group_name(), None);
+        }
+        for forbidden_kind in [
+            Some(POLICY_KIND_LSM),
+            Some(POLICY_KIND_NETWORK),
+            Some(POLICY_KIND_AGENT_CONFIG),
+        ] {
+            assert!(
+                parse_policy_scope("service:crm/espocrm", forbidden_kind).is_err(),
+                "service:* must be rejected for {forbidden_kind:?}"
+            );
+        }
+
+        // 3. group:<name> allowed across all policy kinds
+        for kind in [
+            None,
+            Some(POLICY_KIND_LSM),
+            Some(POLICY_KIND_AGENT_CONFIG),
+            Some(POLICY_KIND_APP),
+            Some(POLICY_KIND_NETWORK),
+        ] {
+            let s = parse_policy_scope("group:dmz-web", kind).unwrap();
+            assert_eq!(s, PolicyScope::Group("dmz-web".into()));
+            assert_eq!(s.canonical_string(), "group:dmz-web");
+            assert_eq!(s.group_name(), Some("dmz-web"));
+            assert_eq!(s.agent_id(), None);
+            assert_eq!(s.service_name(), None);
+        }
+
+        // 4. agent:<id> and bare <id> normalize to PolicyScope::Agent(<id>)
+        for raw in ["agent:agent-42", "agent-42"] {
+            let s = parse_policy_scope(raw, Some(POLICY_KIND_LSM)).unwrap();
+            assert_eq!(s, PolicyScope::Agent("agent-42".into()));
+            assert_eq!(s.canonical_string(), "agent:agent-42");
+            assert_eq!(s.agent_id(), Some("agent-42"));
+            assert_eq!(s.service_name(), None);
+            assert_eq!(s.group_name(), None);
+        }
+
+        // 5. Exact 128-byte boundary accepted; 129-byte rejected for bare & prefixed scopes
+        let max_128 = "x".repeat(crate::topology::MAX_SCOPE_TARGET_BYTES);
+        let over_129 = "x".repeat(crate::topology::MAX_SCOPE_TARGET_BYTES + 1);
+        assert_eq!(
+            parse_policy_scope(&max_128, Some(POLICY_KIND_APP)).unwrap(),
+            PolicyScope::Agent(max_128.clone())
+        );
+        assert_eq!(
+            parse_policy_scope(&format!("agent:{max_128}"), Some(POLICY_KIND_APP)).unwrap(),
+            PolicyScope::Agent(max_128.clone())
+        );
+        assert_eq!(
+            parse_policy_scope(&format!("service:{max_128}"), Some(POLICY_KIND_APP)).unwrap(),
+            PolicyScope::Service(max_128.clone())
+        );
+        assert_eq!(
+            parse_policy_scope(&format!("group:{max_128}"), Some(POLICY_KIND_APP)).unwrap(),
+            PolicyScope::Group(max_128)
+        );
+        for over in [
+            over_129.clone(),
+            format!("agent:{over_129}"),
+            format!("service:{over_129}"),
+            format!("group:{over_129}"),
+        ] {
+            assert!(
+                parse_policy_scope(&over, Some(POLICY_KIND_APP)).is_err(),
+                "expected >128B rejection for {over:?}"
+            );
+        }
+
+        // 6. Adversarial / malformed scopes MUST fail closed (never fall back to bare agent_id)
+        for bad in [
+            "",
+            " ",
+            " fleet",
+            "fleet ",
+            "fleet\n",
+            "agent:fleet",
+            "service:fleet",
+            "group:fleet",
+            "agent:",
+            "service:",
+            "group:",
+            ":",
+            ":agent-1",
+            "agent: agent-1",
+            "service: crm/espocrm",
+            "group: dmz-web",
+            "servce:crm/espocrm",
+            "SERVICE:crm/espocrm",
+            "Group:dmz-web",
+            "Agent:agent-1",
+            "fleet:all",
+            "tenant:acme",
+            "*",
+            "agent:*",
+            "service:*",
+            "group:*",
+            "group:prod*",
+            "agent:a:b",
+            "service:a:b",
+            "group:a:b",
+            "agent:a\nb",
+            "service:crm\x00evil",
+            "group:dmz\u{00A0}web",
+            "service:crm\u{200B}ok",
+            "service:crm\u{202E}ok",
+            "group:dmz\u{2066}web",
+            "agent:id\u{FEFF}1",
+            "bare\u{202E}id",
+            "bare\u{0085}id",
+        ] {
+            assert!(
+                parse_policy_scope(bad, Some(POLICY_KIND_APP)).is_err(),
+                "expected parse_policy_scope to reject {bad:?}"
+            );
+            assert!(
+                parse_policy_scope(bad, None).is_err(),
+                "expected parse_policy_scope(_, None) to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_policy_bundle_with_context_enforces_scope_isolation_and_unregistered_cold_start() {
+        let pol_k = sk(91);
+        let st = TrustState {
+            policy_signer: Some(RoleKey {
+                pubkey: pk(&pol_k),
+                key_epoch: 2,
+                min_valid_key_epoch: 1,
+            }),
+            ..Default::default()
+        };
+
+        let sign_bundle = |scope: &str, kind: &str| {
+            let bundle = PolicyBundlePayload {
+                scope: scope.into(),
+                policy_kind: kind.into(),
+                policy_version: 7,
+                key_epoch: 2,
+                raw_policy: r#"{"version":7}"#.into(),
+            };
+            seal_policy_bundle(&bundle, &pol_k).unwrap()
+        };
+
+        // 1. service:crm/espocrm (app_policy) survives Pod rebuild (new agent_id) and isolates other services
+        let svc_env = sign_bundle("service:crm/espocrm", POLICY_KIND_APP);
+        let crm_ctx = PolicyScopeContext {
+            agent_id: "pod-rebuilt-99",
+            service_name: Some("crm/espocrm"),
+            group: Some("default"),
+        };
+        assert_eq!(
+            st.verify_policy_bundle_with_context(&svc_env, crm_ctx, POLICY_KIND_APP)
+                .unwrap()
+                .policy_version,
+            7
+        );
+        // Unregistered cold start (agent_id = "") with matching service_name passes
+        assert!(
+            st.verify_policy_bundle_with_context(
+                &svc_env,
+                PolicyScopeContext {
+                    agent_id: "",
+                    service_name: Some("crm/espocrm"),
+                    group: Some("default"),
+                },
+                POLICY_KIND_APP
+            )
+            .is_ok()
+        );
+        // Different service or missing/empty service_name MUST reject
+        for wrong_svc in [Some("payments-api"), Some(""), None] {
+            assert!(
+                st.verify_policy_bundle_with_context(
+                    &svc_env,
+                    PolicyScopeContext {
+                        agent_id: "pod-rebuilt-99",
+                        service_name: wrong_svc,
+                        group: Some("default"),
+                    },
+                    POLICY_KIND_APP
+                )
+                .is_err()
+            );
+        }
+        // Legacy verify_policy_bundle (service_name = None) MUST fail-closed on service:*
+        assert!(
+            st.verify_policy_bundle(&svc_env, "pod-rebuilt-99", POLICY_KIND_APP)
+                .is_err()
+        );
+
+        // 2. service:* signed for lsm_policy / network_policy / agent_config MUST be rejected
+        for non_app_kind in [
+            POLICY_KIND_LSM,
+            POLICY_KIND_NETWORK,
+            POLICY_KIND_AGENT_CONFIG,
+        ] {
+            let illegal_svc_env = sign_bundle("service:crm/espocrm", non_app_kind);
+            assert!(
+                st.verify_policy_bundle_with_context(
+                    &illegal_svc_env,
+                    PolicyScopeContext {
+                        agent_id: "host-1",
+                        service_name: Some("crm/espocrm"),
+                        group: Some("dmz-web"),
+                    },
+                    non_app_kind,
+                )
+                .is_err(),
+                "service:* must be rejected for {non_app_kind}"
+            );
+        }
+
+        // 3. group:dmz-web matches exact group across lsm_policy / network_policy / app_policy
+        for kind in [POLICY_KIND_LSM, POLICY_KIND_NETWORK, POLICY_KIND_APP] {
+            let grp_env = sign_bundle("group:dmz-web", kind);
+            assert!(
+                st.verify_policy_bundle_with_context(
+                    &grp_env,
+                    PolicyScopeContext {
+                        agent_id: "host-1",
+                        service_name: None,
+                        group: Some("dmz-web"),
+                    },
+                    kind
+                )
+                .is_ok()
+            );
+            // Unregistered cold start (agent_id = "") accepts matching group:*
+            assert!(
+                st.verify_policy_bundle_with_context(
+                    &grp_env,
+                    PolicyScopeContext {
+                        agent_id: "",
+                        service_name: None,
+                        group: Some("dmz-web"),
+                    },
+                    kind
+                )
+                .is_ok()
+            );
+            // Different / missing / empty group MUST reject
+            for wrong_grp in [Some("default"), Some(""), None] {
+                assert!(
+                    st.verify_policy_bundle_with_context(
+                        &grp_env,
+                        PolicyScopeContext {
+                            agent_id: "host-1",
+                            service_name: None,
+                            group: wrong_grp,
+                        },
+                        kind
+                    )
+                    .is_err()
+                );
+            }
+            // Legacy verify_policy_bundle (group = None) MUST fail-closed on group:*
+            assert!(st.verify_policy_bundle(&grp_env, "host-1", kind).is_err());
+        }
+
+        // 4. agent:<id> and bare <id> match exact non-empty agent_id and reject unregistered ""
+        for raw_agent_scope in ["agent:host-42", "host-42"] {
+            let agent_env = sign_bundle(raw_agent_scope, POLICY_KIND_LSM);
+            assert!(
+                st.verify_policy_bundle_with_context(
+                    &agent_env,
+                    PolicyScopeContext {
+                        agent_id: "host-42",
+                        service_name: None,
+                        group: Some("default"),
+                    },
+                    POLICY_KIND_LSM
+                )
+                .is_ok()
+            );
+            assert!(
+                st.verify_policy_bundle(&agent_env, "host-42", POLICY_KIND_LSM)
+                    .is_ok()
+            );
+            // Unregistered cold start (agent_id = "") MUST reject agent:*
+            assert!(
+                st.verify_policy_bundle_with_context(
+                    &agent_env,
+                    PolicyScopeContext {
+                        agent_id: "",
+                        service_name: None,
+                        group: Some("default"),
+                    },
+                    POLICY_KIND_LSM
+                )
+                .is_err()
+            );
+            assert!(
+                st.verify_policy_bundle(&agent_env, "host-other", POLICY_KIND_LSM)
+                    .is_err()
+            );
+        }
+
+        // 5. fleet matches both registered and unregistered cold start (agent_id = "")
+        let fleet_env = sign_bundle("fleet", POLICY_KIND_LSM);
+        assert!(
+            st.verify_policy_bundle_with_context(
+                &fleet_env,
+                PolicyScopeContext {
+                    agent_id: "",
+                    service_name: None,
+                    group: None,
+                },
+                POLICY_KIND_LSM
+            )
+            .is_ok()
+        );
+
+        // 6. Malformed signed scopes (agent:fleet, unknown prefix, wildcard, BiDi) MUST fail closed
+        for bad_scope in [
+            "agent:fleet",
+            "servce:crm/espocrm",
+            "group:*",
+            "service:crm\u{202E}espocrm",
+        ] {
+            let bad_env = sign_bundle(bad_scope, POLICY_KIND_APP);
+            assert!(
+                st.verify_policy_bundle_with_context(
+                    &bad_env,
+                    PolicyScopeContext {
+                        agent_id: "fleet",
+                        service_name: Some("crm/espocrm"),
+                        group: Some("*"),
+                    },
+                    POLICY_KIND_APP
+                )
+                .is_err(),
+                "signed malformed scope {bad_scope:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn trust_rotation_strictly_rejects_service_group_and_agent_prefixed_scopes() {
+        let old_k = sk(141);
+        let new_k = sk(142);
+        let r1 = sk(143);
+        let now = 1_700_000_000i64;
+
+        let base_state = || TrustState {
+            root: Some(RootTrust {
+                version: 1,
+                threshold: 1,
+                root_pubkeys: vec![pk(&r1)],
+            }),
+            command_signer: Some(RoleKey {
+                pubkey: pk(&old_k),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            policy_signer: None,
+            release_signer: None,
+        };
+
+        for forbidden_scope in [
+            "service:crm/espocrm",
+            "group:dmz-web",
+            "agent:agent-1",
+            "unknown:agent-1",
+        ] {
+            // OnlineRotate with service:/group:/agent: MUST be rejected
+            let online_rot = TrustRotationPayload {
+                mode: TrustRotationMode::OnlineRotate,
+                scope: forbidden_scope.into(),
+                issued_unix: now - 5,
+                expires_unix: now + 3600,
+                role: Some(TrustRole::Command),
+                prev_pubkey: Some(pk(&old_k)),
+                next_pubkey: Some(pk(&new_k)),
+                next_key_epoch: Some(2),
+                next_min_valid_key_epoch: Some(2),
+                next_root_version: None,
+                next_root: None,
+                command_signer: None,
+                policy_signer: None,
+                release_signer: None,
+                clear_policy_signer: false,
+                clear_release_signer: false,
+            };
+            let online_env = seal_trust_rotation(&online_rot, &[&old_k, &new_k]).unwrap();
+            let mut st = base_state();
+            assert!(
+                st.apply_rotation(&online_env, "agent-1", now).is_err(),
+                "OnlineRotate must reject scope {forbidden_scope:?}"
+            );
+            // Even if agent_id literally matched the colon-bearing string, colon scopes are still rejected
+            assert!(
+                st.apply_rotation(&online_env, forbidden_scope, now)
+                    .is_err(),
+                "OnlineRotate must never match colon-bearing scope {forbidden_scope:?}"
+            );
+
+            // RootRecover with service:/group:/agent: MUST be rejected
+            let root_rec = TrustRotationPayload {
+                mode: TrustRotationMode::RootRecover,
+                scope: forbidden_scope.into(),
+                issued_unix: now - 5,
+                expires_unix: now + 3600,
+                role: None,
+                prev_pubkey: None,
+                next_pubkey: None,
+                next_key_epoch: None,
+                next_min_valid_key_epoch: None,
+                next_root_version: Some(2),
+                next_root: None,
+                command_signer: Some(RoleKeyUpdate {
+                    pubkey: pk(&new_k),
+                    key_epoch: 1,
+                    min_valid_key_epoch: 1,
+                }),
+                policy_signer: None,
+                release_signer: None,
+                clear_policy_signer: false,
+                clear_release_signer: false,
+            };
+            let root_env = seal_trust_rotation(&root_rec, &[&r1]).unwrap();
+            let mut st2 = base_state();
+            assert!(
+                st2.apply_rotation(&root_env, "agent-1", now).is_err(),
+                "RootRecover must reject scope {forbidden_scope:?}"
+            );
+            assert!(
+                st2.apply_rotation(&root_env, forbidden_scope, now).is_err(),
+                "RootRecover must never match colon-bearing scope {forbidden_scope:?}"
+            );
+        }
+
+        // Sanity: exact bare agent_id still works for TrustRotationPayload
+        let exact_rot = TrustRotationPayload {
+            mode: TrustRotationMode::OnlineRotate,
+            scope: "agent-1".into(),
+            issued_unix: now - 5,
+            expires_unix: now + 3600,
+            role: Some(TrustRole::Command),
+            prev_pubkey: Some(pk(&old_k)),
+            next_pubkey: Some(pk(&new_k)),
+            next_key_epoch: Some(2),
+            next_min_valid_key_epoch: Some(2),
+            next_root_version: None,
+            next_root: None,
+            command_signer: None,
+            policy_signer: None,
+            release_signer: None,
+            clear_policy_signer: false,
+            clear_release_signer: false,
+        };
+        let exact_env = seal_trust_rotation(&exact_rot, &[&old_k, &new_k]).unwrap();
+        let mut st_ok = base_state();
+        assert!(st_ok.apply_rotation(&exact_env, "agent-1", now).is_ok());
     }
 }

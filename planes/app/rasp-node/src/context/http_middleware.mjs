@@ -64,16 +64,22 @@ function extractRawQueryFromUrl(rawUrl) {
   return hashIdx >= 0 ? rawUrl.slice(qIdx + 1, hashIdx) : rawUrl.slice(qIdx + 1);
 }
 
-function extractClientIp(req) {
-  const xff = req.headers?.["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim().length > 0) {
-    return xff.split(",")[0].trim();
+function extractPeerIp(req) {
+  const remote = req?.socket?.remoteAddress;
+  if (typeof remote !== "string") {
+    return "";
   }
-  const remote = req.socket?.remoteAddress;
-  if (typeof remote === "string") {
-    return remote.startsWith("::ffff:") ? remote.slice(7) : remote;
+  const trimmed = remote.trim();
+  if (trimmed.length === 0) {
+    return "";
   }
-  return "";
+  if (trimmed.toLowerCase().startsWith("::ffff:")) {
+    const rest = trimmed.slice(7);
+    if (rest.includes(".") && !rest.includes(":")) {
+      return rest;
+    }
+  }
+  return trimmed;
 }
 
 /**
@@ -94,10 +100,26 @@ export function extractScopeFromIncomingMessage(req, options = {}) {
   }
 
   const headers = [];
-  if (req.headers && typeof req.headers === "object") {
+  if (Array.isArray(req.rawHeaders) && req.rawHeaders.length >= 2) {
+    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
+      headers.push([String(req.rawHeaders[i]).toLowerCase(), String(req.rawHeaders[i + 1])]);
+    }
+  } else if (req.headers && typeof req.headers === "object") {
     for (const [k, v] of Object.entries(req.headers)) {
-      if (v !== undefined) {
-        headers.push([k, Array.isArray(v) ? v.join(", ") : String(v)]);
+      if (v === undefined) {
+        continue;
+      }
+      const name = String(k).toLowerCase();
+      if (Array.isArray(v)) {
+        if (name === "x-forwarded-for") {
+          for (const item of v) {
+            headers.push([name, String(item)]);
+          }
+        } else {
+          headers.push([name, v.join(", ")]);
+        }
+      } else {
+        headers.push([name, String(v)]);
       }
     }
   }
@@ -119,11 +141,14 @@ export function extractScopeFromIncomingMessage(req, options = {}) {
     ? String(options.extractUserId(req) ?? "")
     : (typeof req.headers?.["x-user-id"] === "string" ? req.headers["x-user-id"] : "");
 
+  const peerIp = extractPeerIp(req);
   const scope = new RequestScope({
     requestId,
     traceId: trace?.traceId ?? "",
     spanId: trace?.spanId ?? "",
-    clientIp: extractClientIp(req),
+    clientIp: peerIp,
+    peerIp,
+    clientIpTrust: 0,
     method: req.method || "GET",
     path: parsedUrl.pathname,
     route,

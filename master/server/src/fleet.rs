@@ -749,8 +749,9 @@ impl FleetRegistry {
         let group = input
             .labels
             .get("group")
+            .filter(|s| !s.is_empty())
             .cloned()
-            .unwrap_or_else(|| "default".to_string());
+            .unwrap_or_else(|| xdr_proto::DEFAULT_GROUP.to_string());
 
         let effective_keepalive = input
             .labels
@@ -857,6 +858,10 @@ impl FleetRegistry {
         if trimmed.is_empty()
             || trimmed.len() > MAX_REG_FIELD_LEN
             || trimmed.bytes().any(|b| b.is_ascii_control())
+            || trimmed == "fleet"
+            || trimmed.contains(':')
+            || trimmed.contains('*')
+            || xdr_proto::parse_scope_target_name("agent_id", trimmed).is_err()
         {
             return Err("invalid agent_id for OTLP auto-bind".into());
         }
@@ -1232,17 +1237,26 @@ impl FleetRegistry {
 }
 
 fn validate_registration_input(input: &RegistrationInput) -> Result<(), String> {
-    if let Some(id) = &input.requested_agent_id {
-        let trimmed = id.trim();
-        if trimmed.len() > MAX_REG_FIELD_LEN {
+    if let Some(id) = &input.requested_agent_id
+        && !id.is_empty()
+    {
+        if id.len() > MAX_REG_FIELD_LEN {
             return Err(format!(
                 "requested_agent_id length {} exceeds max {MAX_REG_FIELD_LEN}",
-                trimmed.len()
+                id.len()
             ));
         }
-        if trimmed.bytes().any(|b| b.is_ascii_control()) {
-            return Err("requested_agent_id must not contain ASCII control characters".into());
+        if id == "fleet" || id.contains(':') || id.contains('*') {
+            return Err(format!(
+                "requested_agent_id {id:?} must not be \"fleet\" or contain ':' or '*'"
+            ));
         }
+        xdr_proto::parse_scope_target_name("agent_id", id)?;
+    }
+    if let Some(group) = input.labels.get("group")
+        && !group.is_empty()
+    {
+        xdr_proto::parse_group_name(group)?;
     }
     for (name, val) in [
         ("hostname", input.hostname.as_str()),
@@ -1775,5 +1789,98 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_requested_agent_id_and_group_label_fail_closed() {
+        let mut reg = FleetRegistry::new(4, 1800, 3600);
+        let now = 1_700_000_000_000u64;
+        let peer = PeerIdentity::plaintext("10.0.5.10:50000".parse().unwrap());
+
+        for bad_id in [
+            "fleet",
+            "agent:foo",
+            "service:crm",
+            "host-*",
+            " host-1",
+            "host-1 ",
+            "host\x001",
+            &"a".repeat(xdr_proto::MAX_SCOPE_TARGET_BYTES + 1),
+        ] {
+            assert!(
+                reg.register(
+                    &peer,
+                    RegistrationInput {
+                        requested_agent_id: Some(bad_id.into()),
+                        hostname: "h".into(),
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .is_err(),
+                "requested_agent_id {bad_id:?} must be rejected"
+            );
+        }
+
+        for bad_group in [
+            "fleet",
+            "*",
+            "prod*",
+            "group:prod",
+            " prod",
+            "prod ",
+            "   ",
+            "prod\nline",
+        ] {
+            let mut labels = BTreeMap::new();
+            labels.insert("group".into(), bad_group.into());
+            assert!(
+                reg.register(
+                    &peer,
+                    RegistrationInput {
+                        requested_agent_id: Some("valid-agent-1".into()),
+                        hostname: "h".into(),
+                        labels,
+                        ..Default::default()
+                    },
+                    now,
+                )
+                .is_err(),
+                "labels[group]={bad_group:?} must be rejected"
+            );
+        }
+
+        let mut ok_labels = BTreeMap::new();
+        ok_labels.insert("group".into(), "dmz-web/tier1".into());
+        let ok = reg
+            .register(
+                &peer,
+                RegistrationInput {
+                    requested_agent_id: Some("valid-agent-1".into()),
+                    hostname: "h".into(),
+                    labels: ok_labels,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(ok.group, "dmz-web/tier1");
+
+        // Empty labels["group"] falls back cleanly to "default"
+        let mut empty_grp_labels = BTreeMap::new();
+        empty_grp_labels.insert("group".into(), String::new());
+        let ok_default = reg
+            .register(
+                &peer,
+                RegistrationInput {
+                    requested_agent_id: Some("valid-agent-2".into()),
+                    hostname: "h2".into(),
+                    labels: empty_grp_labels,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(ok_default.group, xdr_proto::DEFAULT_GROUP);
     }
 }

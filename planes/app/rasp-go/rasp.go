@@ -25,6 +25,9 @@ type Config struct {
 	TrustStateJSON           string
 	InitialPolicyJSON        string
 	AllowUnsignedLocalPolicy bool
+	TrustedProxies           string
+	Group                    string
+	Labels                   map[string]string
 
 	// Optional pure-Go background event exporter & static DSSE file watcher.
 	JSONLPath            string
@@ -42,6 +45,7 @@ type HealthSnapshot struct {
 	AppProtectionMode       string
 	WorkloadIsolated        bool
 	HealthState             string
+	DegradeReason           string
 	BudgetExceededCount     uint64
 	PolicyIntegrityTampered bool
 	TotalEvaluations        uint64
@@ -86,6 +90,9 @@ func New(ctx context.Context, cfg Config) (*Engine, error) {
 		TrustStateJSON:           cfg.TrustStateJSON,
 		InitialPolicyJSON:        cfg.InitialPolicyJSON,
 		AllowUnsignedLocalPolicy: cfg.AllowUnsignedLocalPolicy,
+		TrustedProxies:           cfg.TrustedProxies,
+		Group:                    cfg.Group,
+		Labels:                   cfg.Labels,
 	})
 	if err != nil {
 		return nil, err
@@ -229,6 +236,7 @@ func (e *Engine) Health(ctx context.Context) (HealthSnapshot, error) {
 		AppProtectionMode:       snap.AppProtectionMode,
 		WorkloadIsolated:        snap.WorkloadIsolated,
 		HealthState:             snap.HealthState,
+		DegradeReason:           snap.DegradeReason,
 		BudgetExceededCount:     snap.BudgetExceededCount,
 		PolicyIntegrityTampered: snap.PolicyIntegrityTampered,
 		TotalEvaluations:        snap.TotalEvaluations,

@@ -12,11 +12,13 @@ export {
   SinkKind,
   SqlDialect,
   TAG_CLIENT_IP,
+  TAG_CLIENT_IP_TRUST,
   TAG_DIALECT,
   TAG_HEADER_KV,
   TAG_METHOD,
   TAG_PARAM_VALUE,
   TAG_PATH,
+  TAG_PEER_IP,
   TAG_PORT_U16,
   TAG_QUERY,
   TAG_RAW_BYTES,
@@ -56,6 +58,7 @@ export {
   encodeVmReportFrame,
   makeAllowVerdict,
   resolveSqlDialect,
+  retainRequestHeaders,
 } from "./bridge/tlv.mjs";
 
 export {

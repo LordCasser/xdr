@@ -9,8 +9,8 @@ use xdr_appsec_engine::{AppProtectionMode, AppSecPolicy};
 use xdr_appsec_ffi::{RaspConfig, RaspRuntime};
 use xdr_proto::topology::{control_endpoint_from_env, mtls_paths_from_env, otlp_endpoint_from_env};
 use xdr_proto::{
-    ControlMode, DataSinkKind, RootTrust, TrustState, TrustedProxyExtractor, UpstreamMode,
-    keepalive_interval_secs_from_env, resolve_effective_hostname,
+    ControlMode, DataSinkKind, RootTrust, TRUSTED_PROXIES_ENV, TrustState, TrustedProxyExtractor,
+    UpstreamMode, group_from_env, keepalive_interval_secs_from_env, resolve_effective_hostname,
 };
 
 pub const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:8080";
@@ -67,6 +67,7 @@ pub struct GuardConfig {
     pub upstream_addr: String,
     pub service_name: String,
     pub service_version: String,
+    pub group: Option<String>,
     pub hostname: String,
     pub k8s_namespace: String,
     pub k8s_pod_name: String,
@@ -90,6 +91,7 @@ pub struct GuardConfig {
     pub tls_key_path: String,
     pub keepalive_interval_secs: u64,
     pub initial_policy_mode: Option<AppProtectionMode>,
+    pub trusted_proxies_raw: String,
     pub trusted_proxies: TrustedProxyExtractor,
 }
 
@@ -149,7 +151,9 @@ impl GuardConfig {
         let tls_key_path = path_opt_to_string(key_opt);
 
         let keepalive_interval_secs = keepalive_interval_secs_from_env()?;
-        let trusted_proxies = TrustedProxyExtractor::from_env()?;
+        let group = group_from_env()?;
+        let (trusted_proxies_raw, trusted_proxies) =
+            parse_trusted_proxies_env_result(std::env::var(TRUSTED_PROXIES_ENV))?;
         let initial_policy_mode = match env_trimmed("XDR_POLICY_MODE").as_deref() {
             Some(v) => Some(parse_policy_mode(v)?),
             None => None,
@@ -256,6 +260,7 @@ impl GuardConfig {
             upstream_addr,
             service_name,
             service_version,
+            group,
             hostname,
             k8s_namespace,
             k8s_pod_name,
@@ -279,6 +284,7 @@ impl GuardConfig {
             tls_key_path,
             keepalive_interval_secs,
             initial_policy_mode,
+            trusted_proxies_raw,
             trusted_proxies,
         })
     }
@@ -295,6 +301,7 @@ impl GuardConfig {
             upstream_addr: upstream_addr.into(),
             service_name: DEFAULT_SERVICE_NAME.to_string(),
             service_version: env!("CARGO_PKG_VERSION").to_string(),
+            group: None,
             hostname: "localhost".to_string(),
             k8s_namespace: String::new(),
             k8s_pod_name: String::new(),
@@ -318,6 +325,7 @@ impl GuardConfig {
             tls_key_path: String::new(),
             keepalive_interval_secs: xdr_proto::DEFAULT_KEEPALIVE_INTERVAL_SECS,
             initial_policy_mode: None,
+            trusted_proxies_raw: String::new(),
             trusted_proxies: TrustedProxyExtractor::default(),
         }
     }
@@ -336,6 +344,9 @@ impl GuardConfig {
         }
         if !self.workload_name.is_empty() {
             labels.insert("workload_name".to_string(), self.workload_name.clone());
+        }
+        if let Some(ref g) = self.group {
+            labels.insert("group".to_string(), g.clone());
         }
 
         let (allow_unsigned_local_policy, initial_policy_json) = match self.initial_policy_mode {
@@ -374,6 +385,7 @@ impl GuardConfig {
             flush_interval_ms: 250,
             poll_interval_ms: 1000,
             keepalive_interval_secs: self.keepalive_interval_secs,
+            trusted_proxies: self.trusted_proxies_raw.clone(),
             labels,
         })
     }
@@ -501,6 +513,24 @@ fn env_trimmed(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn parse_trusted_proxies_env_result(
+    res: Result<String, std::env::VarError>,
+) -> Result<(String, TrustedProxyExtractor), String> {
+    match res {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_string();
+            let extractor = TrustedProxyExtractor::parse(&trimmed)?;
+            Ok((trimmed, extractor))
+        }
+        Err(std::env::VarError::NotPresent) => {
+            Ok((String::new(), TrustedProxyExtractor::default()))
+        }
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{TRUSTED_PROXIES_ENV} contains invalid non-UTF-8 characters"
+        )),
+    }
+}
+
 fn path_opt_to_string(p: Option<PathBuf>) -> String {
     p.map(|v| v.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -607,6 +637,66 @@ mod tests {
         assert_eq!(
             rc.labels.get("workload_name").map(String::as_str),
             Some("catalog")
+        );
+        assert!(!rc.labels.contains_key("group"));
+        assert!(rc.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn propagates_group_and_trusted_proxies_raw_and_fails_closed() {
+        let mut cfg = GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", "127.0.0.1:18080");
+        cfg.service_name = "crm/espocrm".to_string();
+        cfg.group = Some("dmz-web".to_string());
+        cfg.trusted_proxies_raw = "127.0.0.1/32,10.0.0.0/8".to_string();
+        cfg.trusted_proxies = TrustedProxyExtractor::parse(&cfg.trusted_proxies_raw).unwrap();
+
+        let mut rc = cfg.to_rasp_config().unwrap();
+        assert_eq!(rc.labels.get("group").map(String::as_str), Some("dmz-web"));
+        assert_eq!(rc.trusted_proxies, "127.0.0.1/32,10.0.0.0/8");
+
+        rc.data_sink = "none".to_string();
+        let rt = RaspRuntime::new(rc).unwrap();
+        assert_eq!(rt.effective_group(), "dmz-web");
+
+        // Invalid group names fail closed both in xdr-proto and RaspRuntime initialization.
+        for bad in ["fleet", "dmz*web", "group:a", " padded ", "bad\ngroup"] {
+            assert!(
+                xdr_proto::parse_group_name(bad).is_err(),
+                "expected parse_group_name to reject {bad:?}"
+            );
+            let mut bad_cfg =
+                GuardConfig::standalone(GuardMode::Http, "127.0.0.1:0", "127.0.0.1:18080");
+            bad_cfg.group = Some(bad.to_string());
+            let mut bad_rc = bad_cfg.to_rasp_config().unwrap();
+            bad_rc.data_sink = "none".to_string();
+            assert!(
+                RaspRuntime::new(bad_rc).is_err(),
+                "expected RaspRuntime::new to reject invalid group {bad:?}"
+            );
+        }
+
+        // parse_trusted_proxies_env_result retains trimmed raw CSV and fails closed on invalid/non-UTF-8.
+        let (raw_none, ext_none) =
+            parse_trusted_proxies_env_result(Err(std::env::VarError::NotPresent)).unwrap();
+        assert!(raw_none.is_empty());
+        assert!(ext_none.is_empty());
+
+        let (raw_ok, ext_ok) =
+            parse_trusted_proxies_env_result(Ok(" 127.0.0.1/32, 10.0.0.0/8 ".to_string())).unwrap();
+        assert_eq!(raw_ok, "127.0.0.1/32, 10.0.0.0/8");
+        assert!(!ext_ok.is_empty());
+        assert!(ext_ok.is_trusted("10.1.2.3".parse().unwrap()));
+
+        assert!(
+            parse_trusted_proxies_env_result(Ok("not-a-cidr".to_string())).is_err(),
+            "malformed CIDR must fail closed"
+        );
+        assert!(
+            parse_trusted_proxies_env_result(Err(std::env::VarError::NotUnicode(
+                std::ffi::OsString::from("bad")
+            )))
+            .is_err(),
+            "non-UTF-8 XDR_TRUSTED_PROXIES must fail closed"
         );
     }
 }

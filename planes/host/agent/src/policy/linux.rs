@@ -81,6 +81,7 @@ pub fn bind_event_outlet(agent_id: &str, tx: PrioritySender) {
 }
 
 /// 供 `respond::execblock_linux` 复用同一常驻 `xdr_lsm.bpf.o` 内核实例访问 `PROBE` / `DENIED` / `ENABLED` Map。
+#[cfg_attr(not(feature = "execblock"), allow(dead_code))]
 pub fn with_shared_ebpf<T>(
     f: impl FnOnce(&mut Ebpf) -> Result<T, BoxError>,
 ) -> Result<T, BoxError> {
@@ -90,6 +91,36 @@ pub fn with_shared_ebpf<T>(
     }
     let live = guard.as_mut().expect("已初始化常驻 BPF-LSM 实例");
     f(&mut live.bpf)
+}
+
+/// 若常驻 `xdr_lsm.bpf.o` 内核实例已加载，则在持锁期间执行 `f` 并返回 `Ok(Some(v))`；
+/// 若尚未加载则直接返回 `Ok(None)`，**绝不**触发 `load_and_attach()` 挂载常驻内核钩子。
+#[cfg_attr(not(feature = "execblock"), allow(dead_code))]
+pub fn try_with_existing_ebpf<T>(
+    f: impl FnOnce(&mut Ebpf) -> Result<T, BoxError>,
+) -> Result<Option<T>, BoxError> {
+    let mut guard = engine_lock().lock().map_err(|_| "内核 LSM 引擎锁已损坏")?;
+    match guard.as_mut() {
+        Some(live) => f(&mut live.bpf).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// 临时加载 `xdr_lsm.bpf.o` 并**仅**挂载 `probe_hash` (`file_ioctl`) 单程序执行只读探测回调 `f`，
+/// 返回时自动释放局部 `Ebpf` 实例（同步卸载 `probe_hash` 与全部临时 Map），绝不在 `Disabled` 宿主机遗留任何常驻钩子或 RingBuf 协程。
+#[cfg_attr(not(feature = "execblock"), allow(dead_code))]
+pub fn with_ephemeral_probe_hash_ebpf<T>(
+    f: impl FnOnce(&mut Ebpf) -> Result<T, BoxError>,
+) -> Result<T, BoxError> {
+    let mut bpf = load_prepared_lsm_ebpf()?;
+    let btf = Btf::from_sys_fs()?;
+    let raw_prog = bpf
+        .program_mut("probe_hash")
+        .ok_or("BPF 对象缺少探测程序 probe_hash")?;
+    let program: &mut Lsm = raw_prog.try_into()?;
+    program.load("file_ioctl", &btf)?;
+    let _link = program.attach()?;
+    f(&mut bpf)
 }
 
 /// 在常驻 `LiveEngine` 已挂载时，按最新路径集合原地差量刷新内核 `PROTECTED_INODES`。
@@ -336,7 +367,7 @@ fn select_bpf_protect_prog_name() -> Option<&'static str> {
     }
 }
 
-fn load_and_attach() -> Result<LiveEngine, BoxError> {
+fn load_prepared_lsm_ebpf() -> Result<Ebpf, BoxError> {
     let (min_major, min_minor, min_patch) = super::MIN_SLEEPABLE_LSM_KERNEL;
     let min_ver = KernelVersion::new(min_major, min_minor, min_patch);
     match KernelVersion::current() {
@@ -357,7 +388,7 @@ fn load_and_attach() -> Result<LiveEngine, BoxError> {
 
     let active_lsm = fs::read_to_string("/sys/kernel/security/lsm")
         .map_err(|e| format!("无法读取 /sys/kernel/security/lsm: {e}"))?;
-    if !active_lsm.trim().split(',').any(|v| v == "bpf") {
+    if !super::parse_lsm_list_has_bpf(&active_lsm) {
         return Err("宿主机内核未启用 BPF-LSM（启动参数需包含 lsm=...,bpf）".into());
     }
 
@@ -368,9 +399,14 @@ fn load_and_attach() -> Result<LiveEngine, BoxError> {
     let vmlinux_btf = fs::read("/sys/kernel/btf/vmlinux").ok();
     let prepared_elf = super::prepare_lsm_elf_for_aya(raw_elf, vmlinux_btf.as_deref())
         .map_err(|e| format!("预处理 BPF-LSM ELF 弱 kfunc 重定位失败：{e}"))?;
-    let mut bpf = EbpfLoader::new()
+    let bpf = EbpfLoader::new()
         .allow_unsupported_maps()
         .load(&prepared_elf)?;
+    Ok(bpf)
+}
+
+fn load_and_attach() -> Result<LiveEngine, BoxError> {
+    let mut bpf = load_prepared_lsm_ebpf()?;
     let btf = Btf::from_sys_fs()?;
 
     // 在 take_map("LSM_EVENTS") 前采集全部自有 BPF Map ID

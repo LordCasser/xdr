@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
 	"strings"
@@ -41,18 +42,20 @@ const (
 
 	SinkFlagPrimaryBit uint8 = 0x01
 
-	// Request context tags (0x01..=0x0B).
-	TagRequestID  uint8 = 0x01
-	TagTraceID    uint8 = 0x02
-	TagSpanID     uint8 = 0x03
-	TagClientIP   uint8 = 0x04
-	TagMethod     uint8 = 0x05
-	TagPath       uint8 = 0x06
-	TagRoute      uint8 = 0x07
-	TagUserID     uint8 = 0x08
-	TagParamValue uint8 = 0x09
-	TagHeaderKV   uint8 = 0x0A
-	TagQuery      uint8 = 0x0B
+	// Request context tags (0x01..=0x0D).
+	TagRequestID     uint8 = 0x01
+	TagTraceID       uint8 = 0x02
+	TagSpanID        uint8 = 0x03
+	TagClientIP      uint8 = 0x04
+	TagMethod        uint8 = 0x05
+	TagPath          uint8 = 0x06
+	TagRoute         uint8 = 0x07
+	TagUserID        uint8 = 0x08
+	TagParamValue    uint8 = 0x09
+	TagHeaderKV      uint8 = 0x0A
+	TagQuery         uint8 = 0x0B
+	TagPeerIP        uint8 = 0x0C
+	TagClientIPTrust uint8 = 0x0D
 
 	// Sink evaluation tags (0x20..=0x26).
 	TagSinkKind        uint8 = 0x20
@@ -101,29 +104,35 @@ var ErrBridgeClosed = errors.New("xdr wasmbridge: bridge is closed")
 
 // Config maps directly to xdr-appsec-ffi's RaspConfig JSON schema.
 type Config struct {
-	AgentID                  string `json:"agent_id,omitempty"`
-	ServiceName              string `json:"service_name,omitempty"`
-	ServiceVersion           string `json:"service_version,omitempty"`
-	RuntimeKind              string `json:"runtime_kind,omitempty"`
-	RuntimeVersion           string `json:"runtime_version,omitempty"`
-	Hostname                 string `json:"hostname,omitempty"`
-	UpstreamMode             string `json:"upstream_mode,omitempty"`
-	ControlMode              string `json:"control_mode,omitempty"`
-	ControlEndpoint          string `json:"control_endpoint,omitempty"`
-	DataSink                 string `json:"data_sink,omitempty"`
-	OTLPEndpoint             string `json:"otlp_endpoint,omitempty"`
-	JSONLPath                string `json:"jsonl_path,omitempty"`
-	StateDir                 string `json:"state_dir,omitempty"`
-	StaticPolicyDSSEPath     string `json:"static_policy_dsse_path,omitempty"`
-	TrustStateJSON           string `json:"trust_state_json,omitempty"`
-	InitialPolicyJSON        string `json:"initial_policy_json,omitempty"`
-	AllowUnsignedLocalPolicy bool   `json:"allow_unsigned_local_policy,omitzero"`
-	DumpDir                  string `json:"dump_dir,omitempty"`
-	TLSCACertPEM             string `json:"tls_ca_cert_pem,omitempty"`
-	TLSClientCertPEM         string `json:"tls_client_cert_pem,omitempty"`
-	TLSClientKeyPEM          string `json:"tls_client_key_pem,omitempty"`
-	FlushIntervalMS          uint64 `json:"flush_interval_ms,omitzero"`
-	PollIntervalMS           uint64 `json:"poll_interval_ms,omitzero"`
+	AgentID                  string            `json:"agent_id,omitempty"`
+	ServiceName              string            `json:"service_name,omitempty"`
+	ServiceVersion           string            `json:"service_version,omitempty"`
+	RuntimeKind              string            `json:"runtime_kind,omitempty"`
+	RuntimeVersion           string            `json:"runtime_version,omitempty"`
+	Hostname                 string            `json:"hostname,omitempty"`
+	UpstreamMode             string            `json:"upstream_mode,omitempty"`
+	ControlMode              string            `json:"control_mode,omitempty"`
+	ControlEndpoint          string            `json:"control_endpoint,omitempty"`
+	DataSink                 string            `json:"data_sink,omitempty"`
+	OTLPEndpoint             string            `json:"otlp_endpoint,omitempty"`
+	JSONLPath                string            `json:"jsonl_path,omitempty"`
+	StateDir                 string            `json:"state_dir,omitempty"`
+	StaticPolicyDSSEPath     string            `json:"static_policy_dsse_path,omitempty"`
+	TrustStateJSON           string            `json:"trust_state_json,omitempty"`
+	InitialPolicyJSON        string            `json:"initial_policy_json,omitempty"`
+	AllowUnsignedLocalPolicy bool              `json:"allow_unsigned_local_policy,omitzero"`
+	DumpDir                  string            `json:"dump_dir,omitempty"`
+	TLSCACertPEM             string            `json:"tls_ca_cert_pem,omitempty"`
+	TLSClientCertPEM         string            `json:"tls_client_cert_pem,omitempty"`
+	TLSClientKeyPEM          string            `json:"tls_client_key_pem,omitempty"`
+	FlushIntervalMS          uint64            `json:"flush_interval_ms,omitzero"`
+	PollIntervalMS           uint64            `json:"poll_interval_ms,omitzero"`
+	TrustedProxies           string            `json:"trusted_proxies,omitempty"`
+	Labels                   map[string]string `json:"labels,omitempty"`
+
+	// Group optionally provides a convenience policy group name mapped to Labels["group"]
+	// when no case-insensitive "group" label is already present.
+	Group string `json:"-"`
 
 	// PoolSize optionally overrides the Interpreter instance pool size.
 	// When <= 0, defaults to min(max(runtime.NumCPU(), 2), 4).
@@ -137,6 +146,7 @@ type HealthSnapshot struct {
 	AppProtectionMode       string `json:"appProtectionMode"`
 	WorkloadIsolated        bool   `json:"workloadIsolated"`
 	HealthState             string `json:"healthState"`
+	DegradeReason           string `json:"degradeReason,omitempty"`
 	BudgetExceededCount     uint64 `json:"budgetExceededCount"`
 	PolicyIntegrityTampered bool   `json:"policyIntegrityTampered"`
 	TotalEvaluations        uint64 `json:"totalEvaluations"`
@@ -620,9 +630,45 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 	normalizedCfg.RuntimeVersion = cmp.Or(normalizedCfg.RuntimeVersion, runtime.Version())
 	// Keep events in the in-process Wasm outbox so Go's pure-Go transport drains via PopEventsJSONL.
 	normalizedCfg.DataSink = cmp.Or(normalizedCfg.DataSink, "none")
-	if strings.TrimSpace(normalizedCfg.Hostname) == "" {
-		if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
-			normalizedCfg.Hostname = strings.TrimSpace(h)
+
+	// Resolve hostname: explicit Config.Hostname -> XDR_HOSTNAME -> os.Hostname() (R1-LOW-01).
+	if host := sanitizeHostname(normalizedCfg.Hostname); host != "" {
+		normalizedCfg.Hostname = host
+	} else if envHost := sanitizeHostname(os.Getenv("XDR_HOSTNAME")); envHost != "" {
+		normalizedCfg.Hostname = envHost
+	} else if h, err := os.Hostname(); err == nil {
+		if sysHost := sanitizeHostname(h); sysHost != "" {
+			normalizedCfg.Hostname = sysHost
+		}
+	}
+
+	// wazero executes inside a pure wasm32 sandbox without host std::env, so bridge
+	// XDR_TRUSTED_PROXIES and XDR_GROUP explicitly into RaspConfig JSON.
+	if strings.TrimSpace(normalizedCfg.TrustedProxies) == "" {
+		normalizedCfg.TrustedProxies = os.Getenv("XDR_TRUSTED_PROXIES")
+	}
+	if len(normalizedCfg.Labels) > 0 {
+		normalizedCfg.Labels = maps.Clone(normalizedCfg.Labels)
+	}
+	groupKeyCount := 0
+	groupKey := ""
+	for k := range normalizedCfg.Labels {
+		if isGroupLabelKey(k) {
+			groupKeyCount++
+			groupKey = k
+		}
+	}
+	// Pass raw group value without trimming so Rust fails closed on invalid chars/whitespace.
+	if rawGroup := cmp.Or(normalizedCfg.Group, os.Getenv("XDR_GROUP")); rawGroup != "" {
+		switch {
+		case groupKeyCount == 0:
+			if normalizedCfg.Labels == nil {
+				normalizedCfg.Labels = make(map[string]string, 1)
+			}
+			normalizedCfg.Labels["group"] = rawGroup
+		case groupKeyCount == 1 && strings.EqualFold(groupKey, "group") && normalizedCfg.Labels[groupKey] == "":
+			delete(normalizedCfg.Labels, groupKey)
+			normalizedCfg.Labels["group"] = rawGroup
 		}
 	}
 
@@ -659,6 +705,21 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 		upstreamMode:   strings.TrimSpace(normalizedCfg.UpstreamMode),
 		pool:           pool,
 	}, nil
+}
+
+// isGroupLabelKey matches case-insensitive "group" keys including dirty keys with
+// surrounding whitespace or ASCII control characters (mirroring Rust's is_group_label_key).
+func isGroupLabelKey(k string) bool {
+	if strings.EqualFold(k, "group") || strings.EqualFold(strings.TrimSpace(k), "group") {
+		return true
+	}
+	var b strings.Builder
+	for _, r := range k {
+		if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(b.String()), "group")
 }
 
 // ABIVersion returns the ABI version reported by xdr_rasp_abi_version.
@@ -1070,9 +1131,10 @@ func (b *Bridge) Health(ctx context.Context) (HealthSnapshot, error) {
 	defer b.returnAllLocked(instances)
 
 	var (
-		agg      HealthSnapshot
-		gotBase  bool
-		firstErr error
+		agg          HealthSnapshot
+		gotBase      bool
+		wasmDegraded bool
+		firstErr     error
 	)
 	for i, inst := range instances {
 		if inst == nil {
@@ -1101,6 +1163,12 @@ func (b *Bridge) Health(ctx context.Context) (HealthSnapshot, error) {
 			agg.AppliedAppPolicyVersion = max(agg.AppliedAppPolicyVersion, snap.AppliedAppPolicyVersion)
 			agg.WorkloadIsolated = agg.WorkloadIsolated || snap.WorkloadIsolated
 		}
+		if snap.HealthState == "degraded" || snap.DegradeReason != "" {
+			wasmDegraded = true
+		}
+		if agg.DegradeReason == "" && snap.DegradeReason != "" {
+			agg.DegradeReason = snap.DegradeReason
+		}
 		agg.BudgetExceededCount += snap.BudgetExceededCount
 		agg.PolicyIntegrityTampered = agg.PolicyIntegrityTampered || snap.PolicyIntegrityTampered
 		agg.TotalEvaluations += snap.TotalEvaluations
@@ -1120,12 +1188,23 @@ func (b *Bridge) Health(ctx context.Context) (HealthSnapshot, error) {
 		agg.PolicyIntegrityTampered = true
 	}
 	agg.DegradedCount = b.degradedCount.Load()
-	if agg.BudgetExceededCount > 0 || agg.PolicyIntegrityTampered || agg.DegradedCount > 0 {
+	if wasmDegraded || agg.DegradeReason != "" || agg.BudgetExceededCount > 0 || agg.PolicyIntegrityTampered || agg.DegradedCount > 0 {
 		agg.HealthState = "degraded"
 	} else {
 		agg.HealthState = "active"
 	}
 	return agg, nil
+}
+
+func sanitizeHostname(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := range len(raw) {
+		if raw[i] >= 0x20 && raw[i] != 0x7f {
+			b.WriteByte(raw[i])
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // ============================================================================
@@ -1187,6 +1266,10 @@ func (w *tlvWriter) pushRequest(scope *raspctx.RequestScope) {
 	w.pushStringNonEmpty(TagTraceID, scope.TraceID)
 	w.pushStringNonEmpty(TagSpanID, scope.SpanID)
 	w.pushStringNonEmpty(TagClientIP, scope.ClientIP)
+	w.pushStringNonEmpty(TagPeerIP, scope.PeerIP)
+	if scope.ClientIPTrust > 0 {
+		w.pushBytes(TagClientIPTrust, []byte{scope.ClientIPTrust})
+	}
 	w.pushStringNonEmpty(TagMethod, scope.Method)
 	w.pushStringNonEmpty(TagPath, scope.Path)
 	w.pushStringNonEmpty(TagRoute, scope.Route)
@@ -1195,7 +1278,7 @@ func (w *tlvWriter) pushRequest(scope *raspctx.RequestScope) {
 	for _, p := range scope.ParamValues {
 		w.pushString(TagParamValue, p)
 	}
-	for _, h := range scope.Headers {
+	for _, h := range raspctx.BoundHeaders(scope.Headers) {
 		w.pushString(TagHeaderKV, h.Name+":"+h.Value)
 	}
 }
