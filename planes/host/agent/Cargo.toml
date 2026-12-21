@@ -72,6 +72,7 @@ windows-sys = { version = "0.60", features = [
 ] }
 
 [dev-dependencies]
+aya-obj = "0.2"
 ed25519-dalek = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

@@ -238,25 +238,55 @@ fn saved() -> std::path::PathBuf {
 fn save_state(path: &std::path::Path, script: &str) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension("nft.tmp");
-    {
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "隔离状态目录无效".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err("隔离状态路径不能为符号链接或非普通文件".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+
+    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+    let tmp = path.with_extension(format!("nft.tmp.{}", uuid::Uuid::new_v4()));
+    let write_res = (|| -> Result<(), std::io::Error> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        f.write_all(script.as_bytes()).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
+            .open(&tmp)?;
+        f.write_all(script.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        if let Ok(dir_fd) = std::fs::File::open(parent) {
+            let _ = dir_fd.sync_all();
+        }
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    write_res.map_err(|e| e.to_string())
 }
 
 fn clear_state(path: &std::path::Path) -> Result<(), String> {
+    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-        _ => Ok(()),
+        _ => {
+            if let Some(parent) = path.parent()
+                && let Ok(dir_fd) = std::fs::File::open(parent)
+            {
+                let _ = dir_fd.sync_all();
+            }
+            Ok(())
+        }
     }
 }
 
@@ -284,9 +314,19 @@ fn restore_with(
     })
 }
 
+/// 查询内核隔离表精确状态：`Some(true)` 已隔离、`Some(false)` 未隔离、`None` 查询失败或超时（未知）。
+pub fn active_state() -> Option<bool> {
+    match table_state(TABLE) {
+        TableState::Present => Some(true),
+        TableState::Absent => Some(false),
+        TableState::Unknown => None,
+    }
+}
+
 /// 本机当前是否处于隔离：隔离表还在
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn active() -> bool {
-    table_state(TABLE) == TableState::Present
+    active_state() == Some(true)
 }
 
 /// 生成完整规则集。在同一 nft 事务里先建再删再建，避免旧表已删但新规则失败导致失陷主机解封。

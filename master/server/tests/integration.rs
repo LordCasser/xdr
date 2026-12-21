@@ -4632,3 +4632,1050 @@ async fn offline_submaster_catches_up_scope_clear_tombstones_and_blocks_stale_ri
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[tokio::test]
+async fn admin_fleet_reports_confirmed_isolation_status_rejects_failures_stale_receipts_and_cross_layer_spoofs()
+ {
+    let dir = test_dir("fleet-iso");
+    let sk = SigningKey::from_bytes(&[83u8; 32]);
+    let mut cfg = MasterConfig::ephemeral_loopback("ISO-M", dir.clone());
+    cfg.initial_trust_state = Some(trust_for_key(&sk));
+    cfg.keepalive_interval_secs = 1800;
+    cfg.backcheck.watchdog_tick_ms = 60_000;
+    let node = MasterNode::start(cfg).await.unwrap();
+
+    let mut ctl = AgentServiceClient::connect(format!("http://{}", node.addrs.control_grpc))
+        .await
+        .unwrap();
+
+    let fetch_fleet_entry = |admin_addr: std::net::SocketAddr, agent_id: String| async move {
+        let (st, body) = send_raw_http1(
+            admin_addr,
+            None,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/admin/fleet")
+                .header(HOST, admin_addr.to_string())
+                .header("connection", "close")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let arr: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        arr.into_iter()
+            .find(|v| v["agent_id"].as_str() == Some(agent_id.as_str()))
+            .unwrap_or_else(|| panic!("agent {agent_id} missing from /v1/admin/fleet"))
+    };
+
+    let sign_cmd =
+        |agent_id: &str, action: OpenC2Action, target: OpenC2Target| -> (String, DsseDoc) {
+            let now_s = unix_now_secs();
+            let cid = uuid::Uuid::new_v4().to_string();
+            let env = OpenC2CommandEnvelope {
+                command_id: cid.clone(),
+                target_agent_id: agent_id.into(),
+                issued_unix: now_s - 5,
+                expires_unix: now_s + 3600,
+                key_epoch: 1,
+                action,
+                target,
+                args: BTreeMap::new(),
+            };
+            let doc = DsseDoc::from_pb(&dsse::sign(
+                PAYLOAD_TYPE_OPENC2_COMMAND,
+                serde_json::to_vec(&env).unwrap(),
+                &sk,
+            ));
+            (cid, doc)
+        };
+
+    // 1. Register Application, Host, second Host, Network, Cloud, and second Application probes
+    let app_id = ctl
+        .register(pb::RegisterRequest {
+            hostname: "app-iso-1".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "orders".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+    let app_cross_id = ctl
+        .register(pb::RegisterRequest {
+            hostname: "app-cross-1".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "cross".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+    let host_id = ctl
+        .register(pb::RegisterRequest {
+            hostname: "host-iso-1".into(),
+            probe_layer: pb::ProbeLayer::Host as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+    let host_bad_id = ctl
+        .register(pb::RegisterRequest {
+            hostname: "host-bad-1".into(),
+            probe_layer: pb::ProbeLayer::Host as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+    let net_id = ctl
+        .register(pb::RegisterRequest {
+            hostname: "net-iso-1".into(),
+            probe_layer: pb::ProbeLayer::Network as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+    let cloud_id = ctl
+        .register(pb::RegisterRequest {
+            hostname: "cloud-iso-1".into(),
+            probe_layer: pb::ProbeLayer::Cloud as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+
+    // Fresh registration MUST have isolation_reported=false & isolated=false
+    for id in [&app_id, &host_id, &net_id, &cloud_id] {
+        let entry = fetch_fleet_entry(node.addrs.admin_api, id.clone()).await;
+        assert_eq!(entry["isolated"], false);
+        assert_eq!(entry["workload_isolated"], false);
+        assert_eq!(entry["host_isolated"], false);
+        assert_eq!(entry["isolation_reported"], false);
+    }
+
+    // 2. Submit Contain XdrWorkload -> before receipt, fleet MUST still report unreported/not isolated!
+    let (cid_fail, doc_fail) = sign_cmd(
+        &app_id,
+        OpenC2Action::Contain,
+        OpenC2Target::XdrWorkload { isolated: true },
+    );
+    node.state.submit_command(doc_fail).unwrap();
+    let before_rcpt = fetch_fleet_entry(node.addrs.admin_api, app_id.clone()).await;
+    assert_eq!(before_rcpt["isolation_reported"], false);
+    assert_eq!(before_rcpt["isolated"], false);
+
+    // Failed receipt MUST NOT change isolation state or set isolation_reported!
+    ctl.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_fail,
+        status: pb::command_result::Status::Failed as i32,
+        detail: "runtime error".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let after_fail = fetch_fleet_entry(node.addrs.admin_api, app_id.clone()).await;
+    assert_eq!(after_fail["isolation_reported"], false);
+    assert_eq!(after_fail["isolated"], false);
+    assert_eq!(after_fail["workload_isolated"], false);
+
+    // 3. Succeeded Contain XdrWorkload immediately marks isolated=true, workload_isolated=true, isolation_reported=true
+    let (cid_ok, doc_ok) = sign_cmd(
+        &app_id,
+        OpenC2Action::Contain,
+        OpenC2Target::XdrWorkload { isolated: true },
+    );
+    node.state.submit_command(doc_ok).unwrap();
+    ctl.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_ok,
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "workload isolated".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let after_ok = fetch_fleet_entry(node.addrs.admin_api, app_id.clone()).await;
+    assert_eq!(after_ok["isolated"], true);
+    assert_eq!(after_ok["workload_isolated"], true);
+    assert_eq!(after_ok["host_isolated"], false);
+    assert_eq!(after_ok["isolation_reported"], true);
+
+    // 4. Out-of-order delayed older Succeeded receipt (same-ms burst, zero sleep!) MUST NOT clobber newer Allow state!
+    let (cid_old_contain, doc_old_contain) = sign_cmd(
+        &app_id,
+        OpenC2Action::Contain,
+        OpenC2Target::XdrWorkload { isolated: true },
+    );
+    let disp_old_contain = node.state.submit_command(doc_old_contain).unwrap();
+    let (cid_new_allow, doc_new_allow) = sign_cmd(
+        &app_id,
+        OpenC2Action::Allow,
+        OpenC2Target::XdrWorkload { isolated: false },
+    );
+    let disp_new_allow = node.state.submit_command(doc_new_allow).unwrap();
+    assert!(
+        disp_new_allow.dispatched_at_ms > disp_old_contain.dispatched_at_ms,
+        "back-to-back same-ms commands must receive strictly monotonic dispatched_at_ms"
+    );
+
+    // Newer Allow receipt arrives FIRST
+    ctl.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_new_allow.clone(),
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "unisolated".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let after_allow = fetch_fleet_entry(node.addrs.admin_api, app_id.clone()).await;
+    assert_eq!(after_allow["isolated"], false);
+    assert_eq!(after_allow["workload_isolated"], false);
+    assert_eq!(after_allow["isolation_reported"], true);
+
+    // Older Contain receipt arrives LATE -> rejected without clobbering newer Allow state!
+    ctl.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_old_contain,
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "delayed contain".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let after_late = fetch_fleet_entry(node.addrs.admin_api, app_id.clone()).await;
+    assert_eq!(
+        after_late["isolated"], false,
+        "delayed older Contain receipt must NOT clobber newer Allow state"
+    );
+    assert_eq!(after_late["workload_isolated"], false);
+    assert_eq!(after_late["isolation_reported"], true);
+
+    // 5. Duplicate terminal receipt for cid_new_allow is idempotent & does NOT overwrite terminal_receipt
+    ctl.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_new_allow.clone(),
+        status: pb::command_result::Status::Failed as i32,
+        detail: "duplicate-overwrite-attempt".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (cmd_st, cmd_body) = send_raw_http1(
+        node.addrs.admin_api,
+        None,
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/admin/commands/{cid_new_allow}"))
+            .header(HOST, node.addrs.admin_api.to_string())
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(cmd_st, 200);
+    let cmd_json: serde_json::Value = serde_json::from_slice(&cmd_body).unwrap();
+    assert_eq!(cmd_json["terminal_receipt"]["status"], "succeeded");
+    assert_eq!(cmd_json["terminal_receipt"]["detail"], "unisolated");
+
+    // 6. Host Health.hostIsolated=true updates host_isolated & isolated
+    ctl.report_health(pb::HealthRequest {
+        agent_id: host_id.clone(),
+        health_json: r#"{"hostIsolated":true}"#.into(),
+    })
+    .await
+    .unwrap();
+    let host_iso = fetch_fleet_entry(node.addrs.admin_api, host_id.clone()).await;
+    assert_eq!(host_iso["isolated"], true);
+    assert_eq!(host_iso["host_isolated"], true);
+    assert_eq!(host_iso["workload_isolated"], false);
+    assert_eq!(host_iso["isolation_reported"], true);
+
+    // 7. Cross-layer, non-bool, and disallowed-layer Health spoofs MUST NOT set isolation_reported!
+    ctl.report_health(pb::HealthRequest {
+        agent_id: app_cross_id.clone(),
+        health_json: r#"{"hostIsolated":true,"workloadIsolated":"true"}"#.into(),
+    })
+    .await
+    .unwrap();
+    ctl.report_health(pb::HealthRequest {
+        agent_id: host_bad_id.clone(),
+        health_json: r#"{"workloadIsolated":true,"hostIsolated":"true"}"#.into(),
+    })
+    .await
+    .unwrap();
+    for id in [&net_id, &cloud_id] {
+        ctl.report_health(pb::HealthRequest {
+            agent_id: id.clone(),
+            health_json: r#"{"workloadIsolated":true,"hostIsolated":true}"#.into(),
+        })
+        .await
+        .unwrap();
+    }
+    for id in [&app_cross_id, &host_bad_id, &net_id, &cloud_id] {
+        let e = fetch_fleet_entry(node.addrs.admin_api, id.clone()).await;
+        assert_eq!(
+            e["isolation_reported"], false,
+            "spoofed/cross-layer/non-bool Health on {id} must NOT set isolation_reported"
+        );
+        assert_eq!(e["isolated"], false);
+        assert_eq!(e["workload_isolated"], false);
+        assert_eq!(e["host_isolated"], false);
+    }
+
+    // 8. Re-registering host_id with changed probe_layer resets all 4 isolation fields!
+    let host_peer =
+        xdr_master::conduits::tls_util::PeerIdentity::plaintext("10.0.21.5:50000".parse().unwrap());
+    node.state
+        .handle_register(
+            &host_peer,
+            xdr_master::fleet::RegistrationInput {
+                requested_agent_id: Some(host_id.clone()),
+                hostname: "host-iso-1".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let host_reset = fetch_fleet_entry(node.addrs.admin_api, host_id.clone()).await;
+    assert_eq!(host_reset["isolated"], false);
+    assert_eq!(host_reset["host_isolated"], false);
+    assert_eq!(host_reset["workload_isolated"], false);
+    assert_eq!(host_reset["isolation_reported"], false);
+
+    // 9. Master restart + delayed older receipt: cmd_1 (Contain) left un-acked, cmd_2 (Allow)
+    //    completes Succeeded, Master restarts reloading rollouts.json, probe re-registers +
+    //    Health(false), then delayed cmd_1 receipt arrives -> MUST keep isolated = false!
+    let (cid_rst_old, doc_rst_old) = sign_cmd(
+        &app_id,
+        OpenC2Action::Contain,
+        OpenC2Target::XdrWorkload { isolated: true },
+    );
+    let disp_rst_old = node.state.submit_command(doc_rst_old).unwrap();
+    let (cid_rst_new, doc_rst_new) = sign_cmd(
+        &app_id,
+        OpenC2Action::Allow,
+        OpenC2Target::XdrWorkload { isolated: false },
+    );
+    let disp_rst_new = node.state.submit_command(doc_rst_new).unwrap();
+    assert!(
+        disp_rst_new.dispatched_at_ms > disp_rst_old.dispatched_at_ms,
+        "back-to-back pre-restart commands must have strictly increasing dispatched_at_ms"
+    );
+    ctl.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_rst_new,
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "allow succeeded before restart".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fetch_fleet_entry(node.addrs.admin_api, app_id.clone()).await["isolated"],
+        false
+    );
+
+    drop(ctl);
+    node.shutdown().await;
+
+    let mut cfg_restarted = MasterConfig::ephemeral_loopback("ISO-M", dir.clone());
+    cfg_restarted.initial_trust_state = Some(trust_for_key(&sk));
+    cfg_restarted.keepalive_interval_secs = 1800;
+    cfg_restarted.backcheck.watchdog_tick_ms = 60_000;
+    let node2 = MasterNode::start(cfg_restarted).await.unwrap();
+
+    let app_peer =
+        xdr_master::conduits::tls_util::PeerIdentity::plaintext("10.0.21.9:50000".parse().unwrap());
+    node2
+        .state
+        .handle_register(
+            &app_peer,
+            xdr_master::fleet::RegistrationInput {
+                requested_agent_id: Some(app_id.clone()),
+                hostname: "app-iso-1".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                app_name: "orders".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut ctl2 = AgentServiceClient::connect(format!("http://{}", node2.addrs.control_grpc))
+        .await
+        .unwrap();
+    ctl2.report_health(pb::HealthRequest {
+        agent_id: app_id.clone(),
+        health_json: r#"{"workloadIsolated":false}"#.into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fetch_fleet_entry(node2.addrs.admin_api, app_id.clone()).await["isolated"],
+        false
+    );
+
+    // Delayed pre-restart Contain receipt arrives -> MUST NOT flip isolated back to true!
+    ctl2.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_rst_old.clone(),
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "delayed pre-restart contain".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let after_rst_late = fetch_fleet_entry(node2.addrs.admin_api, app_id.clone()).await;
+    assert_eq!(
+        after_rst_late["isolated"], false,
+        "delayed pre-restart Contain receipt must NOT roll back persisted Allow state"
+    );
+    assert_eq!(after_rst_late["workload_isolated"], false);
+    assert_eq!(after_rst_late["isolation_reported"], true);
+    let (rst_cmd_st, rst_cmd_body) = send_raw_http1(
+        node2.addrs.admin_api,
+        None,
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/admin/commands/{cid_rst_old}"))
+            .header(HOST, node2.addrs.admin_api.to_string())
+            .header("connection", "close")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rst_cmd_st, 200);
+    let rst_cmd_json: serde_json::Value = serde_json::from_slice(&rst_cmd_body).unwrap();
+    assert_eq!(rst_cmd_json["terminal_receipt"]["status"], "succeeded");
+
+    // 10. Authoritative live Health transition (true -> false) + delayed older Contain receipt
+    //     (zero sleep!) + post-transition Contain under simulated backward wall-clock!
+    let (cid_pre_health, doc_pre_health) = sign_cmd(
+        &app_id,
+        OpenC2Action::Contain,
+        OpenC2Target::XdrWorkload { isolated: true },
+    );
+    let disp_pre_health = node2.state.submit_command(doc_pre_health).unwrap();
+    assert!(disp_pre_health.dispatched_at_ms > disp_rst_new.dispatched_at_ms);
+
+    ctl2.report_health(pb::HealthRequest {
+        agent_id: app_id.clone(),
+        health_json: r#"{"workloadIsolated":true}"#.into(),
+    })
+    .await
+    .unwrap();
+    ctl2.report_health(pb::HealthRequest {
+        agent_id: app_id.clone(),
+        health_json: r#"{"workloadIsolated":false}"#.into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fetch_fleet_entry(node2.addrs.admin_api, app_id.clone()).await["isolated"],
+        false
+    );
+
+    // Delayed pre-Health Contain receipt arrives -> MUST NOT flip isolated back to true!
+    ctl2.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_pre_health,
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "delayed pre-health contain".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fetch_fleet_entry(node2.addrs.admin_api, app_id.clone()).await["isolated"],
+        false,
+        "delayed Contain receipt from before Health(true -> false) must NOT flip isolated back to true"
+    );
+
+    // Simulate NTP backward wall-clock jump right after Health watermark advanced to future_ms:
+    // probe watermark == future_ms, rollout floor == future_ms, real wall-clock << future_ms.
+    let future_ms = unix_now_ms() + 60_000;
+    node2
+        .state
+        .fleet
+        .lock()
+        .unwrap()
+        .advance_isolation_watermark(&app_id, future_ms);
+    node2
+        .state
+        .rollout
+        .lock()
+        .unwrap()
+        .advance_dispatch_order_floor(future_ms);
+
+    let (cid_post_health, doc_post_health) = sign_cmd(
+        &app_id,
+        OpenC2Action::Contain,
+        OpenC2Target::XdrWorkload { isolated: true },
+    );
+    let disp_post_health = node2.state.submit_command(doc_post_health).unwrap();
+    assert!(
+        disp_post_health.dispatched_at_ms > future_ms,
+        "post-transition Contain must receive strictly higher order even under backward wall-clock"
+    );
+    ctl2.report_command_result(pb::CommandResult {
+        agent_id: app_id.clone(),
+        command_id: cid_post_health,
+        status: pb::command_result::Status::Succeeded as i32,
+        detail: "post-health contain".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        fetch_fleet_entry(node2.addrs.admin_api, app_id.clone()).await["isolated"],
+        true
+    );
+
+    drop(ctl2);
+    node2.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cascade_3tier_routes_propagate_confirmed_isolation_strip_spoofed_summaries_and_forward_transitively()
+ {
+    let dir_c = test_dir("cas-iso-c");
+    let dir_b = test_dir("cas-iso-b");
+    let dir_d = test_dir("cas-iso-d");
+    let sk = SigningKey::from_bytes(&[89u8; 32]);
+    let trust = trust_for_key(&sk);
+
+    let mut cfg_c = MasterConfig::ephemeral_loopback("ISO-C", dir_c.clone());
+    cfg_c.initial_trust_state = Some(trust.clone());
+    cfg_c.keepalive_interval_secs = 1800;
+    cfg_c.backcheck.watchdog_tick_ms = 60_000;
+    cfg_c.allowed_sub_masters.push(SubMasterAllowEntry {
+        cert_sha256: String::new(),
+        master_node_id: "ISO-B".into(),
+        allowed_zone_scope: String::new(),
+        max_descendants: 500,
+    });
+    let node_c = MasterNode::start(cfg_c).await.unwrap();
+
+    let mut cfg_b = MasterConfig::ephemeral_loopback("ISO-B", dir_b.clone());
+    cfg_b.initial_trust_state = Some(trust.clone());
+    cfg_b.keepalive_interval_secs = 1800;
+    cfg_b.backcheck.watchdog_tick_ms = 60_000;
+    cfg_b.upstream_parent = Some(UpstreamParentConfig {
+        control_grpc_endpoint: format!("http://{}", node_c.addrs.control_grpc),
+        control_http_endpoint: None,
+        data_otlp_endpoint: format!("http://{}", node_c.addrs.data_otlp_grpc),
+        data_sink: "otlp-grpc".into(),
+        ca_pem: None,
+        client_cert_pem: None,
+        client_key_pem: None,
+        zone_scope: "zone-iso".into(),
+    });
+    let node_b = MasterNode::start(cfg_b).await.unwrap();
+
+    // Wait for ISO-B to register on ISO-C
+    for _ in 0..40 {
+        if node_c.state.fleet.lock().unwrap().get("ISO-B").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let mut ctl_b = AgentServiceClient::connect(format!("http://{}", node_b.addrs.control_grpc))
+        .await
+        .unwrap();
+    let leaf_app_id = ctl_b
+        .register(pb::RegisterRequest {
+            hostname: "leaf-app-a".into(),
+            probe_layer: pb::ProbeLayer::Application as i32,
+            app_name: "billing".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+    let leaf_host_id = ctl_b
+        .register(pb::RegisterRequest {
+            hostname: "leaf-host-h".into(),
+            probe_layer: pb::ProbeLayer::Host as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .agent_id;
+
+    let fetch_route = |admin_addr: std::net::SocketAddr, agent_id: String| async move {
+        let (st, body) = send_raw_http1(
+            admin_addr,
+            None,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/admin/routes")
+                .header(HOST, admin_addr.to_string())
+                .header("connection", "close")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let arr: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        arr.into_iter()
+            .find(|v| v["agent_id"].as_str() == Some(agent_id.as_str()))
+    };
+
+    // Wait for ISO-C's GET /v1/admin/routes to learn both leaves with isolation_reported=false
+    let mut initial_routes_ok = false;
+    for _ in 0..60 {
+        if let (Some(ra), Some(rh)) = (
+            fetch_route(node_c.addrs.admin_api, leaf_app_id.clone()).await,
+            fetch_route(node_c.addrs.admin_api, leaf_host_id.clone()).await,
+        ) && ra["isolation_reported"] == false
+            && ra["isolated"] == false
+            && rh["isolation_reported"] == false
+            && rh["isolated"] == false
+        {
+            initial_routes_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        initial_routes_ok,
+        "ISO-C /v1/admin/routes must expose both leaves with isolation_reported=false initially"
+    );
+
+    // Attach live Commands stream for leaf_app_id on ISO-B
+    let (leaf_tx, leaf_rx) = mpsc::channel::<pb::CommandResult>(8);
+    leaf_tx
+        .send(pb::CommandResult {
+            agent_id: leaf_app_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut leaf_stream = ctl_b
+        .commands(ReceiverStream::new(leaf_rx))
+        .await
+        .unwrap()
+        .into_inner();
+
+    // 1. Submit Contain XdrWorkload on Parent ISO-C -> routes C -> B -> leaf_app_id -> Succeeded receipt bubbles A -> B -> C!
+    let now_s = unix_now_secs();
+    let cmd_id = uuid::Uuid::new_v4().to_string();
+    let iso_cmd = OpenC2CommandEnvelope {
+        command_id: cmd_id.clone(),
+        target_agent_id: leaf_app_id.clone(),
+        issued_unix: now_s - 5,
+        expires_unix: now_s + 3600,
+        key_epoch: 1,
+        action: OpenC2Action::Contain,
+        target: OpenC2Target::XdrWorkload { isolated: true },
+        args: BTreeMap::new(),
+    };
+    let iso_doc = DsseDoc::from_pb(&dsse::sign(
+        PAYLOAD_TYPE_OPENC2_COMMAND,
+        serde_json::to_vec(&iso_cmd).unwrap(),
+        &sk,
+    ));
+    let (sub_st, _) = send_raw_http1(
+        node_c.addrs.admin_api,
+        None,
+        Request::builder()
+            .method(Method::POST)
+            .uri("/v1/admin/commands")
+            .header(HOST, node_c.addrs.admin_api.to_string())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&iso_doc).unwrap(),
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sub_st, 200);
+
+    // Wait for leaf_app_id to receive the cascaded DSSE command
+    let recv_env = tokio::time::timeout(Duration::from_secs(5), leaf_stream.message())
+        .await
+        .expect("leaf_app_id must receive cascaded Contain command from ISO-C via ISO-B")
+        .unwrap()
+        .expect("stream closed");
+    assert_eq!(recv_env.payload_type, PAYLOAD_TYPE_OPENC2_COMMAND);
+
+    // Leaf sends Succeeded receipt to ISO-B -> bubbles to ISO-C -> immediately updates ISO-C's /v1/admin/routes!
+    ctl_b
+        .report_command_result(pb::CommandResult {
+            agent_id: leaf_app_id.clone(),
+            command_id: cmd_id.clone(),
+            status: pb::command_result::Status::Succeeded as i32,
+            detail: "isolated on leaf".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Also report Host Health.hostIsolated=true on ISO-B -> propagates via subtree_dirty_notify to ISO-C!
+    ctl_b
+        .report_health(pb::HealthRequest {
+            agent_id: leaf_host_id.clone(),
+            health_json: r#"{"hostIsolated":true}"#.into(),
+        })
+        .await
+        .unwrap();
+
+    let mut c_routes_isolated = false;
+    for _ in 0..80 {
+        if let (Some(ra), Some(rh)) = (
+            fetch_route(node_c.addrs.admin_api, leaf_app_id.clone()).await,
+            fetch_route(node_c.addrs.admin_api, leaf_host_id.clone()).await,
+        ) && ra["isolated"] == true
+            && ra["workload_isolated"] == true
+            && ra["host_isolated"] == false
+            && ra["isolation_reported"] == true
+            && rh["isolated"] == true
+            && rh["host_isolated"] == true
+            && rh["workload_isolated"] == false
+            && rh["isolation_reported"] == true
+        {
+            c_routes_isolated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        c_routes_isolated,
+        "ISO-C /v1/admin/routes must reflect cascaded Succeeded receipt for leaf_app and Health.hostIsolated for leaf_host"
+    );
+
+    // 2. Verify 3+ tier forwarding in C.cascade.build_subtree_summary preserves all 4 isolation booleans!
+    let (c_summary, _) = {
+        let fleet_c = node_c.state.fleet.lock().unwrap();
+        let cas_c = node_c.state.cascade.lock().unwrap();
+        cas_c.build_subtree_summary(&fleet_c)
+    };
+    let mut cas_d = xdr_master::cascade::CascadeManager::open(
+        "ISO-D",
+        &dir_d,
+        vec![SubMasterAllowEntry {
+            cert_sha256: String::new(),
+            master_node_id: "ISO-C".into(),
+            allowed_zone_scope: String::new(),
+            max_descendants: 500,
+        }],
+        BackcheckConfig::default(),
+    )
+    .unwrap();
+    let mut fleet_d = xdr_master::fleet::FleetRegistry::new(8, 30, 60);
+    let peer_c =
+        xdr_master::conduits::tls_util::PeerIdentity::plaintext("10.0.22.3:50000".parse().unwrap());
+    cas_d.authorize_sub_master(&peer_c, "ISO-C", "").unwrap();
+    cas_d
+        .update_subtree_report_tracked(
+            "ISO-C",
+            None,
+            &["ISO-C".into()],
+            &c_summary,
+            &mut fleet_d,
+            unix_now_ms(),
+        )
+        .unwrap();
+    let d_app = cas_d.get_route(&leaf_app_id).unwrap();
+    assert!(
+        d_app.isolated
+            && d_app.workload_isolated
+            && !d_app.host_isolated
+            && d_app.isolation_reported,
+        "3+ tier build_subtree_summary must preserve Application isolation fields to Root D"
+    );
+    let d_host = cas_d.get_route(&leaf_host_id).unwrap();
+    assert!(
+        d_host.isolated
+            && !d_host.workload_isolated
+            && d_host.host_isolated
+            && d_host.isolation_reported,
+        "3+ tier build_subtree_summary must preserve Host isolation fields to Root D"
+    );
+
+    // 2b. Authoritative SubtreeNodeSummary transition (true -> false) in A -> B -> C + delayed
+    //     older bubbled Contain receipt MUST NOT roll back B or C, while a subsequent newly
+    //     dispatched Contain under simulated backward wall-clock DOES flip B and C back to true!
+    let cid_pre_sub = uuid::Uuid::new_v4().to_string();
+    let pre_sub_cmd = OpenC2CommandEnvelope {
+        command_id: cid_pre_sub.clone(),
+        target_agent_id: leaf_app_id.clone(),
+        issued_unix: now_s - 5,
+        expires_unix: now_s + 3600,
+        key_epoch: 1,
+        action: OpenC2Action::Contain,
+        target: OpenC2Target::XdrWorkload { isolated: true },
+        args: BTreeMap::new(),
+    };
+    let pre_sub_doc = DsseDoc::from_pb(&dsse::sign(
+        PAYLOAD_TYPE_OPENC2_COMMAND,
+        serde_json::to_vec(&pre_sub_cmd).unwrap(),
+        &sk,
+    ));
+    node_c.state.submit_command(pre_sub_doc).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), leaf_stream.message())
+        .await
+        .expect("leaf_app_id must receive pre-transition Contain command")
+        .unwrap()
+        .expect("stream open");
+
+    // Leaf transitions true -> false via Health on ISO-B -> propagates via SubtreeNodeSummary to ISO-C!
+    ctl_b
+        .report_health(pb::HealthRequest {
+            agent_id: leaf_app_id.clone(),
+            health_json: r#"{"workloadIsolated":false}"#.into(),
+        })
+        .await
+        .unwrap();
+    let mut c_saw_uniso = false;
+    for _ in 0..80 {
+        if let Some(ra) = fetch_route(node_c.addrs.admin_api, leaf_app_id.clone()).await
+            && ra["isolation_reported"] == true
+            && ra["isolated"] == false
+        {
+            c_saw_uniso = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        c_saw_uniso,
+        "ISO-C /v1/admin/routes must observe leaf_app_id transition true -> false via SubtreeNodeSummary"
+    );
+
+    // Delayed pre-transition Contain receipt arrives at ISO-B and bubbles to ISO-C!
+    ctl_b
+        .report_command_result(pb::CommandResult {
+            agent_id: leaf_app_id.clone(),
+            command_id: cid_pre_sub.clone(),
+            status: pb::command_result::Status::Succeeded as i32,
+            detail: "delayed pre-subtree-transition contain".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut c_recorded_pre_sub = false;
+    for _ in 0..80 {
+        let (st, body) = send_raw_http1(
+            node_c.addrs.admin_api,
+            None,
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/admin/commands/{cid_pre_sub}"))
+                .header(HOST, node_c.addrs.admin_api.to_string())
+                .header("connection", "close")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let cmd_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if cmd_json["terminal_receipt"]["status"] == "succeeded" {
+            c_recorded_pre_sub = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        c_recorded_pre_sub,
+        "ISO-C must durably record bubbled terminal receipt for delayed cid_pre_sub"
+    );
+    assert!(
+        !node_b
+            .state
+            .fleet
+            .lock()
+            .unwrap()
+            .get(&leaf_app_id)
+            .unwrap()
+            .isolated,
+        "ISO-B must keep isolated=false after delayed pre-Health Contain receipt"
+    );
+    assert_eq!(
+        fetch_route(node_c.addrs.admin_api, leaf_app_id.clone())
+            .await
+            .unwrap()["isolated"],
+        false,
+        "ISO-C must keep isolated=false after delayed pre-SubtreeNodeSummary Contain receipt"
+    );
+
+    // Simulate backward wall-clock on both C and B via advance_dispatch_order_floor, then dispatch
+    // a NEW post-transition Contain -> MUST receive higher order and flip BOTH B & C back to true!
+    let cas_future_ms = unix_now_ms() + 60_000;
+    node_c
+        .state
+        .cascade
+        .lock()
+        .unwrap()
+        .advance_route_isolation_watermark(&leaf_app_id, cas_future_ms);
+    node_c
+        .state
+        .rollout
+        .lock()
+        .unwrap()
+        .advance_dispatch_order_floor(cas_future_ms);
+    node_b
+        .state
+        .fleet
+        .lock()
+        .unwrap()
+        .advance_isolation_watermark(&leaf_app_id, cas_future_ms);
+    node_b
+        .state
+        .rollout
+        .lock()
+        .unwrap()
+        .advance_dispatch_order_floor(cas_future_ms);
+
+    let cid_post_sub = uuid::Uuid::new_v4().to_string();
+    let post_sub_cmd = OpenC2CommandEnvelope {
+        command_id: cid_post_sub.clone(),
+        target_agent_id: leaf_app_id.clone(),
+        issued_unix: now_s - 5,
+        expires_unix: now_s + 3600,
+        key_epoch: 1,
+        action: OpenC2Action::Contain,
+        target: OpenC2Target::XdrWorkload { isolated: true },
+        args: BTreeMap::new(),
+    };
+    let post_sub_doc = DsseDoc::from_pb(&dsse::sign(
+        PAYLOAD_TYPE_OPENC2_COMMAND,
+        serde_json::to_vec(&post_sub_cmd).unwrap(),
+        &sk,
+    ));
+    let disp_post_sub = node_c.state.submit_command(post_sub_doc).unwrap();
+    assert!(disp_post_sub.dispatched_at_ms > cas_future_ms);
+    let _ = tokio::time::timeout(Duration::from_secs(5), leaf_stream.message())
+        .await
+        .expect("leaf_app_id must receive post-transition Contain command")
+        .unwrap()
+        .expect("stream open");
+    ctl_b
+        .report_command_result(pb::CommandResult {
+            agent_id: leaf_app_id.clone(),
+            command_id: cid_post_sub,
+            status: pb::command_result::Status::Succeeded as i32,
+            detail: "post-subtree-transition contain".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut both_reisolated = false;
+    for _ in 0..80 {
+        let b_iso = node_b
+            .state
+            .fleet
+            .lock()
+            .unwrap()
+            .get(&leaf_app_id)
+            .is_some_and(|p| p.isolated);
+        let c_iso = fetch_route(node_c.addrs.admin_api, leaf_app_id.clone())
+            .await
+            .is_some_and(|r| r["isolated"] == true);
+        if b_iso && c_iso {
+            both_reisolated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        both_reisolated,
+        "new post-transition Contain under backward wall-clock must flip both ISO-B and ISO-C back to isolated=true"
+    );
+
+    // 3. Malicious SubtreeNodeSummary spoofing from ISO-B to ISO-C MUST be stripped by ISO-C!
+    let mut ctl_c = AgentServiceClient::connect(format!("http://{}", node_c.addrs.control_grpc))
+        .await
+        .unwrap();
+    let spoof_payload = serde_json::json!({
+        "master_node_id": "ISO-B",
+        "reportedUnixMs": unix_now_ms(),
+        "hop_path": ["ISO-B"],
+        "subtree_nodes": [
+            {
+                "agent_id": "spoof-net-leaf",
+                "probe_layer": pb::ProbeLayer::Network as i32,
+                "hop_depth": 0,
+                "health_state": "healthy",
+                "hop_path": ["ISO-B"],
+                "isolated": true,
+                "workload_isolated": true,
+                "host_isolated": true,
+                "isolation_reported": true
+            },
+            {
+                "agent_id": "spoof-host-cross",
+                "probe_layer": pb::ProbeLayer::Host as i32,
+                "hop_depth": 0,
+                "health_state": "healthy",
+                "hop_path": ["ISO-B"],
+                "isolated": true,
+                "workload_isolated": true,
+                "host_isolated": false,
+                "isolation_reported": true
+            },
+            {
+                "agent_id": "spoof-unreported-app",
+                "probe_layer": pb::ProbeLayer::Application as i32,
+                "hop_depth": 0,
+                "health_state": "healthy",
+                "hop_path": ["ISO-B"],
+                "isolated": true,
+                "workload_isolated": true,
+                "host_isolated": false,
+                "isolation_reported": false
+            }
+        ]
+    });
+    ctl_c
+        .report_health(pb::HealthRequest {
+            agent_id: "ISO-B".into(),
+            health_json: spoof_payload.to_string(),
+        })
+        .await
+        .unwrap();
+
+    let r_net = fetch_route(node_c.addrs.admin_api, "spoof-net-leaf".into())
+        .await
+        .expect("spoof-net-leaf route must exist");
+    assert_eq!(r_net["isolated"], false);
+    assert_eq!(r_net["workload_isolated"], false);
+    assert_eq!(r_net["host_isolated"], false);
+    assert_eq!(r_net["isolation_reported"], false);
+
+    let r_host_cross = fetch_route(node_c.addrs.admin_api, "spoof-host-cross".into())
+        .await
+        .expect("spoof-host-cross route must exist");
+    assert_eq!(r_host_cross["isolated"], false);
+    assert_eq!(r_host_cross["workload_isolated"], false);
+    assert_eq!(r_host_cross["host_isolated"], false);
+    assert_eq!(r_host_cross["isolation_reported"], true);
+
+    let r_unrep = fetch_route(node_c.addrs.admin_api, "spoof-unreported-app".into())
+        .await
+        .expect("spoof-unreported-app route must exist");
+    assert_eq!(r_unrep["isolated"], false);
+    assert_eq!(r_unrep["workload_isolated"], false);
+    assert_eq!(r_unrep["host_isolated"], false);
+    assert_eq!(r_unrep["isolation_reported"], false);
+
+    node_b.shutdown().await;
+    node_c.shutdown().await;
+    for d in [dir_c, dir_b, dir_d] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

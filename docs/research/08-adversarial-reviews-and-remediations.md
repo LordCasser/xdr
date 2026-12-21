@@ -1,6 +1,6 @@
 # XDR Monorepo 全仓独立对抗性审查与闭环修复台账（Gate R1 + Gate R2 + 全仓 6 路复审）
 
-本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 13 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
+本文档记录本 XDR Monorepo 落地 **“双门禁独立只读对抗审查（Two-Gate Independent Adversarial Review）”** 治理制度以来的全部 14 轮独立审查结果、关键缺陷机理与代码闭环验证事实。
 
 ## 1. 双门禁独立只读对抗审查治理方法
 
@@ -9,7 +9,7 @@
 1. **Gate R1（立项/规格补盲门禁）**：每份 OpenSpec 变更提案完稿后、正式编码前，必须派遣独立只读审计子代理（`adversarial-reviewer`，禁用写工具）从攻击者与运维故障视角逐条挑刺边界竞态、密码学逃逸、资源耗尽与架构耦合，并合入规格修订通过 `openspec validate --all`。
 2. **Gate R2（实现后代码对抗审计门禁）**：全部实现代码与单元测试就绪后、OpenSpec 归档前，必须派遣全新的独立只读审计子代理逐行审计源码与测试覆盖，所有确认有效的 `CRITICAL` / `HIGH` / `MEDIUM` 发现均须落盘修复、补充针对性对抗回归测试并复验通过，方可归档。
 
-## 2. 全仓 13 轮独立对抗审查总览
+## 2. 全仓 14 轮独立对抗审查总览
 
 | 轮次 | 门禁阶段 | 覆盖范围 | 发现分级统计 | 闭环状态 |
 | --- | --- | --- | --- | --- |
@@ -26,8 +26,9 @@
 | **`Round 11`** | Gate R1 规格审计 + Owner 架构审查 + Gate R2 双路代码审计 | `preserve-master-northbound-workload-attrs`（`crates/xdr-proto/src/{otlp,lib}.rs`、`master/server/src/conduits/data_otlp.rs`、`crates/xdr-appsec-ffi/src/runtime.rs`、`planes/gateway/guard/src/proxy_{http,fastcgi,mysql}.rs`、规范契约与文档） | Gate R1 8 项（2C/3H/2M/1L）+ Owner 架构审查 4 项 + Gate R2 7 项（`R2-HIGH-01..02`、`R2-MED-01..02`、`R2-LOW-01..02`、`R2-WL-LOW-02`，即 2H/2M/3L），合计 19 项 | 19/19 闭环修复并补齐跨平面/多跳/抗放大对抗回归测试 |
 | **`Round 12`** | Gate R1 规格审计 + Gate R2 代码审计 | `unify-openc2-command-id-uuid-contract`（`crates/xdr-proto`、`crates/xdr-spool`、`crates/xdr-appsec-ffi`、`planes/network/ndr-sensor`、`planes/host/agent`、`master/{ctl,server}`、`docs/protocol.md` 与跨层 OpenSpec 规格） | Gate R1 6 项（3H/2M/1L）+ Gate R2 9 项（2H/4M/3L），合计 15 项 | 15/15 闭环修复并补齐跨 Tier 1/2/3 与 `--no-default-features` 对抗回归测试 |
 | **`Round 13`** | Gate R1 规格审计 + Gate R2 双路代码审计 | `add-scoped-policy-receipt-query-and-client-ip-block`（`crates/{xdr-proto,xdr-appsec-engine,xdr-appsec-ffi}`、`planes/{host/agent,network/ndr-sensor,gateway/guard,app/rasp-*}`、`master/{ctl,server}`、5 份 OpenSpec 权威规格与文档） | Gate R1 14 项（2C/7H/4M/1L）+ Gate R2 双路 19 项（Scope A 1C/3H/5M/2L + Scope B 2H/4M/2L），合计 33 项 | 33/33 闭环修复并补齐跨层/多级级联/四语言 RASP 对抗回归测试 |
+| **`Round 14`** | Gate R1 规格审计 + Gate R2 全量与 Linux 静态代码审计 | `fix-self-defense-inode-lifecycle-and-fleet-isolation-status`（`planes/host/bpf/{include,lsm}`、`crates/xdr-lsm-policy`、`planes/host/agent`、`master/server`、3 份 OpenSpec 权威规格与文档） | Gate R1 10 项（2C/5H/2M/1L）+ Gate R2 10 项（0C/3H/3M/4L），合计 20 项 | 20/20 闭环修复并补齐 `aya-obj` 匿名联合体 CO-RE、并发压测与 3 级级联回归测试 |
 
-合计：**13 轮独立对抗审查，捕获并闭环修复 311 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项；第 11 轮 19 项含 Gate R1 2C/3H/2M/1L、Owner 架构审查 4 项、Gate R2 2H/2M/3L；第 12 轮 15 项含 Gate R1 3H/2M/1L、Gate R2 2H/4M/3L；第 13 轮 33 项含 Gate R1 2C/7H/4M/1L、Gate R2 双路 1C/5H/9M/4L）。
+合计：**14 轮独立对抗审查，捕获并闭环修复 331 项高价值设计盲区与代码漏洞**（前 9 轮 202 项含 40C / 91H / 53M / 18L；第 10 轮 42 项含 Owner 4C/6H/2M、Gate R1 2C/5H/4M/1L、Gate R2 双路 `GW` 1C/5H/4M/2L 与 `R2-HNM-01..06` 6 项；第 11 轮 19 项含 Gate R1 2C/3H/2M/1L、Owner 架构审查 4 项、Gate R2 2H/2M/3L；第 12 轮 15 项含 Gate R1 3H/2M/1L、Gate R2 2H/4M/3L；第 13 轮 33 项含 Gate R1 2C/7H/4M/1L、Gate R2 双路 1C/5H/9M/4L；第 14 轮 20 项含 Gate R1 2C/5H/2M/1L、Gate R2 3H/3M/4L）。
 
 ## 3. 各层代表性高危缺陷与根治方案
 
@@ -259,3 +260,28 @@
 | **`R2A-MED-01..05`、`R2A-LOW-01..02`（5M + 2L）** | `master/{server,ctl}`、`planes/network/ndr-sensor` | 拒绝无 `ring_targets` 的 `Fleet + target_group != "*"` 强制端到端 `group:<g>` 绑定；`commands/query` 与单条 `GET` 增设持锁前体积下界预判与释锁后 `BoundedVecWriter`（`16 MiB` 硬上限）防 OOM；全量校验 `ring_targets` ID；NDR `https-json` 重启总是重走 `/v1/xdr/enroll` 同步 `XDR_GROUP`（仅 `404`/`405` 回退缓存并在 `/poll` `404` 时自动重注）；`sanitize_subtree_{group,app_name}` 严格 fail-closed 防通配符剥离别名错配；`xdr-ctl` `trust-rotate`/`root-recover` 校验 `--scope-agent` 并为 `405` 补齐 `Allow: POST` |
 | **`R2B-HIGH-01..02`（HIGH × 2）** | `xdr-appsec-engine`、`xdr-appsec-ffi`、`planes/gateway/guard`、`planes/app/rasp-{go,java}` | 抽离 `Engine::check_entry_patches` 根治 `AuditOnly` IP 阻断短路阻断型虚拟补丁与网关双快照 TOCTOU（单请求单快照 + 双路遥测）；修复 Go/Java 多头 XFF 截断在 `!allowRawTailFallback` 时切裂 IP 中间字节导致绕过与伪造归因 |
 | **`R2B-MED-01..04`、`R2B-LOW-01..02`（4M + 2L）** | `planes/app/rasp-{python,node,go,java}`、`xdr-appsec-engine`、`xdr-appsec-ffi` | 四语言 RASP 单头超长 XFF 先剥离尾随 OWS、拒绝尾逗号截断并输出 `_xdr_xff_truncated_` 哨兵强制 fail-closed 至 `UntrustedClaim`；`sanitize_bounded_text` 剥离全部 Unicode/C1 控制字符并在 `sanitize_extra_attributes` 后二次过滤 `"group"` 防 `\u{0080}group` 泄露 OTLP；补齐拆分原生 IPv6 全空间拦截与 `ExemptionRule.target_prefix` 精确 IP/CIDR/分隔符前缀匹配；修正 Go `Labels{"group":""}` 兜底、合并相邻 CIDR 合成区间标签及 `DedupRing` 规范 IP 桶归一化 |
+
+---
+
+## 9. 第十四轮：BPF-LSM `PROTECTED_INODES` 零空窗生命周期与 Master Fleet/Routes 确认隔离态双门禁审查（Round 14：Gate R1 10 项 + Gate R2 10 项 — 20/20 闭环）
+
+针对生产联调暴露的同 ext4 分区 `PROTECTED_INODES` 陈旧 inode 复用导致兄弟进程（`xdr-master` `.rollouts.json.*.tmp`、`xdr-ndr-sensor` `spool/pending`）偶发 `-EPERM` 问题以及 `GET /v1/admin/fleet` / `GET /v1/admin/routes` 隔离态双向对账增强，本轮先后完成 **Gate R1 独立只读设计审计（10 项：2C/5H/2M/1L）** 与 **Gate R2 独立只读全量及 Linux 静态代码审计（10 项：0C/3H/3M/4L）**，全部 **20 项发现**均已闭环修复并补齐回归测试。
+
+### 9.1 Gate R1 独立只读规格与设计审查（10/10）
+
+| 编号与分级 | 权威归属（Canonical Owner） | 编码前合入设计/规格的关键补盲 |
+| --- | --- | --- |
+| **`R14-C1`（CRITICAL）** | `planes/host/agent/src/policy/{mod,linux}.rs`、`planes/host/agent/src/{main.rs,respond/,runtime/}` | 引入进程级读写锁 `SELF_DEFENSE_FS_LOCK`（严格全局锁序 `SELF_DEFENSE_FS_LOCK -> engine_lock()`），所有受保护状态文件原子变更持 `.read()`、刷新持 `.write()`，彻底杜绝并发 `refresh_protected_inodes` 将已释放旧 inode 重插回 Map（zombie inode 重入）；`inode_keys_for_path` 改用 `O_PATH \| O_NOFOLLOW` + `fstat` |
+| **`R14-C2`（CRITICAL）** | `master/server/src/{fleet,cascade,state}.rs` | 抽离统一纯函数 `normalize_layer_isolation`，在 `update_subtree_report_tracked`（阻断恶意/异常子 Master 跨层伪报并补齐 `entry_changed`）、`build_subtree_summary` 直连与传递双循环（防 3+ 级丢失）以及 `handle_receipt`（释放 `rollout` 锁后按 `fleet -> cascade` 同步更新直连与下游 `cascade.routes`）统一执行 |
+| **`R14-H1..H5`（HIGH × 5）** | `planes/host/bpf/lsm/xdr_lsm.bpf.c`、`planes/host/agent`、`master/server` | BPF-LSM 强制检查全部 `bpf_probe_read_kernel` 返回值、`rename` 遇 `-E2BIG` 先删可释放旧键再重试插入新键、提升 `lsm_inode_rename` 为必选挂点并在 `load_and_attach` 预置 `ACTIVE_CFG[0].agent_tgid`、`agent_tgid` 维护后早返 `0L`；Master `record_receipt` 增设 `terminal_receipt.is_some()` 幂等短路、精准匹配 `Device` 与 `XdrWorkload` 并按派发时间戳防迟到回执回滚；主机 `host_isolation_state() -> Option<bool>` 防 `TableState::Unknown` 误清且以单调 `generation` 防 ABA 覆盖、于 `receipts.finish` 前刷新；将 `netblock.nft` 与 `256` 条回执纳入自保护并加固 `.nft` 原子写为 `O_NOFOLLOW + create_new`、补齐 `run_static_mode`/`record_safety_rejection`/`pending` 刷新；`FleetRegistry::register` 跨层变更清零且 `Cloud`/`Unspecified` 严格 fail-closed |
+| **`R14-M1..M2`、`R14-L1`（2M + 1L）** | `crates/xdr-lsm-policy`、`planes/host/agent/Cargo.toml`、`design.md`/`tasks.md` | `PolicySimulator::evaluate` 于 `MODE_DISABLED` 早返前镜像 `agent_tgid` 生命周期并暴露 `is_inode_protected`；引入 `[dev-dependencies] aya-obj = "0.2"` 支持跨平台匿名联合体 CO-RE 重定位测试；统一规范路径 `/var/lib/xdr/agent` 与文档表述 |
+
+### 9.2 Gate R2 独立只读代码与 Linux 静态审计（10/10 闭环）
+
+| 编号与分级 | 权威归属（Canonical Owner） | 代码漏洞机理与对抗回归闭环 |
+| --- | --- | --- |
+| **`R14-R2-HIGH-01`（HIGH）** | `planes/host/agent/src/policy/linux.rs` | Linux 开启 `--features lsm`（不带 `execblock`）时 `refresh_inodes_for_extra` 触发 `-D warnings` `dead_code` 编译错误；补齐 `#[cfg_attr(not(feature = "execblock"), allow(dead_code))]` |
+| **`R14-R2-HIGH-02`（HIGH）** | `planes/host/agent/src/policy/{mod,linux}.rs` | 在 `SELF_DEFENSE_FS_LOCK.write()` 之外预先枚举 `receipts_dir` 会被并发 `receipts.reserve` 抢先，导致过时快照经 `existing.difference(&desired_keys)` 误删新活跃回执保护；改为 `live.last_protected_paths` 仅保存稳定基路径，并在持有 `_fs_write` 的 `refresh_protected_inodes` 内通过 `expand_protected_paths_with_live_receipts` 实时枚举最多 256 个活跃回执，补齐回归单测 |
+| **`R14-R2-HIGH-03`（HIGH）** | `master/server/src/{rollout,fleet,cascade,state}.rs`、`master/server/tests/integration.rs` | 内存态 `last_isolation_cmd_dispatched_ms` 跨重启清零、同毫秒/NTP 回拨下 `unix_now_ms()` 非严格单调及 `Health`/`SubtreeNodeSummary` 状态跃迁未推进水位会导致迟到旧回执回滚新态；在 `PersistedRolloutStore` 新增持久化单调 `last_dispatch_order` 与有界 `last_isolation_cmd_order`（`<= 8,192`），并在 `Health`/`SubtreeNodeSummary` 确认态跃迁时通过 `advance_order_for_isolation_transition` 联动推进水位与派发地板，移除测试 `sleep(5ms)` 拐杖并补齐同毫秒突发、Master 重启、NTP 回拨与 3 级跃迁回归测试 |
+| **`R14-R2-MED-01..03`（MEDIUM × 3）** | `planes/host/agent/src/policy/linux.rs`、`planes/host/agent/src/runtime/health.rs`、`crates/xdr-lsm-policy/src/evaluator.rs` | `refresh_protected_inodes` 遇 `-E2BIG` 改为先删过期旧键再重试插入失败键并记录错误；移除 `HostIsolationInFlightGuard::drop` 无条件刷新 `last_probe`（避免 `Unknown`/超时后错误节流重试 5 秒）并补单测；`PolicySimulator` 非 Agent `HOOK_FILE_RENAME` 同步校验 `source_inode` 与 `target_inode` 对齐内核语义并补单测 |
+| **`R14-R2-LOW-01..04`（LOW × 4）** | `planes/host/agent/src/{policy/mod.rs,runtime/{status,delivery,upgrade}.rs,main.rs}` | `mock_vmlinux.c` 调整 `struct inode::__i_nlink` 偏移为全局唯一 `112`（`_Static_assert`）并校验同指令下标 `4 -> 112` 真实重定位；`status.rs::reply` 统一复用 `Health.refresh_host_isolated()`；新增 `spawn_blocking` 异步刷新接口避免阻塞 Tokio 工作线程；`upgrade::replace()` 补持 `SELF_DEFENSE_FS_LOCK.read()` |

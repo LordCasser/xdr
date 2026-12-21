@@ -525,7 +525,7 @@ struct {
 /* 探针自保护受保护文件与目录 Inode 清单 */
 struct {
     UINT(type, BPF_MAP_TYPE_HASH);
-    UINT(max_entries, 512);
+    UINT(max_entries, 1024);
     TYPE(key, struct protected_inode);
     TYPE(value, u32);
 } PROTECTED_INODES SEC(".maps");
@@ -1607,26 +1607,94 @@ ALWAYS_INLINE long evaluate_net_hook(
     return clamp_lsm_ret(evaluate_hook_impl(cfg, sc, hook_id, 1, 0));
 }
 
-/* ---- 自保护 Inode 命中判定 ---- */
+/* ---- 自保护 Inode 命中判定与 Agent VFS 零空窗生命周期维护 ---- */
 
-ALWAYS_INLINE int is_inode_in_protected_map(struct inode *ino_ptr)
+ALWAYS_INLINE int read_protected_inode_key(struct inode *ino_ptr, struct protected_inode *out_key)
 {
-    if (!ino_ptr)
+    if (!ino_ptr || !out_key)
         return 0;
     u64 ino_num = 0;
     struct super_block *sb = NULL;
-    bpf_probe_read_kernel(&ino_num, sizeof(ino_num), &ino_ptr->i_ino);
-    bpf_probe_read_kernel(&sb, sizeof(sb), &ino_ptr->i_sb);
+    if (bpf_probe_read_kernel(&ino_num, sizeof(ino_num), &ino_ptr->i_ino) < 0)
+        return 0;
+    if (bpf_probe_read_kernel(&sb, sizeof(sb), &ino_ptr->i_sb) < 0)
+        return 0;
     if (!sb || ino_num == 0)
         return 0;
     u32 s_dev = 0;
-    bpf_probe_read_kernel(&s_dev, sizeof(s_dev), &sb->s_dev);
+    if (bpf_probe_read_kernel(&s_dev, sizeof(s_dev), &sb->s_dev) < 0)
+        return 0;
 
-    struct protected_inode key = {
-        .dev = (u64)s_dev,
-        .ino = ino_num,
-    };
+    out_key->dev = (u64)s_dev;
+    out_key->ino = ino_num;
+    return 1;
+}
+
+ALWAYS_INLINE int is_inode_in_protected_map(struct inode *ino_ptr)
+{
+    struct protected_inode key = {};
+    if (!read_protected_inode_key(ino_ptr, &key))
+        return 0;
     return bpf_map_lookup_elem(&PROTECTED_INODES, &key) != NULL;
+}
+
+/* 严格 fail-closed 判定该 inode 是否为非目录且处于最后一处硬链接（__i_nlink <= 1）：
+ * 任一 bpf_probe_read_kernel 返回 < 0 立即返回 0，杜绝将读取失败的零值误删目录或硬链接表项。 */
+ALWAYS_INLINE int inode_will_be_unlinked_last(struct inode *ino_ptr)
+{
+    if (!ino_ptr)
+        return 0;
+    u16 mode = 0;
+    u32 nlink = 0;
+    if (bpf_probe_read_kernel(&mode, sizeof(mode), &ino_ptr->i_mode) < 0)
+        return 0;
+    if ((mode & XDR_S_IFMT) == XDR_S_IFDIR)
+        return 0;
+    if (bpf_probe_read_kernel(&nlink, sizeof(nlink), &ino_ptr->__i_nlink) < 0)
+        return 0;
+    return nlink <= 1u;
+}
+
+/* Agent 自身 unlink 受保护文件时，在 VFS 持锁期且早于文件系统归还 inode 前零窗口摘除旧键。 */
+ALWAYS_INLINE void sync_protected_inode_on_agent_unlink(struct inode *ino_ptr)
+{
+    if (!inode_will_be_unlinked_last(ino_ptr))
+        return;
+    struct protected_inode key = {};
+    if (read_protected_inode_key(ino_ptr, &key))
+        bpf_map_delete_elem(&PROTECTED_INODES, &key);
+}
+
+/* Agent 自身 rename 原子覆盖受保护文件时：
+ * 1. 仅当被覆盖目标 new_ino 已在 PROTECTED_INODES 中时 1 对 1 接力保护新文件 old_ino（绝不塞入普通 Spool .batch）；
+ * 2. 优先插入 old_key 保持 0ns 自保护空窗；若因 Map 满（-E2BIG）失败且 new_ino 可安全释放，先删 new_key 腾槽后立即重试；
+ * 3. 若 new_ino 非目录且 __i_nlink <= 1（保留自升级 hard_link .prev 的 __i_nlink == 2），立即摘除旧 new_key 防同分区复用误杀。 */
+ALWAYS_INLINE void sync_protected_inode_on_agent_rename(struct inode *old_ino, struct inode *new_ino)
+{
+    if (!new_ino || new_ino == old_ino)
+        return;
+    struct protected_inode new_key = {};
+    if (!read_protected_inode_key(new_ino, &new_key))
+        return;
+    if (bpf_map_lookup_elem(&PROTECTED_INODES, &new_key) == NULL)
+        return;
+
+    int can_delete_old = inode_will_be_unlinked_last(new_ino);
+    int deleted_old = 0;
+    if (old_ino) {
+        struct protected_inode old_key = {};
+        if (read_protected_inode_key(old_ino, &old_key)) {
+            u32 one = 1u;
+            long ins = bpf_map_update_elem(&PROTECTED_INODES, &old_key, &one, BPF_ANY);
+            if (ins < 0 && can_delete_old) {
+                bpf_map_delete_elem(&PROTECTED_INODES, &new_key);
+                deleted_old = 1;
+                bpf_map_update_elem(&PROTECTED_INODES, &old_key, &one, BPF_ANY);
+            }
+        }
+    }
+    if (can_delete_old && !deleted_old)
+        bpf_map_delete_elem(&PROTECTED_INODES, &new_key);
 }
 
 ALWAYS_INLINE long check_inode_protected(
@@ -2414,12 +2482,26 @@ long lsm_inode_unlink(u64 *ctx)
         return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
-    if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
+    if (!load_active_cfg(&cfg_snap))
         return 0L;
 
     struct inode *dir = (struct inode *)ctx[0];
     struct dentry *dentry = (struct dentry *)ctx[1];
     if (!dentry)
+        return 0L;
+
+    struct inode *ino = NULL;
+    if (bpf_probe_read_kernel(&ino, sizeof(ino), &dentry->d_inode) < 0)
+        ino = NULL;
+
+    /* 全模式（含 MODE_DISABLED）在 VFS 持锁期维护 Agent 自身的 PROTECTED_INODES 并直接放行 */
+    u32 caller_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    if (cfg_snap.agent_tgid != 0 && caller_tgid == cfg_snap.agent_tgid) {
+        sync_protected_inode_on_agent_unlink(ino);
+        return 0L;
+    }
+
+    if (cfg_snap.protection_mode == MODE_DISABLED)
         return 0L;
 
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
@@ -2429,8 +2511,6 @@ long lsm_inode_unlink(u64 *ctx)
 
     reconstruct_dentry_path(dentry, sc);
 
-    struct inode *ino = NULL;
-    bpf_probe_read_kernel(&ino, sizeof(ino), &dentry->d_inode);
     long sd = check_inode_protected(&cfg_snap, sc, ino);
     if (sd < 0L)
         return clamp_lsm_ret(sd);
@@ -2449,7 +2529,7 @@ long lsm_inode_rename(u64 *ctx)
         return clamp_lsm_ret(previous);
 
     struct kernel_config cfg_snap = {};
-    if (!load_active_cfg(&cfg_snap) || cfg_snap.protection_mode == MODE_DISABLED)
+    if (!load_active_cfg(&cfg_snap))
         return 0L;
 
     struct inode *old_dir = (struct inode *)ctx[0];
@@ -2459,6 +2539,23 @@ long lsm_inode_rename(u64 *ctx)
     if (!old_dentry)
         return 0L;
 
+    struct inode *old_ino = NULL;
+    if (bpf_probe_read_kernel(&old_ino, sizeof(old_ino), &old_dentry->d_inode) < 0)
+        old_ino = NULL;
+    struct inode *new_ino = NULL;
+    if (new_dentry && bpf_probe_read_kernel(&new_ino, sizeof(new_ino), &new_dentry->d_inode) < 0)
+        new_ino = NULL;
+
+    /* 全模式（含 MODE_DISABLED）在 VFS 持锁期接力保护新文件并摘除旧 inode 后直接放行 */
+    u32 caller_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    if (cfg_snap.agent_tgid != 0 && caller_tgid == cfg_snap.agent_tgid) {
+        sync_protected_inode_on_agent_rename(old_ino, new_ino);
+        return 0L;
+    }
+
+    if (cfg_snap.protection_mode == MODE_DISABLED)
+        return 0L;
+
     struct eval_scratch *sc = init_scratch_nonsleepable(&cfg_snap);
     if (!sc)
         return 0L;
@@ -2466,14 +2563,10 @@ long lsm_inode_rename(u64 *ctx)
 
     reconstruct_dentry_path(old_dentry, sc);
 
-    struct inode *old_ino = NULL;
-    bpf_probe_read_kernel(&old_ino, sizeof(old_ino), &old_dentry->d_inode);
     long sd = check_inode_protected(&cfg_snap, sc, old_ino);
     if (sd < 0L)
         return clamp_lsm_ret(sd);
     if (new_dentry) {
-        struct inode *new_ino = NULL;
-        bpf_probe_read_kernel(&new_ino, sizeof(new_ino), &new_dentry->d_inode);
         sd = check_inode_protected(&cfg_snap, sc, new_ino);
         if (sd < 0L)
             return clamp_lsm_ret(sd);

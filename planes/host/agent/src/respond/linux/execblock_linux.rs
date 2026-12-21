@@ -208,11 +208,13 @@ fn read_state(path: &Path) -> Result<Vec<Rule>, Error> {
 fn save(path: &Path, rules: &[Rule]) -> Result<(), Error> {
     let parent = path.parent().ok_or("状态目录无效")?;
     fs::create_dir_all(parent)?;
+    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<(), Error> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
             .open(&temp)?;
         file.write_all(&serde_json::to_vec(rules)?)?;

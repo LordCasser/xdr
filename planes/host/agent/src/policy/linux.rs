@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -124,30 +124,53 @@ pub fn with_ephemeral_probe_hash_ebpf<T>(
 }
 
 /// 在常驻 `LiveEngine` 已挂载时，按最新路径集合原地差量刷新内核 `PROTECTED_INODES`。
+///
+/// 严格全局锁序：`SELF_DEFENSE_FS_LOCK (write) -> engine_lock()`。
 pub fn refresh_inodes_if_loaded(protected_paths: &[PathBuf]) {
+    let _fs_write = super::acquire_self_defense_fs_write();
     let Ok(mut guard) = engine_lock().lock() else {
         return;
     };
     let Some(live) = guard.as_mut() else {
         return;
     };
-    live.last_protected_paths = protected_paths.to_vec();
+    live.last_protected_paths = super::retain_stable_protected_paths(protected_paths);
+    if let Err(e) = refresh_protected_inodes(&mut live.bpf, &live.last_protected_paths) {
+        eprintln!("刷新内核自保护 PROTECTED_INODES 失败：{e}");
+    }
+}
+
+/// 在常驻 `LiveEngine` 已挂载时，按最近一次登记的路径集合原地差量刷新内核 `PROTECTED_INODES`。
+///
+/// 严格全局锁序：`SELF_DEFENSE_FS_LOCK (write) -> engine_lock()`。
+pub fn refresh_existing_inodes_if_loaded() {
+    let _fs_write = super::acquire_self_defense_fs_write();
+    let Ok(mut guard) = engine_lock().lock() else {
+        return;
+    };
+    let Some(live) = guard.as_mut() else {
+        return;
+    };
     if let Err(e) = refresh_protected_inodes(&mut live.bpf, &live.last_protected_paths) {
         eprintln!("刷新内核自保护 PROTECTED_INODES 失败：{e}");
     }
 }
 
 /// 在原子更新局部状态文件（如 `exec-block.json`）后合并并刷新内核 `PROTECTED_INODES`。
+///
+/// 严格全局锁序：`SELF_DEFENSE_FS_LOCK (write) -> engine_lock()`。
+#[cfg_attr(not(feature = "execblock"), allow(dead_code))]
 pub fn refresh_inodes_for_extra(extra_paths: &[PathBuf]) {
+    let _fs_write = super::acquire_self_defense_fs_write();
     let Ok(mut guard) = engine_lock().lock() else {
         return;
     };
     let Some(live) = guard.as_mut() else {
         return;
     };
-    for p in extra_paths {
-        if !live.last_protected_paths.contains(p) {
-            live.last_protected_paths.push(p.clone());
+    for p in super::retain_stable_protected_paths(extra_paths) {
+        if !live.last_protected_paths.contains(&p) {
+            live.last_protected_paths.push(p);
         }
     }
     if let Err(e) = refresh_protected_inodes(&mut live.bpf, &live.last_protected_paths) {
@@ -160,10 +183,28 @@ pub fn apply_compiled(
     compiled: &CompiledPolicy,
     protected_paths: &[PathBuf],
 ) -> Result<(u32, Option<String>), BoxError> {
-    let mut guard = engine_lock().lock().map_err(|_| "内核 LSM 引擎锁已损坏")?;
-    if guard.is_none() {
-        *guard = Some(load_and_attach()?);
+    // 首次装载无需持有 SELF_DEFENSE_FS_LOCK 写锁，避免阻塞并发受保护文件写盘
+    {
+        let mut guard = engine_lock().lock().map_err(|_| "内核 LSM 引擎锁已损坏")?;
+        if guard.is_none() {
+            *guard = Some(load_and_attach()?);
+        }
     }
+
+    // 严格锁序 SELF_DEFENSE_FS_LOCK (write) -> engine_lock()：
+    // 在 BANK_SWAP_QUIESCE 休眠之前完成 PROTECTED_INODES 刷新并立即释放 FS 写锁，
+    // 既杜绝并发 zombie inode 重入，又避免 50ms 静默休眠阻塞并发状态文件写盘。
+    let mut guard = {
+        let _fs_write = super::acquire_self_defense_fs_write();
+        let mut guard = engine_lock().lock().map_err(|_| "内核 LSM 引擎锁已损坏")?;
+        if guard.is_none() {
+            *guard = Some(load_and_attach()?);
+        }
+        let live = guard.as_mut().expect("已初始化常驻 BPF-LSM 实例");
+        live.last_protected_paths = super::retain_stable_protected_paths(protected_paths);
+        refresh_protected_inodes(&mut live.bpf, &live.last_protected_paths)?;
+        guard
+    };
     let live = guard.as_mut().expect("已初始化常驻 BPF-LSM 实例");
 
     if let Some(prev) = live.last_swap_at {
@@ -206,9 +247,7 @@ pub fn apply_compiled(
     flush_net_sets(&mut live.bpf, net_sets_name, &compiled.net_sets)?;
     flush_path_sets(&mut live.bpf, path_sets_name, &compiled.path_sets)?;
 
-    // 2. 刷新探针自保护 Inode 集合（受保护文件及其全部专属祖先目录、回执、cgroup）与受保护 BPF 对象 ID 集合
-    live.last_protected_paths = protected_paths.to_vec();
-    refresh_protected_inodes(&mut live.bpf, &live.last_protected_paths)?;
+    // 2. 刷新探针自保护 BPF 对象 ID 集合（PROTECTED_INODES 已在静默休眠前完成锁内刷新）
     refresh_protected_bpf_objects(
         &mut live.bpf,
         &live.protected_map_ids,
@@ -411,13 +450,29 @@ fn load_and_attach() -> Result<LiveEngine, BoxError> {
 
     // 在 take_map("LSM_EVENTS") 前采集全部自有 BPF Map ID
     let protected_map_ids = collect_map_ids(&bpf);
+    let init_mnt_ns = read_init_mnt_ns();
+
+    // 在挂载钩子前即写入 ACTIVE_CFG[0].agent_tgid：即使由 execblock_linux 率先初始化共享引擎，
+    // inode_unlink / inode_rename 也能在首纳秒起精准识别本进程自操作并维护 PROTECTED_INODES。
+    let initial_cfg = KernelConfig {
+        active_bank: 0,
+        protection_mode: ProtectionMode::Disabled.to_abi(),
+        policy_version: 0,
+        agent_tgid: std::process::id(),
+        self_defense_flags: 0,
+        init_mnt_ns,
+    };
+    Array::<_, KernelConfig>::try_from(
+        bpf.map_mut("ACTIVE_CFG").ok_or("缺少内核 ACTIVE_CFG Map")?,
+    )?
+    .set(0, initial_cfg, 0)?;
 
     let mut hooks: Vec<(&'static str, &'static str, bool)> = vec![
         ("probe_hash", "file_ioctl", true),
         ("lsm_bprm_check", "bprm_check_security", true),
         ("lsm_file_open", "file_open", true),
         ("lsm_inode_unlink", "inode_unlink", true),
-        ("lsm_inode_rename", "inode_rename", false),
+        ("lsm_inode_rename", "inode_rename", true),
         ("lsm_socket_connect", "socket_connect", true),
         ("lsm_socket_bind", "socket_bind", false),
         ("lsm_socket_sendmsg", "socket_sendmsg", false),
@@ -534,7 +589,7 @@ fn load_and_attach() -> Result<LiveEngine, BoxError> {
     Ok(LiveEngine {
         bpf,
         active_bank: 0,
-        init_mnt_ns: read_init_mnt_ns(),
+        init_mnt_ns,
         protected_map_ids,
         protected_prog_ids,
         protected_link_ids,
@@ -600,9 +655,12 @@ fn refresh_protected_inodes(bpf: &mut Ebpf, paths: &[PathBuf]) -> Result<(), Box
             .ok_or("缺少 PROTECTED_INODES Map")?,
     )?;
 
-    let mut targets: Vec<PathBuf> = Vec::with_capacity(paths.len() * 3);
+    // 在 SELF_DEFENSE_FS_LOCK 写锁内即时展开 receipts 目录的活跃回执文件，
+    // 确保并发线程陈旧快照绝不覆写或丢失新预留回执，同时自动清理已核销删除的旧回执。
+    let expanded_paths = super::expand_protected_paths_with_live_receipts(paths);
+    let mut targets: Vec<PathBuf> = Vec::with_capacity(expanded_paths.len() * 3);
     let mut seen_paths: HashSet<PathBuf> = HashSet::new();
-    for p in paths {
+    for p in &expanded_paths {
         if seen_paths.insert(p.clone()) {
             targets.push(p.clone());
         }
@@ -646,38 +704,54 @@ fn refresh_protected_inodes(bpf: &mut Ebpf, paths: &[PathBuf]) -> Result<(), Box
         }
     }
 
-    // L2-06：差量无空窗更新——先插入全部新增 (dev, ino)，再清理已失效旧键，彻底消除清空 Map 期间的自保护真空
+    // L2-06：差量无空窗更新——先插入全部新增 (dev, ino)，遇满槽（-E2BIG）则暂存待删旧键释槽后重试，
+    // 既消除清空 Map 期间的自保护真空，又防止满槽替换丢失新增受保护 Inode。
     let existing: HashSet<ProtectedInode> = map.keys().flatten().collect();
+    let mut failed_inserts = Vec::new();
     for &key in desired_keys.difference(&existing) {
-        let _ = map.insert(key, 1u32, 0);
+        if map.insert(key, 1u32, 0).is_err() {
+            failed_inserts.push(key);
+        }
     }
     for key in existing.difference(&desired_keys) {
         let _ = map.remove(key);
     }
+    for key in failed_inserts {
+        if let Err(e) = map.insert(key, 1u32, 0) {
+            eprintln!(
+                "释放旧槽位后重试写入 PROTECTED_INODES(dev={}, ino={}) 仍失败：{e}",
+                key.dev, key.ino
+            );
+        }
+    }
     Ok(())
 }
 
-/// 同时登记内核 `s_dev`（`MKDEV(major, minor) = (major << 20) | minor`）与用户态 `st_dev` 编码，
-/// 确保不同文件系统 super_block 设备号（含 huge-minor > 255）在内核 `check_inode_protected` 中精确命中。
+/// 经 `O_PATH | O_NOFOLLOW` + `fstat` 防符号链接替换 TOCTOU，并仅登记与内核 `super_block.s_dev`
+/// （`MKDEV(major, minor) = (major << 20) | minor`）精确一致的设备键，消除 glibc `raw_dev` 伪设备键污染。
 fn inode_keys_for_path(path: &Path) -> Vec<ProtectedInode> {
-    let Ok(meta) = fs::metadata(path) else {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+    else {
         return Vec::new();
     };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !(meta.is_file() || meta.is_dir()) {
+        return Vec::new();
+    }
     let ino = meta.ino();
     if ino == 0 {
         return Vec::new();
     }
-    let raw_dev = meta.dev();
-    let (_, _, kernel_s_dev) = super::decode_linux_dev_t(raw_dev);
-
-    let mut out = vec![ProtectedInode {
+    let (_, _, kernel_s_dev) = super::decode_linux_dev_t(meta.dev());
+    vec![ProtectedInode {
         dev: kernel_s_dev,
         ino,
-    }];
-    if raw_dev != kernel_s_dev {
-        out.push(ProtectedInode { dev: raw_dev, ino });
-    }
-    out
+    }]
 }
 
 fn read_init_mnt_ns() -> u64 {

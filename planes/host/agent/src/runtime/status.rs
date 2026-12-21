@@ -3,20 +3,25 @@
 use crate::health::Health;
 use crate::status_proto::{self, Status};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(all(test, unix))]
+use std::time::Instant;
 
 /// 查隔离状态要起 nft 或开 WFP 会话；每个登录会话的托盘 15 秒来问一次，结果缓存 10 秒
+#[cfg(all(test, unix))]
 const ISOLATION_TTL: Duration = Duration::from_secs(10);
 /// 本机状态端点并发处理连接上限，超限时直接关闭新连接，防打满任务或阻塞线程池
 const MAX_CONCURRENT_STATUS: usize = 16;
 /// 单次状态查询（含获取单飞锁与隔离状态探针刷新）的总截止时间，防底层探针卡死占满并发槽位
 const STATUS_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
+#[cfg(all(test, unix))]
 #[derive(Clone, Default)]
 struct IsolationCache {
     inner: Arc<std::sync::Mutex<IsolationState>>,
 }
 
+#[cfg(all(test, unix))]
 #[derive(Default)]
 struct IsolationState {
     cached: Option<(Instant, bool)>,
@@ -25,18 +30,18 @@ struct IsolationState {
     in_flight: Option<tokio::sync::watch::Receiver<Option<bool>>>,
 }
 
+#[cfg(all(test, unix))]
 enum ProbeLookup {
     Hit(bool),
     Wait(tokio::sync::watch::Receiver<Option<bool>>),
 }
 
+#[cfg(all(test, unix))]
 impl IsolationCache {
-    #[cfg(all(test, unix))]
     fn seed(&self, at: Instant, value: bool) {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).cached = Some((at, value));
     }
 
-    #[cfg(all(test, unix))]
     fn is_empty(&self) -> bool {
         self.inner
             .lock()
@@ -97,6 +102,7 @@ impl IsolationCache {
 /// 过期或未命中时保证全局同一时刻至多 1 个后台 `spawn_blocking` 探针在运行。
 /// 调用方超时取消只放弃本次等待，不会取消也不会再重复启动新探针；
 /// 探针真正完成后由后台任务写回缓存、清除 `in_flight` 并经 watch 广播结果。
+#[cfg(all(test, unix))]
 async fn isolated_with<F>(cache: &IsolationCache, probe: F) -> bool
 where
     F: FnOnce() -> bool + Send + 'static,
@@ -110,11 +116,7 @@ where
     }
 }
 
-async fn snapshot_with<F>(health: &Health, cache: &IsolationCache, probe: F) -> Status
-where
-    F: FnOnce() -> bool + Send + 'static,
-{
-    let isolated = isolated_with(cache, probe).await;
+fn build_status(health: &Health, isolated: bool) -> Status {
     Status {
         version: env!("CARGO_PKG_VERSION").into(),
         last_contact_unix_ms: health.last_contact_ms(),
@@ -125,12 +127,22 @@ where
 }
 
 #[cfg(all(test, unix))]
+async fn snapshot_with<F>(health: &Health, cache: &IsolationCache, probe: F) -> Status
+where
+    F: FnOnce() -> bool + Send + 'static,
+{
+    let isolated = isolated_with(cache, probe).await;
+    build_status(health, isolated)
+}
+
+#[cfg(all(test, unix))]
 async fn snapshot(health: &Health, cache: &IsolationCache) -> Status {
     snapshot_with(health, cache, crate::respond::host_isolated).await
 }
 
 /// 一次连接的回复：一行 JSON。缓存命中全程纯异步；仅缓存过期时单飞进阻塞线程，
 /// 整个等待（含排队等锁与探针执行）受 timeout 约束，超时返回 None 直接关闭连接释放槽位。
+#[cfg(all(test, unix))]
 async fn reply_with<F>(
     health: Arc<Health>,
     cache: IsolationCache,
@@ -148,14 +160,14 @@ where
     Some(line)
 }
 
-async fn reply(health: Arc<Health>, cache: IsolationCache) -> Option<Vec<u8>> {
-    reply_with(
-        health,
-        cache,
-        STATUS_REPLY_TIMEOUT,
-        crate::respond::host_isolated,
-    )
-    .await
+/// 一次连接的回复：一行 JSON。直接复用 `Health` 的统一隔离状态单飞缓存与防 ABA 代次，
+/// 消除与心跳循环重复派生 `nft`/WFP 会话，并令 `IsolateHost`/`UnisolateHost` 切换即刻对托盘与 `status` 可见。
+async fn reply(health: Arc<Health>) -> Option<Vec<u8>> {
+    let _ = tokio::time::timeout(STATUS_REPLY_TIMEOUT, health.refresh_host_isolated()).await;
+    let status = build_status(&health, health.host_isolated());
+    let mut line = serde_json::to_vec(&status).ok()?;
+    line.push(b'\n');
+    Some(line)
 }
 
 /// 开本机状态端点。起不来（非 root 调试、端点被占）只是没有托盘与状态命令可用，采集照常
@@ -178,7 +190,6 @@ async fn listen(health: Arc<Health>, path: &str) -> std::io::Result<()> {
     let listener = tokio::net::UnixListener::bind(path)?;
     // 只读、只有有限信息：托盘跑在普通用户的会话里，本机任何用户都得连得上
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
-    let cache = IsolationCache::default();
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STATUS));
     loop {
         let mut stream = match listener.accept().await {
@@ -195,10 +206,10 @@ async fn listen(health: Arc<Health>, path: &str) -> std::io::Result<()> {
             drop(stream);
             continue;
         };
-        let (health, cache) = (health.clone(), cache.clone());
+        let health = health.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(line) = reply(health, cache).await {
+            if let Some(line) = reply(health).await {
                 let _ = tokio::time::timeout(Duration::from_secs(2), stream.write_all(&line)).await;
             }
         });
@@ -221,7 +232,6 @@ async fn listen(health: Arc<Health>) -> std::io::Result<()> {
         o
     };
     let mut server = options(true).create(status_proto::PIPE)?;
-    let cache = IsolationCache::default();
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STATUS));
     loop {
         if let Err(e) = server.connect().await {
@@ -235,10 +245,10 @@ async fn listen(health: Arc<Health>) -> std::io::Result<()> {
             drop(client);
             continue;
         };
-        let (health, cache) = (health.clone(), cache.clone());
+        let health = health.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(line) = reply(health, cache).await {
+            if let Some(line) = reply(health).await {
                 let _ = tokio::time::timeout(Duration::from_secs(2), client.write_all(&line)).await;
             }
         });
@@ -673,5 +683,34 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reply_reflects_health_host_isolated_transitions_immediately() {
+        let health = Health::new();
+
+        // 模拟 IsolateHost 成功后强制更新 Health 缓存（同时刷新 TTL 与防 ABA 代次）
+        health
+            .refresh_host_isolated_with(true, Some(true), || Some(true))
+            .await;
+        let line = reply(health.clone())
+            .await
+            .expect("隔离态切换后应立即返回状态行");
+        let status: Status = serde_json::from_slice(&line).unwrap();
+        assert!(
+            status.isolated,
+            "IsolateHost 后 reply 必须立刻反映 Health.host_isolated == true"
+        );
+
+        // 模拟 UnisolateHost 成功后强制更新 Health 缓存
+        health
+            .refresh_host_isolated_with(true, Some(false), || Some(false))
+            .await;
+        let line = reply(health).await.expect("解隔离后应立即返回状态行");
+        let status: Status = serde_json::from_slice(&line).unwrap();
+        assert!(
+            !status.isolated,
+            "UnisolateHost 后 reply 必须立刻反映 Health.host_isolated == false"
+        );
     }
 }

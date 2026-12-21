@@ -567,8 +567,15 @@ impl MasterState {
                     p.signer_key_epoch,
                     p.root_trust_version,
                     p.policy_integrity_tampered,
+                    p.isolated,
+                    p.workload_isolated,
+                    p.host_isolated,
+                    p.isolation_reported,
                 )
             });
+            let prev_iso = fleet
+                .get(agent_id)
+                .map(|p| (p.isolation_reported, p.isolated));
             let updated = fleet
                 .record_health(agent_id, update, now_ms)
                 .map_err(ControlError::NotFound)?;
@@ -581,7 +588,25 @@ impl MasterState {
                 updated.signer_key_epoch,
                 updated.root_trust_version,
                 updated.policy_integrity_tampered,
+                updated.isolated,
+                updated.workload_isolated,
+                updated.host_isolated,
+                updated.isolation_reported,
             );
+            if prev_iso.is_some_and(|(prev_rep, prev_isolated)| {
+                prev_rep && updated.isolation_reported && prev_isolated != updated.isolated
+            }) {
+                // Global lock order: fleet (1) -> rollout (3).
+                // Advance dispatch order monotonically past all prior commands and `now_ms`,
+                // and pin the probe watermark so delayed same-ms / NTP-step-back receipts
+                // cannot roll back this authoritative live `Health` transition.
+                let transition_order = self
+                    .rollout
+                    .lock()
+                    .unwrap()
+                    .advance_order_for_isolation_transition(now_ms);
+                fleet.advance_isolation_watermark(agent_id, transition_order);
+            }
             (updated, prev_state != Some(next_state))
         };
 
@@ -604,13 +629,19 @@ impl MasterState {
         let mut newly_added_descendants: BTreeSet<String> = BTreeSet::new();
         {
             if let Some((hop_path, nodes)) = parsed_subtree {
-                // Global lock order: fleet FIRST, THEN cascade! (Zero AB-BA deadlock!)
+                // Global lock order: fleet (1) -> cascade (2) -> rollout (3)! (Zero AB-BA deadlock!)
                 let mut fleet = self.fleet.lock().unwrap();
                 let mut cas = self.cascade.lock().unwrap();
-                let previously_known: BTreeSet<String> = nodes
+                let prev_routes: HashMap<String, (i32, bool, bool)> = nodes
                     .iter()
-                    .filter(|n| cas.get_route(&n.agent_id).is_some())
-                    .map(|n| n.agent_id.clone())
+                    .filter_map(|n| {
+                        cas.get_route(&n.agent_id).map(|r| {
+                            (
+                                n.agent_id.clone(),
+                                (r.probe_layer, r.isolation_reported, r.isolated),
+                            )
+                        })
+                    })
                     .collect();
                 match cas.update_subtree_report_tracked(
                     agent_id,
@@ -625,13 +656,32 @@ impl MasterState {
                         if routes_changed {
                             subtree_dirty = true;
                         }
+                        let mut transitioned_routes: Vec<String> = Vec::new();
                         for n in &nodes {
-                            if !previously_known.contains(&n.agent_id)
-                                && cas
-                                    .get_route(&n.agent_id)
-                                    .is_some_and(|r| r.via_child_master_id == agent_id)
+                            if let Some(route) = cas.get_route(&n.agent_id)
+                                && route.via_child_master_id == agent_id
                             {
-                                newly_added_descendants.insert(n.agent_id.clone());
+                                if !prev_routes.contains_key(&n.agent_id) {
+                                    newly_added_descendants.insert(n.agent_id.clone());
+                                } else if let Some(&(prev_layer, prev_rep, prev_iso)) =
+                                    prev_routes.get(&n.agent_id)
+                                    && prev_layer == route.probe_layer
+                                    && prev_rep
+                                    && route.isolation_reported
+                                    && prev_iso != route.isolated
+                                {
+                                    transitioned_routes.push(n.agent_id.clone());
+                                }
+                            }
+                        }
+                        if !transitioned_routes.is_empty() {
+                            let transition_order = self
+                                .rollout
+                                .lock()
+                                .unwrap()
+                                .advance_order_for_isolation_transition(now_ms);
+                            for aid in transitioned_routes {
+                                cas.advance_route_isolation_watermark(&aid, transition_order);
                             }
                         }
                     }
@@ -760,6 +810,26 @@ impl MasterState {
                     ControlError::PermissionDenied(e)
                 })?
         };
+
+        // Update confirmed probe/route isolation state AFTER releasing `rollout` lock,
+        // strictly following global lock order `fleet -> cascade`.
+        if recorded.accepted
+            && let Some(tr) = recorded.isolation_transition
+        {
+            let isolation_changed = {
+                let mut fleet = self.fleet.lock().unwrap();
+                let mut cas = self.cascade.lock().unwrap();
+                match fleet.record_isolation_receipt(&receipt.agent_id, tr) {
+                    Some(changed) => changed,
+                    None => {
+                        cas.record_route_isolation_receipt(&receipt.agent_id, &direct_sender, tr)
+                    }
+                }
+            };
+            if isolation_changed {
+                self.subtree_dirty_notify.notify_one();
+            }
+        }
 
         // Only bubble receipts upward if the command actually originated from our upstream parent!
         // Locally submitted commands on sub-Master B MUST NOT enter B's receipt_outbox!

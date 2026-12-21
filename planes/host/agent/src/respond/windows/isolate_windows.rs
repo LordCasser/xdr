@@ -294,22 +294,31 @@ fn open_engine() -> Result<Engine, String> {
     Ok(Engine(handle))
 }
 
-/// 本机当前是否处于隔离：隔离时建子层，解除时连子层一起删，子层在就是隔离着
-pub fn active() -> bool {
+/// 查询 WFP 隔离子层精确状态：`Some(true)` 已隔离、`Some(false)` 未隔离、`None` 引擎或查询异常（未知）。
+pub fn active_state() -> Option<bool> {
     let Ok(engine) = open_engine() else {
-        return false;
+        return None;
     };
     let mut sublayer: *mut FWPM_SUBLAYER0 = null_mut();
     // SAFETY: engine.0 有效；&SUBLAYER 指向静态 GUID；sublayer 是栈上出参，成功时由系统分配
     let code = unsafe { FwpmSubLayerGetByKey0(engine.0, &SUBLAYER, &mut sublayer) };
-    if code != 0 {
-        return false;
+    if code == 0 {
+        // SAFETY: 调用成功时 sublayer 指向系统分配的内存，只在这里释放一次，之后不再使用
+        unsafe {
+            FwpmFreeMemory0(&mut sublayer as *mut _ as *mut _);
+        }
+        Some(true)
+    } else if code == FWP_E_SUBLAYER_NOT_FOUND as u32 {
+        Some(false)
+    } else {
+        None
     }
-    // SAFETY: 调用成功时 sublayer 指向系统分配的内存，只在这里释放一次，之后不再使用
-    unsafe {
-        FwpmFreeMemory0(&mut sublayer as *mut _ as *mut _);
-    }
-    true
+}
+
+/// 本机当前是否处于隔离：隔离时建子层，解除时连子层一起删，子层在就是隔离着
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn active() -> bool {
+    active_state() == Some(true)
 }
 
 fn replace(allowed: Option<&[Endpoint]>) -> Result<(), String> {

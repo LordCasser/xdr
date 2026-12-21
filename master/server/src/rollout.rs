@@ -12,7 +12,9 @@ use xdr_proto::dsse::{
     self, DsseDoc, PAYLOAD_TYPE_OPENC2_COMMAND, PAYLOAD_TYPE_POLICY_BUNDLE,
     PAYLOAD_TYPE_TRUST_ROTATION,
 };
-use xdr_proto::openc2::{OpenC2Action, OpenC2CommandEnvelope, OpenC2Receipt, OpenC2Target};
+use xdr_proto::openc2::{
+    OpenC2Action, OpenC2CommandEnvelope, OpenC2Receipt, OpenC2ReceiptStatus, OpenC2Target,
+};
 use xdr_proto::pb;
 use xdr_proto::trust::{
     OpenedOpenC2, POLICY_KIND_AGENT_CONFIG, POLICY_KIND_APP, POLICY_KIND_LSM, POLICY_KIND_NETWORK,
@@ -48,6 +50,10 @@ pub const MAX_SCOPED_GROUP_BUNDLES: usize = 1_024;
 /// Hard cap on total `(canonical_scope, policy_kind)` tombstone entries retained in
 /// `PersistedRolloutStore::cleared_scopes` (`R2A-HIGH-03`).
 pub const MAX_CLEARED_SCOPE_TOMBSTONES: usize = 4_096;
+
+/// Hard cap on per-agent isolation command watermarks retained in
+/// `PersistedRolloutStore::last_isolation_cmd_order`.
+pub const MAX_ISOLATION_CMD_WATERMARKS: usize = 8_192;
 
 /// Stage of a phased cluster rollout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -213,11 +219,27 @@ pub struct DispatchedCommand {
     pub originated_from_parent: bool,
 }
 
+/// Confirmed target isolation state derived from a `Succeeded` OpenC2 command receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsolationTargetState {
+    Workload(bool),
+    Host(bool),
+}
+
+/// Probe-confirmed isolation state transition paired with the command's dispatch timestamp (`ms`)
+/// for out-of-order late-receipt protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsolationTransition {
+    pub state: IsolationTargetState,
+    pub dispatched_at_ms: u64,
+}
+
 /// Outcome of recording a terminal OpenC2 command receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordedReceipt {
     pub accepted: bool,
     pub originated_from_parent: bool,
+    pub isolation_transition: Option<IsolationTransition>,
 }
 
 /// Outcome of clearing a persisted scoped policy override via Admin API / parent cascade.
@@ -262,6 +284,15 @@ struct PersistedRolloutStore {
     /// receive cryptographic isolation authority rather than trusting `RegisterResponse.workload_isolated`.
     #[serde(default)]
     workload_isolation_commands: BTreeMap<String, (DsseDoc, i64)>,
+    /// Strictly monotonic command dispatch order counter persisted across restarts so command
+    /// ordering never collides within the same millisecond or regresses across NTP step-backs.
+    #[serde(default)]
+    last_dispatch_order: u64,
+    /// Persisted per-agent highest confirmed isolation command dispatch order (bounded by
+    /// [`MAX_ISOLATION_CMD_WATERMARKS`]), preventing delayed older `Succeeded` receipts from
+    /// rolling back newer isolation state across Master restarts.
+    #[serde(default)]
+    last_isolation_cmd_order: BTreeMap<String, u64>,
 }
 
 /// Outcome of a single `evaluate_rollouts` tick.
@@ -318,7 +349,7 @@ impl RolloutManager {
             TrustState::default()
         };
 
-        let store = if rollouts_path.exists() {
+        let mut store = if rollouts_path.exists() {
             let raw = std::fs::read_to_string(&rollouts_path)
                 .map_err(|e| format!("failed to read {}: {e}", rollouts_path.display()))?;
             serde_json::from_str::<PersistedRolloutStore>(&raw)
@@ -326,6 +357,24 @@ impl RolloutManager {
         } else {
             PersistedRolloutStore::default()
         };
+        store.last_dispatch_order = store
+            .last_dispatch_order
+            .max(
+                store
+                    .dispatched_commands
+                    .values()
+                    .map(|c| c.dispatched_at_ms)
+                    .max()
+                    .unwrap_or(0),
+            )
+            .max(
+                store
+                    .last_isolation_cmd_order
+                    .values()
+                    .copied()
+                    .max()
+                    .unwrap_or(0),
+            );
 
         let mut mgr = Self {
             data_dir: data_dir.to_path_buf(),
@@ -336,6 +385,7 @@ impl RolloutManager {
             pending_envelopes: BTreeMap::new(),
             agent_policy_overrides: BTreeMap::new(),
         };
+        mgr.prune_isolation_cmd_order(None);
 
         // 1. Re-populate target overrides for active InProgress / PausedAwaitingQuorum rollouts
         //    (recording highest version if multiple active rollouts ever touched the same slot).
@@ -1442,6 +1492,57 @@ impl RolloutManager {
         Ok(report)
     }
 
+    fn next_dispatch_order(&mut self) -> u64 {
+        let next = self
+            .store
+            .last_dispatch_order
+            .saturating_add(1)
+            .max(unix_now_ms());
+        self.store.last_dispatch_order = next;
+        next
+    }
+
+    /// Advances the monotonic dispatch-order floor to at least `floor` so that even if NTP steps
+    /// backward immediately after a `Health` / `SubtreeNodeSummary` watermark update, the next
+    /// dispatched command still receives a strictly greater order.
+    pub fn advance_dispatch_order_floor(&mut self, floor: u64) {
+        if floor > self.store.last_dispatch_order {
+            self.store.last_dispatch_order = floor;
+        }
+    }
+
+    /// Allocates a strictly greater monotonic order (`>= now_ms` and strictly greater than every
+    /// previously dispatched command) for an authoritative `Health` / `SubtreeNodeSummary`
+    /// isolation state transition.
+    pub fn advance_order_for_isolation_transition(&mut self, now_ms: u64) -> u64 {
+        let next = self.store.last_dispatch_order.saturating_add(1).max(now_ms);
+        self.store.last_dispatch_order = next;
+        next
+    }
+
+    fn prune_isolation_cmd_order(&mut self, keep_agent_id: Option<&str>) {
+        while self.store.last_isolation_cmd_order.len() > MAX_ISOLATION_CMD_WATERMARKS {
+            let victim_id = self
+                .store
+                .last_isolation_cmd_order
+                .iter()
+                .filter(|(id, _)| keep_agent_id != Some(id.as_str()))
+                .min_by_key(|(_, order)| **order)
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    self.store
+                        .last_isolation_cmd_order
+                        .iter()
+                        .min_by_key(|(_, order)| **order)
+                        .map(|(id, _)| id.clone())
+                });
+            let Some(id) = victim_id else {
+                break;
+            };
+            self.store.last_isolation_cmd_order.remove(&id);
+        }
+    }
+
     /// Submits a verified pre-signed DSSE OpenC2 command locally on this Master and queues it for delivery.
     pub fn submit_command(
         &mut self,
@@ -1453,12 +1554,13 @@ impl RolloutManager {
         let cmd_id = opened.envelope.command_id.clone();
         let target = opened.envelope.target_agent_id.clone();
         self.record_workload_isolation_if_applicable(&opened.envelope, &doc, opened.expires_unix);
+        let dispatched_at_ms = self.next_dispatch_order();
         let rec = DispatchedCommand {
             command_id: cmd_id.clone(),
             target_agent_id: target,
             routed_via_child: route_via_child.to_string(),
             dsse: doc.clone(),
-            dispatched_at_ms: unix_now_ms(),
+            dispatched_at_ms,
             expires_unix: opened.expires_unix,
             terminal_receipt: None,
             originated_from_parent: false,
@@ -1498,12 +1600,13 @@ impl RolloutManager {
             ));
         }
         self.record_workload_isolation_if_applicable(&env, &doc, expires_unix);
+        let dispatched_at_ms = self.next_dispatch_order();
         let rec = DispatchedCommand {
             command_id: command_id.clone(),
             target_agent_id,
             routed_via_child: routed_via_child.clone(),
             dsse: doc.clone(),
-            dispatched_at_ms: unix_now_ms(),
+            dispatched_at_ms,
             expires_unix,
             terminal_receipt: None,
             originated_from_parent: true,
@@ -1517,6 +1620,9 @@ impl RolloutManager {
     /// Records a terminal command execution receipt after validating `(command_id, agent_id)` was
     /// dispatched along `sender_child_id`'s branch. Clears heavy `dsse` payload on completion
     /// (`REV-M13`) and persists atomically before returning.
+    ///
+    /// Duplicate terminal receipts are idempotent no-ops: existing `terminal_receipt` is NOT
+    /// overwritten and `isolation_transition` is `None`.
     pub fn record_receipt(
         &mut self,
         sender_child_id: &str,
@@ -1526,6 +1632,7 @@ impl RolloutManager {
             return Ok(RecordedReceipt {
                 accepted: false,
                 originated_from_parent: false,
+                isolation_transition: None,
             });
         };
         if cmd.target_agent_id != receipt.agent_id || cmd.routed_via_child != sender_child_id {
@@ -1539,14 +1646,53 @@ impl RolloutManager {
             ));
         }
         let originated_from_parent = cmd.originated_from_parent;
+        if cmd.terminal_receipt.is_some() {
+            return Ok(RecordedReceipt {
+                accepted: true,
+                originated_from_parent,
+                isolation_transition: None,
+            });
+        }
+        let dispatched_at_ms = cmd.dispatched_at_ms;
+        let decoded_isolation = if receipt.status == OpenC2ReceiptStatus::Succeeded {
+            extract_isolation_target_state(&cmd.dsse)
+        } else {
+            None
+        };
+        let agent_id = receipt.agent_id.clone();
         cmd.terminal_receipt = Some(receipt);
         // Clear heavy DSSE payload & signatures once terminal receipt is durably recorded (`REV-M13`).
         cmd.dsse.payload.clear();
         cmd.dsse.signatures.clear();
+
+        let isolation_transition = if let Some(state) = decoded_isolation {
+            let prev_order = self
+                .store
+                .last_isolation_cmd_order
+                .get(&agent_id)
+                .copied()
+                .unwrap_or(0);
+            if dispatched_at_ms < prev_order {
+                None
+            } else {
+                self.store
+                    .last_isolation_cmd_order
+                    .insert(agent_id.clone(), dispatched_at_ms);
+                self.prune_isolation_cmd_order(Some(&agent_id));
+                Some(IsolationTransition {
+                    state,
+                    dispatched_at_ms,
+                })
+            }
+        } else {
+            None
+        };
+
         self.persist_store()?;
         Ok(RecordedReceipt {
             accepted: true,
             originated_from_parent,
+            isolation_transition,
         })
     }
 
@@ -3114,6 +3260,34 @@ fn capture_baseline_degraded(
         })
         .cloned()
         .collect()
+}
+
+/// Decodes an `OpenC2CommandEnvelope` from `doc` and maps the 5 supported isolation
+/// `(action, target)` pairs to their confirmed [`IsolationTargetState`].
+fn extract_isolation_target_state(doc: &DsseDoc) -> Option<IsolationTargetState> {
+    if doc.payload.is_empty() {
+        return None;
+    }
+    let pb_env = doc.to_pb().ok()?;
+    let env: OpenC2CommandEnvelope = serde_json::from_slice(&pb_env.payload).ok()?;
+    match (env.action, &env.target) {
+        (OpenC2Action::Contain, OpenC2Target::Device { .. }) => {
+            Some(IsolationTargetState::Host(true))
+        }
+        (OpenC2Action::Allow, OpenC2Target::Device { .. }) => {
+            Some(IsolationTargetState::Host(false))
+        }
+        (OpenC2Action::Contain, OpenC2Target::XdrWorkload { .. }) => {
+            Some(IsolationTargetState::Workload(true))
+        }
+        (OpenC2Action::Allow, OpenC2Target::XdrWorkload { .. }) => {
+            Some(IsolationTargetState::Workload(false))
+        }
+        (OpenC2Action::Set, OpenC2Target::XdrWorkload { isolated }) => {
+            Some(IsolationTargetState::Workload(*isolated))
+        }
+        _ => None,
+    }
 }
 
 /// Returns `true` iff `doc` decodes to an `OpenC2CommandEnvelope` whose `command_id` is a
@@ -4927,6 +5101,414 @@ mod tests {
         assert_eq!(
             reopened_after_clear.agent_override_for("agent-a", POLICY_KIND_APP),
             Some(&fleet_v6)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_receipt_extracts_isolation_transitions_is_idempotent_and_ignores_failures() {
+        let dir = std::env::temp_dir().join(format!("xdr-rollout-iso-{}", uuid::Uuid::new_v4()));
+        let sk = SigningKey::from_bytes(&[73u8; 32]);
+        let trust = TrustState {
+            root: None,
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            policy_signer: None,
+            release_signer: None,
+        };
+        let mut mgr = RolloutManager::open(&dir, None, Some(trust)).unwrap();
+        let now_s = unix_now_secs();
+
+        let sign_cmd =
+            |agent: &str, action: OpenC2Action, target: OpenC2Target| -> (String, DsseDoc) {
+                let cid = uuid::Uuid::new_v4().to_string();
+                let env = OpenC2CommandEnvelope {
+                    command_id: cid.clone(),
+                    target_agent_id: agent.into(),
+                    issued_unix: now_s - 5,
+                    expires_unix: now_s + 3600,
+                    key_epoch: 1,
+                    action,
+                    target,
+                    args: BTreeMap::new(),
+                };
+                let doc = DsseDoc::from_pb(&dsse::sign(
+                    PAYLOAD_TYPE_OPENC2_COMMAND,
+                    serde_json::to_vec(&env).unwrap(),
+                    &sk,
+                ));
+                (cid, doc)
+            };
+        let make_receipt =
+            |agent: &str, cid: &str, status: OpenC2ReceiptStatus, detail: &str| OpenC2Receipt {
+                agent_id: agent.into(),
+                command_id: cid.into(),
+                status_code: if status == OpenC2ReceiptStatus::Succeeded {
+                    200
+                } else {
+                    500
+                },
+                status,
+                detail: detail.into(),
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                truncated: false,
+                artifact: None,
+                applied_config_version: 0,
+                applied_policy_version: 0,
+                protection_mode: String::new(),
+                applied_app_policy_version: 0,
+                app_protection_mode: String::new(),
+                workload_isolated: false,
+                applied_network_policy_version: None,
+                network_capture_backend: None,
+            };
+
+        // 1. All 5 isolation (action, target) combinations return exact IsolationTransition on Succeeded
+        let cases = [
+            (
+                "host-1",
+                OpenC2Action::Contain,
+                OpenC2Target::Device {
+                    xdr_allow_endpoints: vec!["10.0.0.1:8443".into()],
+                },
+                IsolationTargetState::Host(true),
+            ),
+            (
+                "host-1",
+                OpenC2Action::Allow,
+                OpenC2Target::Device {
+                    xdr_allow_endpoints: Vec::new(),
+                },
+                IsolationTargetState::Host(false),
+            ),
+            (
+                "app-1",
+                OpenC2Action::Contain,
+                OpenC2Target::XdrWorkload { isolated: true },
+                IsolationTargetState::Workload(true),
+            ),
+            (
+                "app-1",
+                OpenC2Action::Allow,
+                OpenC2Target::XdrWorkload { isolated: false },
+                IsolationTargetState::Workload(false),
+            ),
+            (
+                "app-1",
+                OpenC2Action::Set,
+                OpenC2Target::XdrWorkload { isolated: true },
+                IsolationTargetState::Workload(true),
+            ),
+            (
+                "app-1",
+                OpenC2Action::Set,
+                OpenC2Target::XdrWorkload { isolated: false },
+                IsolationTargetState::Workload(false),
+            ),
+        ];
+
+        for (agent, action, target, expected_state) in cases {
+            let (cid, doc) = sign_cmd(agent, action, target);
+            let dispatched = mgr.submit_command(doc, agent, now_s).unwrap();
+            let rec = mgr
+                .record_receipt(
+                    agent,
+                    make_receipt(agent, &cid, OpenC2ReceiptStatus::Succeeded, "ok"),
+                )
+                .unwrap();
+            assert!(rec.accepted);
+            assert!(!rec.originated_from_parent);
+            assert_eq!(
+                rec.isolation_transition,
+                Some(IsolationTransition {
+                    state: expected_state,
+                    dispatched_at_ms: dispatched.dispatched_at_ms,
+                })
+            );
+
+            // Duplicate terminal receipt is idempotent: accepted=true, isolation_transition=None,
+            // and MUST NOT overwrite the original terminal_receipt!
+            let dup = mgr
+                .record_receipt(
+                    agent,
+                    make_receipt(agent, &cid, OpenC2ReceiptStatus::Failed, "spoofed-dup"),
+                )
+                .unwrap();
+            assert!(dup.accepted);
+            assert_eq!(dup.isolation_transition, None);
+            let stored = mgr
+                .get_command(&cid)
+                .unwrap()
+                .terminal_receipt
+                .as_ref()
+                .unwrap();
+            assert_eq!(stored.status, OpenC2ReceiptStatus::Succeeded);
+            assert_eq!(stored.detail, "ok");
+        }
+
+        // 2. Non-Succeeded statuses (Failed / Unsupported / Unspecified) NEVER yield IsolationTransition
+        for bad_status in [
+            OpenC2ReceiptStatus::Failed,
+            OpenC2ReceiptStatus::Unsupported,
+            OpenC2ReceiptStatus::Unspecified,
+        ] {
+            let (cid, doc) = sign_cmd(
+                "app-1",
+                OpenC2Action::Contain,
+                OpenC2Target::XdrWorkload { isolated: true },
+            );
+            mgr.submit_command(doc, "app-1", now_s).unwrap();
+            let rec = mgr
+                .record_receipt("app-1", make_receipt("app-1", &cid, bad_status, "err"))
+                .unwrap();
+            assert!(rec.accepted);
+            assert_eq!(
+                rec.isolation_transition, None,
+                "status {bad_status:?} must NEVER emit IsolationTransition"
+            );
+        }
+
+        // 3. Non-isolation command returns isolation_transition == None even on Succeeded
+        let (non_iso_cid, non_iso_doc) = sign_cmd(
+            "host-1",
+            OpenC2Action::Deny,
+            OpenC2Target::XdrNetwork {
+                target: "203.0.113.5".into(),
+            },
+        );
+        mgr.submit_command(non_iso_doc, "host-1", now_s).unwrap();
+        let non_iso_rec = mgr
+            .record_receipt(
+                "host-1",
+                make_receipt("host-1", &non_iso_cid, OpenC2ReceiptStatus::Succeeded, "ok"),
+            )
+            .unwrap();
+        assert!(non_iso_rec.accepted);
+        assert_eq!(non_iso_rec.isolation_transition, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monotonic_dispatch_order_persisted_isolation_watermark_and_cap_enforcement() {
+        let dir =
+            std::env::temp_dir().join(format!("xdr-rollout-iso-mono-{}", uuid::Uuid::new_v4()));
+        let sk = SigningKey::from_bytes(&[79u8; 32]);
+        let trust = TrustState {
+            root: None,
+            command_signer: Some(RoleKey {
+                pubkey: sk.verifying_key().to_bytes(),
+                key_epoch: 1,
+                min_valid_key_epoch: 1,
+            }),
+            policy_signer: None,
+            release_signer: None,
+        };
+        let now_s = unix_now_secs();
+        let sign_cmd =
+            |agent: &str, action: OpenC2Action, target: OpenC2Target| -> (String, DsseDoc) {
+                let cid = uuid::Uuid::new_v4().to_string();
+                let env = OpenC2CommandEnvelope {
+                    command_id: cid.clone(),
+                    target_agent_id: agent.into(),
+                    issued_unix: now_s - 5,
+                    expires_unix: now_s + 3600,
+                    key_epoch: 1,
+                    action,
+                    target,
+                    args: BTreeMap::new(),
+                };
+                let doc = DsseDoc::from_pb(&dsse::sign(
+                    PAYLOAD_TYPE_OPENC2_COMMAND,
+                    serde_json::to_vec(&env).unwrap(),
+                    &sk,
+                ));
+                (cid, doc)
+            };
+        let make_succeeded = |agent: &str, cid: &str| OpenC2Receipt {
+            agent_id: agent.into(),
+            command_id: cid.into(),
+            status_code: 200,
+            status: OpenC2ReceiptStatus::Succeeded,
+            detail: "ok".into(),
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            artifact: None,
+            applied_config_version: 0,
+            applied_policy_version: 0,
+            protection_mode: String::new(),
+            applied_app_policy_version: 0,
+            app_protection_mode: String::new(),
+            workload_isolated: false,
+            applied_network_policy_version: None,
+            network_capture_backend: None,
+        };
+
+        let (cid_1, doc_1) = sign_cmd(
+            "app-1",
+            OpenC2Action::Contain,
+            OpenC2Target::XdrWorkload { isolated: true },
+        );
+        let (cid_2, doc_2) = sign_cmd(
+            "app-1",
+            OpenC2Action::Allow,
+            OpenC2Target::XdrWorkload { isolated: false },
+        );
+        let (cid_fwd, doc_fwd) = sign_cmd(
+            "app-2",
+            OpenC2Action::Contain,
+            OpenC2Target::XdrWorkload { isolated: true },
+        );
+
+        let (ord_1, ord_2, ord_fwd) = {
+            let mut mgr = RolloutManager::open(&dir, None, Some(trust.clone())).unwrap();
+            // 1. Same-ms burst across submit_command + record_forwarded_command is strictly monotonic
+            let d1 = mgr.submit_command(doc_1, "app-1", now_s).unwrap();
+            let d2 = mgr.submit_command(doc_2, "app-1", now_s).unwrap();
+            mgr.record_forwarded_command(
+                cid_fwd.clone(),
+                "app-2".into(),
+                "sub-b".into(),
+                doc_fwd,
+                now_s + 3600,
+            )
+            .unwrap();
+            let d_fwd = mgr.get_command(&cid_fwd).unwrap().dispatched_at_ms;
+            assert!(
+                d2.dispatched_at_ms > d1.dispatched_at_ms,
+                "same-ms submit_command must assign strictly increasing dispatched_at_ms"
+            );
+            assert!(
+                d_fwd > d2.dispatched_at_ms,
+                "record_forwarded_command must share strict monotonic dispatch order"
+            );
+
+            // 2. cmd_2 (Allow) completes Succeeded while cmd_1 (Contain) remains un-acked
+            let rec2 = mgr
+                .record_receipt("app-1", make_succeeded("app-1", &cid_2))
+                .unwrap();
+            assert!(rec2.accepted);
+            assert_eq!(
+                rec2.isolation_transition,
+                Some(IsolationTransition {
+                    state: IsolationTargetState::Workload(false),
+                    dispatched_at_ms: d2.dispatched_at_ms,
+                })
+            );
+            (d1.dispatched_at_ms, d2.dispatched_at_ms, d_fwd)
+        };
+
+        // 3. Restart RolloutManager: persisted watermark blocks delayed cmd_1 receipt!
+        let mut mgr_restarted = RolloutManager::open(&dir, None, Some(trust.clone())).unwrap();
+        let late_rec1 = mgr_restarted
+            .record_receipt("app-1", make_succeeded("app-1", &cid_1))
+            .unwrap();
+        assert!(late_rec1.accepted);
+        assert_eq!(
+            late_rec1.isolation_transition, None,
+            "delayed pre-restart cmd_1 ({ord_1}) must NOT emit isolation_transition after persisted cmd_2 ({ord_2})"
+        );
+        assert!(
+            mgr_restarted
+                .get_command(&cid_1)
+                .unwrap()
+                .terminal_receipt
+                .is_some()
+        );
+
+        // 4. Subsequent command after restart AND after simulated backward wall-clock floor
+        //    strictly advances dispatch order.
+        let (cid_4, doc_4) = sign_cmd(
+            "app-1",
+            OpenC2Action::Contain,
+            OpenC2Target::XdrWorkload { isolated: true },
+        );
+        let d4 = mgr_restarted.submit_command(doc_4, "app-1", now_s).unwrap();
+        assert!(d4.dispatched_at_ms > ord_fwd);
+        let rec4 = mgr_restarted
+            .record_receipt("app-1", make_succeeded("app-1", &cid_4))
+            .unwrap();
+        assert_eq!(
+            rec4.isolation_transition,
+            Some(IsolationTransition {
+                state: IsolationTargetState::Workload(true),
+                dispatched_at_ms: d4.dispatched_at_ms,
+            })
+        );
+
+        let future_floor = unix_now_ms() + 120_000;
+        mgr_restarted.advance_dispatch_order_floor(future_floor);
+        let (_cid_5, doc_5) = sign_cmd(
+            "app-1",
+            OpenC2Action::Allow,
+            OpenC2Target::XdrWorkload { isolated: false },
+        );
+        let d5 = mgr_restarted.submit_command(doc_5, "app-1", now_s).unwrap();
+        assert_eq!(
+            d5.dispatched_at_ms,
+            future_floor + 1,
+            "advance_dispatch_order_floor must guarantee strictly greater order even under backward wall-clock"
+        );
+
+        // 5. Legacy rollouts.json without `last_dispatch_order` reconstructs floor on open()
+        let rollouts_json_path = dir.join("rollouts.json");
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&rollouts_json_path).unwrap()).unwrap();
+        raw_val
+            .as_object_mut()
+            .unwrap()
+            .remove("last_dispatch_order");
+        std::fs::write(
+            &rollouts_json_path,
+            serde_json::to_vec_pretty(&raw_val).unwrap(),
+        )
+        .unwrap();
+        let mut mgr_legacy = RolloutManager::open(&dir, None, Some(trust)).unwrap();
+        let (_cid_6, doc_6) = sign_cmd(
+            "app-1",
+            OpenC2Action::Contain,
+            OpenC2Target::XdrWorkload { isolated: true },
+        );
+        let d6 = mgr_legacy.submit_command(doc_6, "app-1", now_s).unwrap();
+        assert!(
+            d6.dispatched_at_ms > d5.dispatched_at_ms,
+            "open() must reconstruct last_dispatch_order from dispatched_commands & last_isolation_cmd_order"
+        );
+
+        // 6. Cap enforcement bounds last_isolation_cmd_order to MAX_ISOLATION_CMD_WATERMARKS (8192)
+        mgr_legacy.store.last_isolation_cmd_order.clear();
+        for i in 0..(MAX_ISOLATION_CMD_WATERMARKS + 25) {
+            mgr_legacy
+                .store
+                .last_isolation_cmd_order
+                .insert(format!("agent-{i:05}"), (i as u64) + 1);
+        }
+        mgr_legacy.prune_isolation_cmd_order(Some("agent-00000"));
+        assert_eq!(
+            mgr_legacy.store.last_isolation_cmd_order.len(),
+            MAX_ISOLATION_CMD_WATERMARKS
+        );
+        assert!(
+            mgr_legacy
+                .store
+                .last_isolation_cmd_order
+                .contains_key("agent-00000"),
+            "kept agent_id must not be evicted by its own insert prune"
+        );
+        assert!(
+            !mgr_legacy
+                .store
+                .last_isolation_cmd_order
+                .contains_key("agent-00001"),
+            "lowest-order entries must be pruned first"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

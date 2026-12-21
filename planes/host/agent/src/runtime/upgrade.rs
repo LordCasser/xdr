@@ -231,6 +231,7 @@ async fn install(
 /// 旧版硬链接留作 .prev，新版 rename 原子覆盖 exe：任何时刻断电，exe 要么是旧版要么是新版，不会缺失
 #[cfg(unix)]
 fn replace(exe: &Path, new: &Path) -> std::io::Result<()> {
+    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
     let previous = with_suffix(exe, ".prev");
     match std::fs::remove_file(&previous) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),

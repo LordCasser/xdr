@@ -120,7 +120,13 @@ pub(crate) fn powershell(script: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// 查询本机主机隔离精确状态：`Some(true)` 已隔离、`Some(false)` 未隔离、`None` 瞬时查询失败或超时（未知）。
+pub fn host_isolation_state() -> Option<bool> {
+    isolate::active_state()
+}
+
 /// 本机当前是否处于主机隔离（查的是内核里的规则本身，不是内存里的记录：agent 重启后照样说得准）
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn host_isolated() -> bool {
     isolate::active()
 }

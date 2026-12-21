@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use xdr_proto::{
     ControlMode, DsseDoc, PAYLOAD_TYPE_POLICY_BUNDLE, POLICY_KIND_LSM, PolicyBundlePayload,
@@ -27,6 +27,44 @@ use crate::priority::PrioritySender;
 
 /// 本地持久化策略文件大小硬上限（4 MiB）
 const MAX_POLICY_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 进程级自保护状态文件读写锁：
+/// - 所有受保护状态文件的原子替换/删除（`rename`/`unlink`）持读锁（允许并发写入，不影响普通 Spool 批次）；
+/// - `PROTECTED_INODES` 刷新持写锁（覆盖元数据采集与 Map 差量更新），杜绝并发 `rename`/`unlink` 插队导致 zombie inode 重入。
+///
+/// 严格全局锁序：`SELF_DEFENSE_FS_LOCK -> engine_lock()`（绝不可在持有 `engine_lock()` 时获取本锁）。
+static SELF_DEFENSE_FS_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+
+fn self_defense_fs_lock() -> &'static RwLock<()> {
+    SELF_DEFENSE_FS_LOCK.get_or_init(|| RwLock::new(()))
+}
+
+/// 获取受保护状态文件原子变更期间的并发读锁（遇到毒锁时平稳恢复，不令守护进程崩溃）。
+pub fn acquire_self_defense_fs_read() -> std::sync::RwLockReadGuard<'static, ()> {
+    self_defense_fs_lock()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 获取 `PROTECTED_INODES` 元数据刷新期间的独占写锁（严格先于 `engine_lock()` 获取）。
+pub(crate) fn acquire_self_defense_fs_write() -> std::sync::RwLockWriteGuard<'static, ()> {
+    self_defense_fs_lock()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 若内核常驻 BPF-LSM 引擎已装载，则按最近一次登记的受保护路径集合刷新 `PROTECTED_INODES`
+/// （非 Linux 或未启用 `lsm` 特性时安全无操作）。
+pub fn refresh_loaded_self_defense_inodes() {
+    #[cfg(all(target_os = "linux", feature = "lsm"))]
+    linux::refresh_existing_inodes_if_loaded();
+}
+
+/// 在异步上下文中将 `refresh_loaded_self_defense_inodes()` 下沉至 Tokio 阻塞线程池，
+/// 避免写锁竞争、目录重扫与 BPF syscall 阻塞异步运行时工作线程。
+pub async fn refresh_loaded_self_defense_inodes_async() {
+    let _ = tokio::task::spawn_blocking(refresh_loaded_self_defense_inodes).await;
+}
 
 /// 共享系统根目录白名单：向上递归收集受保护文件专属祖先目录时遇到这些公共系统目录即停止，
 /// 避免 `inode_unlink` / `inode_rename` / `sb_mount` / `move_mount` 自保护误拦截宿主机正常系统操作。
@@ -898,6 +936,7 @@ impl PolicyController {
 
     /// 原子更新受保护状态文件（如 `trust-state.json`）后立即刷新内核 `PROTECTED_INODES`，
     /// 消除 `rename` 新建 Inode 后的自保护空窗（非 Linux 平台安全无操作）。
+    #[allow(dead_code)]
     pub fn refresh_self_defense_inodes(&self) {
         let trust_path = self
             .trust_state_path
@@ -906,6 +945,23 @@ impl PolicyController {
             .clone();
         let protected = collect_protected_paths(&self.state_path, trust_path.as_deref());
         self.backend.refresh_inodes(&protected);
+    }
+
+    /// 在异步上下文中将受保护路径采集与内核 `PROTECTED_INODES` 刷新下沉至 Tokio 阻塞线程池，
+    /// 避免写锁等待、磁盘元数据遍历与 BPF syscall 阻塞异步运行时工作线程。
+    pub async fn refresh_self_defense_inodes_async(&self) {
+        let backend = Arc::clone(&self.backend);
+        let state_path = self.state_path.clone();
+        let trust_path = self
+            .trust_state_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let protected = collect_protected_paths(&state_path, trust_path.as_deref());
+            backend.refresh_inodes(&protected);
+        })
+        .await;
     }
 
     pub fn current_version(&self) -> u64 {
@@ -1343,8 +1399,70 @@ pub fn default_policy_path() -> PathBuf {
     crate::enroll::default_env_file().with_file_name("lsm-policy.dsse.json")
 }
 
-fn collect_protected_paths(policy_path: &Path, trust_state_path: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(24);
+/// 扫描 `receipts` 目录下的活跃回执常规文件（排除 `seen` 与 `quarantine`，上限 256 条）。
+/// 在 Linux BPF-LSM 路径中严格于 `SELF_DEFENSE_FS_LOCK.write()` 持锁期间调用，杜绝快照陈旧竞争。
+pub(crate) fn expand_receipts_dir(receipts_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(receipts_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if name == "seen" || name == "quarantine" {
+                return None;
+            }
+            entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_file())
+                .then(|| entry.path())
+        })
+        .take(256)
+        .collect()
+}
+
+/// 剥离易变个体回执子文件（`receipts/<uuid>`），仅保留稳定的基础受保护路径（保留 `receipts` 目录与 `receipts/seen`），
+/// 避免并发线程用过时的锁前快照覆盖 `last_protected_paths` 导致新预留回执被从 `PROTECTED_INODES` 误移除。
+pub(crate) fn retain_stable_protected_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let receipt_dirs: HashSet<&Path> = paths
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == "receipts"))
+        .map(PathBuf::as_path)
+        .collect();
+    paths
+        .iter()
+        .filter(|p| {
+            let is_volatile_receipt = p
+                .parent()
+                .is_some_and(|parent| receipt_dirs.contains(parent))
+                && p.file_name().is_some_and(|n| n != "seen");
+            !is_volatile_receipt
+        })
+        .cloned()
+        .collect()
+}
+
+/// 基于稳定受保护路径集合即时重扫 `receipts` 目录，产出包含最新活跃回执常规文件的完整路径集合。
+/// 在 Linux BPF-LSM 路径中严格于 `SELF_DEFENSE_FS_LOCK.write()` 持锁期间调用。
+pub(crate) fn expand_protected_paths_with_live_receipts(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let stable = retain_stable_protected_paths(paths);
+    let mut expanded = Vec::with_capacity(stable.len() + 32);
+    for p in stable {
+        let is_receipts_dir = p.file_name().is_some_and(|n| n == "receipts")
+            && fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir());
+        expanded.push(p.clone());
+        if is_receipts_dir {
+            expanded.extend(expand_receipts_dir(&p));
+        }
+    }
+    expanded
+}
+
+fn collect_stable_protected_paths(
+    policy_path: &Path,
+    trust_state_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(32);
     if let Ok(exe) = std::env::current_exe() {
         if let Ok(canon) = fs::canonicalize(&exe) {
             paths.push(canon);
@@ -1359,19 +1477,13 @@ fn collect_protected_paths(policy_path: &Path, trust_state_path: Option<&Path>) 
             paths.push(data_dir.join("lock"));
             let receipts_dir = data_dir.join("receipts");
             paths.push(receipts_dir.join("seen"));
-            paths.push(receipts_dir.clone());
-            if let Ok(entries) = fs::read_dir(&receipts_dir) {
-                for entry in entries.flatten().take(64) {
-                    let p = entry.path();
-                    if p.is_file() {
-                        paths.push(p);
-                    }
-                }
-            }
+            paths.push(receipts_dir);
         }
     }
     let env_file = crate::enroll::default_env_file();
     paths.push(env_file.with_file_name("exec-block.json"));
+    paths.push(env_file.with_file_name("isolation.nft"));
+    paths.push(env_file.with_file_name("netblock.nft"));
     paths.push(env_file.with_file_name("root-trust.json"));
     paths.push(env_file);
     for var in [
@@ -1396,6 +1508,11 @@ fn collect_protected_paths(policy_path: &Path, trust_state_path: Option<&Path>) 
     paths
 }
 
+fn collect_protected_paths(policy_path: &Path, trust_state_path: Option<&Path>) -> Vec<PathBuf> {
+    let stable = collect_stable_protected_paths(policy_path, trust_state_path);
+    expand_protected_paths_with_live_receipts(&stable)
+}
+
 fn save_bytes_atomic(path: &Path, encoded: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("LSM 策略持久化目录无效")?;
     fs::create_dir_all(parent).map_err(|e| format!("创建策略目录失败：{e}"))?;
@@ -1408,6 +1525,7 @@ fn save_bytes_atomic(path: &Path, encoded: &[u8]) -> Result<(), String> {
         Err(e) => return Err(format!("校验策略目标路径失败：{e}")),
     }
 
+    let _fs_guard = acquire_self_defense_fs_read();
     let temp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut opts = OpenOptions::new();
@@ -2672,6 +2790,192 @@ Disassembly of section lsm.s/synthetic_hook:
         );
         let vmlinux_517 = build_mock_vmlinux_btf(&["other_func"]);
 
+        // 构造含真实内核匿名联合体 `struct inode { ... union { const unsigned int i_nlink; unsigned int __i_nlink; }; ... }`
+        // 且刻意将 `__i_nlink` 移位至全类型唯一偏移 112 字节（0x70，不与任何其他结构体字段重合）的模拟 vmlinux BTF，
+        // 交由 aya-obj 0.2.1 对真实 x86/arm64 `xdr_lsm.bpf.o` 执行全量 CO-RE 重定位验证。
+        let mock_vmlinux_src = tmp_dir.join("mock_vmlinux.c");
+        let mock_vmlinux_obj = tmp_dir.join("mock_vmlinux.o");
+        fs::write(
+            &mock_vmlinux_src,
+            r#"
+typedef unsigned char u8;
+typedef unsigned short u16;
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef signed int s32;
+
+struct qstr {
+    u64 __pad;
+    const unsigned char *name;
+};
+struct super_block {
+    u64 __pad;
+    u32 s_dev;
+};
+struct inode {
+    u16 i_mode;
+    u16 __pad0;
+    u32 __pad_before_nlink[27];
+    union {
+        const unsigned int i_nlink;
+        unsigned int __i_nlink;
+    };
+    u32 __pad_after_nlink;
+    u64 i_ino;
+    struct super_block *i_sb;
+};
+_Static_assert(__builtin_offsetof(struct inode, __i_nlink) == 112, "__i_nlink offset must be 112");
+struct dentry {
+    u64 __pad;
+    struct dentry *d_parent;
+    struct qstr d_name;
+    struct inode *d_inode;
+};
+struct path {
+    void *mnt;
+    struct dentry *dentry;
+};
+struct file {
+    u64 __pad;
+    struct path f_path;
+    struct inode *f_inode;
+    u32 f_flags;
+    u32 f_mode;
+};
+struct linux_binprm {
+    u64 __pad;
+    struct file *file;
+    const char *filename;
+};
+struct ns_common {
+    u64 __pad;
+    unsigned int inum;
+};
+struct mnt_namespace {
+    u64 __pad;
+    struct ns_common ns;
+};
+struct nsproxy {
+    u64 __pad;
+    struct mnt_namespace *mnt_ns;
+};
+typedef struct {
+    u32 val;
+} kuid_t;
+struct cred {
+    u32 __usage;
+    kuid_t uid;
+    kuid_t suid;
+    kuid_t euid;
+    kuid_t fsuid;
+};
+struct mm_struct {
+    u64 __pad;
+    unsigned long arg_start;
+    unsigned long arg_end;
+    struct file *exe_file;
+};
+struct task_struct {
+    u64 __pad;
+    s32 pid;
+    s32 tgid;
+    u64 start_boottime;
+    struct task_struct *real_parent;
+    struct task_struct *group_leader;
+    struct nsproxy *nsproxy;
+    const struct cred *real_cred;
+    const struct cred *cred;
+    struct mm_struct *mm;
+};
+struct in6_addr {
+    union {
+        u8 u6_addr8[16];
+    } in6_u;
+};
+struct sock_common {
+    u64 __pad;
+    u32 skc_daddr;
+    u32 skc_rcv_saddr;
+    u16 skc_dport;
+    u16 skc_num;
+    u16 skc_family;
+    struct in6_addr skc_v6_daddr;
+    struct in6_addr skc_v6_rcv_saddr;
+};
+struct sock {
+    struct sock_common __sk_common;
+    u16 sk_protocol;
+};
+struct socket {
+    u32 __state;
+    short type;
+    struct sock *sk;
+};
+struct msghdr {
+    void *msg_name;
+    int msg_namelen;
+};
+struct vm_area_struct {
+    u64 __pad;
+    struct file *vm_file;
+    unsigned long vm_flags;
+};
+struct bpf_map {
+    u64 __pad;
+    u32 id;
+};
+
+__attribute__((section("raw_tp/mock_vmlinux"), used))
+int keep_types(
+    struct qstr *a,
+    struct super_block *b,
+    struct inode *c,
+    struct dentry *d,
+    struct path *e,
+    struct file *f,
+    struct linux_binprm *g,
+    struct mnt_namespace *h,
+    struct nsproxy *i,
+    struct cred *j,
+    struct mm_struct *k,
+    struct task_struct *l,
+    struct sock *m,
+    struct socket *n,
+    struct msghdr *o,
+    struct vm_area_struct *p,
+    struct bpf_map *q)
+{
+    return (a && b && c && d && e && f && g && h && i && j && k && l && m && n && o && p && q) ? 1 : 0;
+}
+"#,
+        )
+        .unwrap();
+        let mock_compile = Command::new(&clang)
+            .args(["-target", "bpfel", "-O2", "-g", "-c"])
+            .arg(&mock_vmlinux_src)
+            .arg("-o")
+            .arg(&mock_vmlinux_obj)
+            .output()
+            .unwrap();
+        if !mock_compile.status.success() {
+            let stderr = String::from_utf8_lossy(&mock_compile.stderr);
+            if stderr.contains("unable to create target") || stderr.contains("unknown target") {
+                let _ = fs::remove_dir_all(&tmp_dir);
+                return;
+            }
+            let _ = fs::remove_dir_all(&tmp_dir);
+            panic!("编译 mock_vmlinux.c 失败：{stderr}");
+        }
+        let mock_obj = aya_obj::Object::parse(&fs::read(&mock_vmlinux_obj).unwrap())
+            .expect("mock_vmlinux.o 应能被 aya-obj 解析");
+        let target_btf = mock_obj.btf.expect("mock_vmlinux.o 必须包含 .BTF 节");
+        assert!(
+            target_btf
+                .id_by_type_name_kind("inode", aya_obj::btf::BtfKind::Struct)
+                .is_ok(),
+            "模拟 vmlinux BTF 必须包含 struct inode"
+        );
+
         for (arch_name, arch_macro) in [
             ("x86", "-D__TARGET_ARCH_x86"),
             ("arm64", "-D__TARGET_ARCH_arm64"),
@@ -2862,8 +3166,270 @@ Disassembly of section lsm.s/synthetic_hook:
                     && !text_517.contains("85 20 00 00"),
                 "[{arch_name}] Linux 5.17-6.1 无 RCU kfunc 时必须裁剪为安全空操作且零残留 kfunc 调用"
             );
+
+            // 使用真实 aya-obj 0.2.1 对净化后的 6.2+ 与 5.17-6.1 ELF 执行完整 BTF CO-RE 重定位，
+            // 证实扁平 `struct inode::__i_nlink` 能够穿透目标内核匿名联合体并在同一指令槽位将本地偏移 4 改写至唯一目标偏移 112。
+            for (label, elf_buf) in [("6.2+", &patched_62), ("5.17-6.1", &patched_517)] {
+                let mut obj = aya_obj::Object::parse(elf_buf).unwrap_or_else(|e| {
+                    panic!("[{arch_name}/{label}] aya-obj 解析净化后的 xdr_lsm.bpf.o 失败：{e}")
+                });
+                let snapshot_insns = |obj: &aya_obj::Object, fn_name: &str| -> Vec<(i16, i32)> {
+                    obj.functions
+                        .values()
+                        .find(|f| f.name == fn_name)
+                        .unwrap_or_else(|| panic!("[{arch_name}/{label}] 缺少函数 {fn_name}"))
+                        .instructions
+                        .iter()
+                        .map(|i| (i.off, i.imm))
+                        .collect()
+                };
+                let unlink_before = snapshot_insns(&obj, "lsm_inode_unlink");
+                let rename_before = snapshot_insns(&obj, "lsm_inode_rename");
+
+                obj.relocate_btf(&target_btf).unwrap_or_else(|e| {
+                    panic!(
+                        "[{arch_name}/{label}] aya-obj CO-RE 重定位失败（含匿名联合体 struct inode::__i_nlink）：{e}"
+                    )
+                });
+
+                let unlink_after = snapshot_insns(&obj, "lsm_inode_unlink");
+                let rename_after = snapshot_insns(&obj, "lsm_inode_rename");
+                assert_eq!(unlink_before.len(), unlink_after.len());
+                assert_eq!(rename_before.len(), rename_after.len());
+                assert_ne!(
+                    unlink_before, unlink_after,
+                    "[{arch_name}/{label}] lsm_inode_unlink 必须真实触发 CO-RE 偏移重定位"
+                );
+                assert_ne!(
+                    rename_before, rename_after,
+                    "[{arch_name}/{label}] lsm_inode_rename 必须真实触发 CO-RE 偏移重定位"
+                );
+                let has_nlink_shift = |before: &[(i16, i32)], after: &[(i16, i32)]| {
+                    before
+                        .iter()
+                        .zip(after.iter())
+                        .any(|(&(b_off, b_imm), &(a_off, a_imm))| {
+                            (b_off == 4 && a_off == 112) || (b_imm == 4 && a_imm == 112)
+                        })
+                };
+                assert!(
+                    has_nlink_shift(&unlink_before, &unlink_after),
+                    "[{arch_name}/{label}] lsm_inode_unlink 重定位前后必须在同一指令槽位将 __i_nlink 偏移从 4 改写至 112"
+                );
+                assert!(
+                    has_nlink_shift(&rename_before, &rename_after),
+                    "[{arch_name}/{label}] lsm_inode_rename 重定位前后必须在同一指令槽位将 __i_nlink 偏移从 4 改写至 112"
+                );
+            }
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn collect_protected_paths_covers_nft_files_and_up_to_256_receipts() {
+        let dir = std::env::temp_dir().join(format!("xdr-prot-paths-{}", uuid::Uuid::new_v4()));
+        let receipts_dir = dir.join("receipts");
+        let quarantine_dir = receipts_dir.join("quarantine");
+        fs::create_dir_all(&quarantine_dir).unwrap();
+        let policy_path = dir.join("lsm-policy.dsse.json");
+        let trust_path = dir.join("trust-state.json");
+        fs::write(receipts_dir.join("seen"), b"seen").unwrap();
+        for i in 0..270u32 {
+            fs::write(
+                receipts_dir.join(format!("00000000-0000-4000-8000-{i:012}")),
+                b"rcpt",
+            )
+            .unwrap();
+        }
+
+        let paths = collect_protected_paths(&policy_path, Some(&trust_path));
+        let env_file = crate::enroll::default_env_file();
+        assert!(paths.contains(&env_file.with_file_name("isolation.nft")));
+        assert!(paths.contains(&env_file.with_file_name("netblock.nft")));
+        assert!(paths.contains(&env_file.with_file_name("exec-block.json")));
+        assert!(paths.contains(&receipts_dir.join("seen")));
+        assert!(!paths.contains(&quarantine_dir));
+
+        let receipt_file_count = paths
+            .iter()
+            .filter(|p| {
+                p.parent() == Some(receipts_dir.as_path())
+                    && p.file_name().is_some_and(|n| n != "seen")
+            })
+            .count();
+        assert_eq!(
+            receipt_file_count, 256,
+            "即使存在 seen 与 quarantine 目录，receipts 扫描上限也必须精确覆盖 256 条回执"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stable_base_live_receipt_expansion_picks_up_concurrent_receipts_and_prunes_deleted() {
+        let dir = std::env::temp_dir().join(format!("xdr-live-rcpt-{}", uuid::Uuid::new_v4()));
+        let receipts_dir = dir.join("receipts");
+        let quarantine_dir = receipts_dir.join("quarantine");
+        fs::create_dir_all(&quarantine_dir).unwrap();
+        let policy_path = dir.join("lsm-policy.dsse.json");
+        let trust_path = dir.join("trust-state.json");
+        let seen_path = receipts_dir.join("seen");
+        let cmd1 = receipts_dir.join("00000000-0000-4000-8000-000000000001");
+        let cmd2 = receipts_dir.join("00000000-0000-4000-8000-000000000002");
+        let quarantined = quarantine_dir.join("foreign");
+        fs::write(&seen_path, b"seen").unwrap();
+        fs::write(&cmd1, b"rcpt-1").unwrap();
+        fs::write(&quarantined, b"foreign").unwrap();
+
+        // 1. 线程 A 在获取 SELF_DEFENSE_FS_LOCK 写锁之前构造的陈旧快照，仅看到 cmd-1
+        let pre_lock_snapshot = collect_protected_paths(&policy_path, Some(&trust_path));
+        assert!(pre_lock_snapshot.contains(&cmd1));
+        assert!(!pre_lock_snapshot.contains(&cmd2));
+
+        // 2. 并发线程 B 在磁盘新预留回执 cmd-2
+        fs::write(&cmd2, b"rcpt-2").unwrap();
+        let direct_scan = expand_receipts_dir(&receipts_dir);
+        assert!(direct_scan.contains(&cmd1));
+        assert!(direct_scan.contains(&cmd2));
+        assert!(!direct_scan.contains(&seen_path));
+        assert!(!direct_scan.contains(&quarantine_dir));
+        assert!(!direct_scan.contains(&quarantined));
+
+        // 3. 线程 A 持写锁入库稳定基路径并即时重扫：绝不丢失并发创建的 cmd-2，且稳定基路径不留瞬态子项
+        let stable_base = retain_stable_protected_paths(&pre_lock_snapshot);
+        assert!(stable_base.contains(&receipts_dir));
+        assert!(stable_base.contains(&seen_path));
+        assert!(
+            !stable_base.contains(&cmd1),
+            "last_protected_paths 仅应保存稳定基路径，不应持久化瞬态 receipts/<uuid> 子项"
+        );
+
+        let expanded_after_reserve = expand_protected_paths_with_live_receipts(&stable_base);
+        assert!(expanded_after_reserve.contains(&receipts_dir));
+        assert!(expanded_after_reserve.contains(&seen_path));
+        assert!(expanded_after_reserve.contains(&cmd1));
+        assert!(
+            expanded_after_reserve.contains(&cmd2),
+            "持写锁即时重扫必须拾取锁前快照遗漏的并发新建回执 cmd-2"
+        );
+        assert!(!expanded_after_reserve.contains(&quarantine_dir));
+        assert!(!expanded_after_reserve.contains(&quarantined));
+
+        // 4. 回执 cmd-1 核销删除后，经稳定基路径即时重扫自动清理 cmd-1 并保留 cmd-2
+        fs::remove_file(&cmd1).unwrap();
+        let expanded_after_ack = expand_protected_paths_with_live_receipts(&stable_base);
+        assert!(
+            !expanded_after_ack.contains(&cmd1),
+            "已删除回执 cmd-1 必须在重扫后自动移除"
+        );
+        assert!(
+            expanded_after_ack.contains(&cmd2),
+            "仍在途回执 cmd-2 必须继续受保护"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_defense_fs_lock_prevents_zombie_inode_reinsertion_under_concurrent_churn() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("xdr-fs-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        struct InodeTracker {
+            live: HashSet<u64>,
+            retired: HashSet<u64>,
+        }
+
+        let file_paths: Vec<PathBuf> = (0..4).map(|i| dir.join(format!("state-{i}.dat"))).collect();
+        let mut initial_live = HashSet::new();
+        for p in &file_paths {
+            fs::write(p, b"init").unwrap();
+            initial_live.insert(fs::metadata(p).unwrap().ino());
+        }
+
+        let tracker = Arc::new(Mutex::new(InodeTracker {
+            live: initial_live,
+            retired: HashSet::new(),
+        }));
+        let done = Arc::new(AtomicBool::new(false));
+        let snapshots_taken = Arc::new(AtomicUsize::new(0));
+
+        // 启动 4 个并发状态文件写线程：持 SELF_DEFENSE_FS_LOCK 读锁执行高频原子 rename 与 unlink
+        let mut writers = Vec::new();
+        for (idx, target) in file_paths.iter().cloned().enumerate() {
+            let tracker = Arc::clone(&tracker);
+            writers.push(std::thread::spawn(move || {
+                for iter in 0..80u32 {
+                    let _fs_read = acquire_self_defense_fs_read();
+                    let old_ino = fs::metadata(&target).ok().map(|m| m.ino());
+                    if iter % 5 == 3 && old_ino.is_some() {
+                        fs::remove_file(&target).unwrap();
+                        let mut tr = tracker.lock().unwrap();
+                        if let Some(old) = old_ino {
+                            tr.live.remove(&old);
+                            tr.retired.insert(old);
+                        }
+                    } else {
+                        let tmp = target.with_extension(format!("tmp.{idx}.{iter}"));
+                        fs::write(&tmp, format!("v-{idx}-{iter}")).unwrap();
+                        let new_ino = fs::metadata(&tmp).unwrap().ino();
+                        fs::rename(&tmp, &target).unwrap();
+                        let mut tr = tracker.lock().unwrap();
+                        if let Some(old) = old_ino {
+                            tr.live.remove(&old);
+                            tr.retired.insert(old);
+                        }
+                        tr.retired.remove(&new_ino);
+                        tr.live.insert(new_ino);
+                    }
+                }
+            }));
+        }
+
+        // 启动 1 个并发刷新线程：持 SELF_DEFENSE_FS_LOCK 写锁执行全量 stat 快照，验证绝不出现已释放的 zombie inode
+        let refresher_tracker = Arc::clone(&tracker);
+        let refresher_done = Arc::clone(&done);
+        let refresher_paths = file_paths.clone();
+        let refresher_count = Arc::clone(&snapshots_taken);
+        let refresher = std::thread::spawn(move || {
+            while !refresher_done.load(Ordering::Acquire) {
+                let _fs_write = acquire_self_defense_fs_write();
+                let mut snap = HashSet::new();
+                for p in &refresher_paths {
+                    if let Ok(meta) = fs::metadata(p) {
+                        snap.insert(meta.ino());
+                    }
+                }
+                let tr = refresher_tracker.lock().unwrap();
+                assert_eq!(
+                    snap, tr.live,
+                    "持写锁快照必须与当前存活文件 inode 集合完全一致"
+                );
+                assert!(
+                    snap.is_disjoint(&tr.retired),
+                    "持写锁快照绝不能包含已被 rename/unlink 释放的 zombie inode"
+                );
+                drop(tr);
+                refresher_count.fetch_add(1, Ordering::Relaxed);
+                std::thread::yield_now();
+            }
+        });
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        refresher.join().unwrap();
+        assert!(
+            snapshots_taken.load(Ordering::Relaxed) > 0,
+            "并发压测期间必须实际执行了至少一次写锁快照"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

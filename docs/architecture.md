@@ -28,7 +28,7 @@
 │   │   ├── bpf/                       # 双组纯 CO-RE C（Dual BSD/GPL：H1 4.18+ 遥测 + H2 5.17+ 可睡眠 TASK_STORAGE + 全挂点 bpf_loop BPF-LSM）
 │   │   ├── status-ipc/                # 极简只读本机状态 IPC 库（xdr-host-status-ipc）
 │   │   ├── tray/                      # 独立非特权桌面状态托盘（xdr-tray，独占 GUI/DBus 依赖）
-│   │   ├── agent/                     # 纯后台特权守护进程（xdr-agent，零 GUI 依赖，Conntrack NAT / Community ID v1 / Windows 4624-4647 / 容器取件 / XDR_GROUP 作用域验签 / 只读 imaExecBlockAvailable）
+│   │   ├── agent/                     # 纯后台特权守护进程（xdr-agent，零 GUI 依赖，Conntrack NAT / Community ID v1 / Windows 4624-4647 / 容器取件 / XDR_GROUP / 只读 imaExecBlockAvailable / 防 ABA hostIsolated / VFS PROTECTED_INODES 同步）
 │   │   └── deploy/                    # 主机受控卸载脚本（uninstall.sh / uninstall.ps1）
 │   ├── app/                           # 应用防护面（已落地：四语言深度进程内 RASP，零主机/网关耦合；统一收口 TrustedProxyExtractor、XFF 优先保留与 XDR_GROUP）
 │   │   └── rasp-{python,go,java,node}/# 四段同构骨架（context/ + sinks_common/ + detectors_vm/ + bridge/）
@@ -39,7 +39,7 @@
 │
 ├── master/                            # [Tier 3 控制与汇聚面层]（已落地：100% 确定性零 AI/LLM、零私钥零外部 TIP 凭据，#![forbid(unsafe_code)]）
 │   ├── ctl/                           # 离线零信任密钥仪式、三平面策略防自锁预检（含 --scope-{service,group,agent} 与 blocked_client_cidrs）与原样字节联署工具（xdr-ctl）
-│   └── server/                        # 多级确定性控制汇聚节点（xdr-master：四通道隔离、Admin 回执查询、版本优先分作用域隔离与级联清理、级联看门狗、跨机关联、>=90% 噪声折损）
+│   └── server/                        # 多级确定性控制汇聚节点（xdr-master：四通道隔离、Admin 回执查询与跨级确认隔离态对账、版本优先分作用域隔离与级联清理、级联看门狗、跨机关联、>=90% 噪声折损）
 │
 ├── docs/                              # 架构规范（architecture.md）、开放协议契约（protocol.md）与演进调研/对抗审查台账（research/）
 └── openspec/                          # 全仓唯一规格与架构设计权威（8 大正交权威能力面 specs/）
@@ -120,11 +120,11 @@ flowchart TD
 
 | 层次与路径 | 职责定位 | 已落地形态与技术栈 | 共享底座复用方式 |
 | --- | --- | --- | --- |
-| [`planes/host/`](../planes/host/README.md) | **主机层防护**（已落地） | `xdr-agent`（Rust 守护进程，支持 `XDR_GROUP` 作用域验签与 Linux 只读 `Health.imaExecBlockAvailable` 零副作用探测）、双组纯 CO-RE C（`Dual BSD/GPL`：H1 4.18+ 遥测与 H2 5.17+ 可睡眠 `TASK_STORAGE` + 全挂点 `bpf_loop` BPF-LSM）、`xdr-tray`、`xdr-host-status-ipc`、`deploy` | `crates/xdr-{proto,spool,safepath,lsm-policy}` |
+| [`planes/host/`](../planes/host/README.md) | **主机层防护**（已落地） | `xdr-agent`（Rust 守护进程，支持 `XDR_GROUP` 作用域验签、Linux 只读 `Health.imaExecBlockAvailable` 零副作用探测、防 ABA 非阻塞 `Health.hostIsolated` 及内核/用户态协同 `PROTECTED_INODES` 生命周期同步）、双组纯 CO-RE C（`Dual BSD/GPL`：H1 4.18+ 遥测与 H2 5.17+ 可睡眠 `TASK_STORAGE` + 全挂点 `bpf_loop` BPF-LSM）、`xdr-tray`、`xdr-host-status-ipc`、`deploy` | `crates/xdr-{proto,spool,safepath,lsm-policy}` |
 | [`planes/app/`](../planes/app/README.md) | **应用层多语言深度 RASP**（已落地） | 四语言进程内深度 RASP（`rasp-python`、`rasp-go` `CGO_ENABLED=0`+`wazero` 解释器+`-toolexec` 织入器、`rasp-java` OW2 ASM+纯 Rust JNI+Loom 安全、`rasp-node` ESM 虚拟模块包装+CJS+N-API v8），四段同构 `context/ + sinks_common/ + detectors_vm/ + bridge/`；移除中间件对 XFF 首跳的盲信，优先保留 `X-Forwarded-For` 右侧跳并经 `TAG_PEER_IP` 统一收口至共享 `TrustedProxyExtractor` 与 `blocked_client_cidrs` | `crates/xdr-appsec-engine`（native+wasm32）+ `crates/xdr-appsec-ffi`（集中 `TrustedProxyExtractor` + 独立 OTLP/DSSE + `XDR_GROUP`，零主机/网关耦合） |
 | `planes/gateway/` | **独立进程外协议网关防护**（已落地） | `planes/gateway/guard`（`xdr-gateway-guard`，纯 Rust `#![forbid(unsafe_code)]`）：支持 HTTP/1.1（规范化路由、防走私与逐跳头剥离、读体前 `blocked_client_cidrs` 前置阻断、有界增量体 `413` 门控）、FastCGI（`FCGI_KEEP_CONN` 多请求完整检测、头阶段 `blocked_client_cidrs`、两跳代理信任链与 `FCGI_CANT_MPX_CONN`）与 MySQL/MariaDB 线协议（`HandshakeV10` 剥离 `CLIENT_COMPRESS`/`CLIENT_SSL`/`CLIENT_ZSTD`/`CLIENT_QUERY_ATTRIBUTES`、同步写与有界多包重组、真实 `SqlDialect::MySql` 词法拦截）；基于 `TrustedProxyExtractor` 实施反 XFF 投毒与 `L0` 降级，支持 `XDR_GROUP`，HTTP/FastCGI 严禁伪造 SQL/Shell | `crates/xdr-{proto,appsec-engine,appsec-ffi}`（直接复用 3×3 零信任控制/数据底座、持久化回执与 DSSE `SET_WORKLOAD_ISOLATION`，零 RASP/主机耦合） |
 | [`planes/network/`](../planes/network/README.md) | **纯旁路网络入侵检测 NDR**（已落地） | `xdr-ndr-sensor`（纯只读旁路，零主动发包/零抗 DoS 丢包）：Linux `AF_PACKET TPACKET_V3` 单 RX 环多 Worker 对称分流 + 全平台 `.pcap`/`.pcapng` 离线 `replay`、精确配置端点自流量过滤、85%/15% 高危钉扎 `PcapRing` + `CarvedVault`、BSD-3-Clause `JA4` + RFC 9001/9369 QUIC Initial + O(1) LRU *Whisper*/*HyperVision*（含 `beacon_exclude_endpoints`）与 `XDR_GROUP` 作用域验签 | `crates/xdr-{proto,spool,safepath,netsec-engine}` |
-| [`master/`](../master/README.md) | **100% 确定性多级控制与汇聚面**（已落地） | `xdr-ctl`（离线零信任签名与三平面策略预检 CLI，支持互斥 `--scope-{service,group,agent}` 与 `blocked_client_cidrs` 校验）+ `xdr-master`（四通道物理隔离、持久化 mTLS 身份绑定、零私钥加密预检与前向单调分环熔断、Admin 只读回执单查/批量查询、版本优先分作用域策略隔离持久化与级联清理、子树 `app_name`/`group` 跨级路由、全表配额隔离跨机/跨面双向因果缝合、确定性误报消减与 `>=90%` `RegionalHoldBuffer` 噪声折损、北向分层 `xdr-spool` 导出及 `A->B->C->D` 级联看门狗与反 SSRF 同域 `ActiveBackChecker`） | `crates/xdr-{proto,spool,safepath,lsm-policy,appsec-engine,netsec-engine}` |
+| [`master/`](../master/README.md) | **100% 确定性多级控制与汇聚面**（已落地） | `xdr-ctl`（离线零信任签名与三平面策略预检 CLI，支持互斥 `--scope-{service,group,agent}` 与 `blocked_client_cidrs` 校验）+ `xdr-master`（四通道物理隔离、持久化 mTLS 身份绑定、零私钥加密预检与前向单调分环熔断、Admin 只读回执单查/批量查询及 `/v1/admin/{fleet,routes}` 跨级确认隔离态透出、版本优先分作用域策略隔离持久化与级联清理、子树 `app_name`/`group` 与隔离态跨级路由、全表配额隔离跨机/跨面双向因果缝合、确定性误报消减与 `>=90%` `RegionalHoldBuffer` 噪声折损、北向分层 `xdr-spool` 导出及 `A->B->C->D` 级联看门狗与反 SSRF 同域 `ActiveBackChecker`） | `crates/xdr-{proto,spool,safepath,lsm-policy,appsec-engine,netsec-engine}` |
 | `planes/cloud/` 与后续按需扩展 | **后续按需立项扩展**（零空壳原则） | K8s Admission Webhook 与容器微隔离协同、可选 `OpenTIVec` 访客身份套件、网关后端 TLS/PostgreSQL 扩展、多轮有状态 AI/MCP 工具清单钉扎与 CaMeL 能力护栏、无侵入 TLS `uprobe` | 走 OpenSpec `propose` + Gate R1/R2 独立立项 |
 
 ## 3. 数据面与控制面正交解耦及多级隔离网域拓扑（`direct` vs `master` `A -> B -> C -> D`）

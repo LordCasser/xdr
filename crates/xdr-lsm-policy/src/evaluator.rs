@@ -42,6 +42,12 @@ pub struct SimCall {
     pub target_pid: Option<u32>,
     pub signal: i32,
     pub target_inode: Option<ProtectedInode>,
+    /// `FileRename` 源路径（`old_dentry->d_inode`），用于 1:1 镜像 `agent_tgid` 原子替换接力保护
+    pub source_inode: Option<ProtectedInode>,
+    /// 目标文件当前硬链接计数（缺省 `None` 视为 `1`；自升级硬链接 `.prev` 时为 `2`）
+    pub target_nlink: Option<u32>,
+    /// 目标 inode 是否为目录（目录永不被 `unlink`/`rename` 文件逻辑摘除）
+    pub target_is_dir: bool,
 }
 
 impl Default for SimCall {
@@ -65,6 +71,9 @@ impl Default for SimCall {
             target_pid: None,
             signal: 0,
             target_inode: None,
+            source_inode: None,
+            target_nlink: None,
+            target_is_dir: false,
         }
     }
 }
@@ -125,6 +134,10 @@ impl PolicySimulator {
         self.protected_inodes.insert(inode);
     }
 
+    pub fn is_inode_protected(&self, inode: ProtectedInode) -> bool {
+        self.protected_inodes.contains(&inode)
+    }
+
     /// 模拟内核双槽（Inactive Bank -> Active Bank）零空窗原子策略切换（含双槽 CIDR/路径集合同步翻转）。
     pub fn swap_policy(&mut self, compiled: &CompiledPolicy) {
         let next_bank = if self.cfg.active_bank == 0 { 1 } else { 0 };
@@ -178,6 +191,39 @@ impl PolicySimulator {
 
     /// 按与 `xdr_lsm.bpf.c` 完全一致的顺序执行自保护判定、状态继承、策略子句扫描与放行后身份提交。
     pub fn evaluate(&mut self, call: &SimCall) -> EvalOutcome {
+        // 0. 镜像内核 lsm_inode_{unlink,rename}：全模式（含 MODE_DISABLED）下对 agent_tgid
+        // 执行零窗口 PROTECTED_INODES 接力与旧键清理，并立即放行。
+        if self.cfg.agent_tgid != 0
+            && call.pid == self.cfg.agent_tgid
+            && matches!(call.hook_id, abi::HOOK_FILE_UNLINK | abi::HOOK_FILE_RENAME)
+        {
+            let can_delete = !call.target_is_dir && call.target_nlink.unwrap_or(1) <= 1;
+            if let Some(target_ino) = call.target_inode {
+                match call.hook_id {
+                    abi::HOOK_FILE_UNLINK if can_delete => {
+                        self.protected_inodes.remove(&target_ino);
+                    }
+                    abi::HOOK_FILE_RENAME
+                        if call.source_inode != Some(target_ino)
+                            && self.protected_inodes.contains(&target_ino) =>
+                    {
+                        if let Some(src_ino) = call.source_inode {
+                            self.protected_inodes.insert(src_ino);
+                        }
+                        if can_delete {
+                            self.protected_inodes.remove(&target_ino);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return EvalOutcome {
+                ret_errno: 0,
+                sigkilled: false,
+                audit_event: None,
+            };
+        }
+
         if self.cfg.protection_mode == abi::MODE_DISABLED {
             return EvalOutcome {
                 ret_errno: 0,
@@ -227,18 +273,24 @@ impl PolicySimulator {
             };
         }
 
-        // 4. 受保护文件 Inode 自保护检查（写 / 删除 / 重命名）
+        // 4. 受保护文件 Inode 自保护检查（写 / 删除 / 重命名；rename 同步校验 source_inode 与 target_inode）
         let mutates_file = match call.hook_id {
             abi::HOOK_FILE_OPEN => (call.access_ops & (abi::ACC_WRITE | abi::ACC_APPEND)) != 0,
             abi::HOOK_FILE_UNLINK | abi::HOOK_FILE_RENAME => true,
             _ => false,
         };
+        let protected_hit = call
+            .target_inode
+            .is_some_and(|ino| self.protected_inodes.contains(&ino))
+            || (call.hook_id == abi::HOOK_FILE_RENAME
+                && call
+                    .source_inode
+                    .is_some_and(|ino| self.protected_inodes.contains(&ino)));
         if mutates_file
             && self.cfg.protection_mode == abi::MODE_ENFORCING
             && (self.cfg.self_defense_flags & abi::SD_PROTECT_FILES) != 0
             && (self.cfg.agent_tgid == 0 || call.pid != self.cfg.agent_tgid)
-            && let Some(ino) = call.target_inode
-            && self.protected_inodes.contains(&ino)
+            && protected_hit
         {
             let ev = self.make_audit_event(
                 call,
@@ -3358,5 +3410,172 @@ mod tests {
                 assert_eq!(follow_up.ret_errno, 0);
             }
         }
+    }
+
+    #[test]
+    fn agent_vfs_rename_and_unlink_maintain_protected_inodes_without_stale_reuse_eperm() {
+        let agent_tgid = 4242;
+        let sibling_pid = 8888;
+        let dev = (253u64 << 20) | 3;
+
+        let mut policy = LsmPolicy {
+            version: 1,
+            mode: ProtectionMode::Enforcing,
+            self_defense: SelfDefenseConfig::default(),
+            network_sets: BTreeMap::new(),
+            path_sets: BTreeMap::new(),
+            rules: Vec::new(),
+        };
+        let mut sim = PolicySimulator::new(agent_tgid);
+        sim.swap_policy(&compile(&policy).unwrap());
+
+        let old_session = ProtectedInode { dev, ino: 1001 };
+        let new_session = ProtectedInode { dev, ino: 1002 };
+        let receipt_ino = ProtectedInode { dev, ino: 2001 };
+        let old_exe = ProtectedInode { dev, ino: 3001 };
+        let new_exe = ProtectedInode { dev, ino: 3002 };
+        let protected_dir = ProtectedInode { dev, ino: 4001 };
+        let spool_batch = ProtectedInode { dev, ino: 5001 };
+
+        sim.protect_inode(old_session);
+        sim.protect_inode(receipt_ino);
+        sim.protect_inode(old_exe);
+        sim.protect_inode(protected_dir);
+
+        // 1. Agent 原子 rename(session.pending -> session) 替换受保护文件（nlink=1）
+        let r_rename = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_RENAME,
+            pid: agent_tgid,
+            source_inode: Some(new_session),
+            target_inode: Some(old_session),
+            target_nlink: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(r_rename.ret_errno, 0);
+        assert!(
+            !sim.is_inode_protected(old_session),
+            "被覆盖的旧 session inode 必须立即摘除"
+        );
+        assert!(
+            sim.is_inode_protected(new_session),
+            "新替换的 session inode 必须零空窗受保护"
+        );
+
+        // 同分区兄弟进程（如 xdr-master）复用刚释放的 old_session ino 写入 .tmp -> 必须放行！
+        let sibling_reuse = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_OPEN,
+            pid: sibling_pid,
+            target_path: "/var/lib/xdr/master/.rollouts.json.tmp".into(),
+            access_ops: abi::ACC_WRITE,
+            target_inode: Some(old_session),
+            ..Default::default()
+        });
+        assert_eq!(sibling_reuse.ret_errno, 0);
+
+        // 外部进程尝试写打开新 session 或将受保护文件 rename 移走至新目标 -> 均必须立即返回 -EPERM！
+        let ext_new_session = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_OPEN,
+            pid: sibling_pid,
+            target_path: "/var/lib/xdr/agent/session".into(),
+            access_ops: abi::ACC_WRITE,
+            target_inode: Some(new_session),
+            ..Default::default()
+        });
+        assert_eq!(ext_new_session.ret_errno, abi::DEFAULT_ERRNO_EPERM);
+
+        let ext_move_protected = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_RENAME,
+            pid: sibling_pid,
+            target_path: "/tmp/stolen-session".into(),
+            source_inode: Some(new_session),
+            target_inode: None,
+            ..Default::default()
+        });
+        assert_eq!(ext_move_protected.ret_errno, abi::DEFAULT_ERRNO_EPERM);
+        assert_eq!(
+            abi::c_bytes_to_str(&ext_move_protected.audit_event.unwrap().rule_id),
+            "__self_defense_inode__"
+        );
+
+        // 2. Agent unlink(receipts/<id>) -> 摘除后兄弟进程（如 xdr-ndr-sensor）复用写入 spool/pending 必须放行
+        let r_unlink = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_UNLINK,
+            pid: agent_tgid,
+            target_inode: Some(receipt_ino),
+            target_nlink: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(r_unlink.ret_errno, 0);
+        assert!(!sim.is_inode_protected(receipt_ino));
+        let ndr_reuse = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_OPEN,
+            pid: sibling_pid,
+            target_path: "/var/lib/xdr/ndr/spool/pending".into(),
+            access_ops: abi::ACC_WRITE,
+            target_inode: Some(receipt_ino),
+            ..Default::default()
+        });
+        assert_eq!(ndr_reuse.ret_errno, 0);
+
+        // 3. 自升级 hard_link(exe, exe.prev) 后 rename(new, exe)（target_nlink=2）：新旧二进制均受保
+        let r_upgrade = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_RENAME,
+            pid: agent_tgid,
+            source_inode: Some(new_exe),
+            target_inode: Some(old_exe),
+            target_nlink: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(r_upgrade.ret_errno, 0);
+        assert!(sim.is_inode_protected(old_exe));
+        assert!(sim.is_inode_protected(new_exe));
+
+        // 4. 目录与非受保护普通 Spool .batch 重命名：目录绝不被摘除，普通 .batch 绝不塞入 Map
+        let r_dir = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_UNLINK,
+            pid: agent_tgid,
+            target_inode: Some(protected_dir),
+            target_is_dir: true,
+            target_nlink: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(r_dir.ret_errno, 0);
+        assert!(sim.is_inode_protected(protected_dir));
+
+        let r_batch = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_RENAME,
+            pid: agent_tgid,
+            source_inode: Some(spool_batch),
+            target_inode: None,
+            ..Default::default()
+        });
+        assert_eq!(r_batch.ret_errno, 0);
+        assert!(!sim.is_inode_protected(spool_batch));
+
+        // 5. MODE_DISABLED 下 Agent unlink/rename 仍维护 PROTECTED_INODES，切回 MODE_ENFORCING 后零僵尸表项
+        policy.version = 2;
+        policy.mode = ProtectionMode::Disabled;
+        sim.swap_policy(&compile(&policy).unwrap());
+        let r_disabled_unlink = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_UNLINK,
+            pid: agent_tgid,
+            target_inode: Some(new_session),
+            target_nlink: Some(1),
+            ..Default::default()
+        });
+        assert_eq!(r_disabled_unlink.ret_errno, 0);
+        assert!(!sim.is_inode_protected(new_session));
+
+        policy.version = 3;
+        policy.mode = ProtectionMode::Enforcing;
+        sim.swap_policy(&compile(&policy).unwrap());
+        let reuse_after_reenable = sim.evaluate(&SimCall {
+            hook_id: abi::HOOK_FILE_OPEN,
+            pid: sibling_pid,
+            access_ops: abi::ACC_WRITE,
+            target_inode: Some(new_session),
+            ..Default::default()
+        });
+        assert_eq!(reuse_after_reenable.ret_errno, 0);
     }
 }

@@ -133,9 +133,14 @@ impl TrustController {
         match candidate.pin_tofu_command_signer(offered) {
             Ok(true) => {
                 let to_save = candidate.clone();
-                match delivery::access(queue, move |spool| spool.save_trust_state(&to_save)).await {
+                match delivery::access(queue, move |spool| {
+                    let _fs_guard = policy::acquire_self_defense_fs_read();
+                    spool.save_trust_state(&to_save)
+                })
+                .await
+                {
                     Ok(()) => {
-                        policy_ctl.refresh_self_defense_inodes();
+                        policy_ctl.refresh_self_defense_inodes_async().await;
                         let root_ver = candidate.root_version();
                         let epoch = candidate.command_key_epoch();
                         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = candidate;
@@ -164,10 +169,13 @@ impl TrustController {
         let mut next = self.snapshot();
         let summary = next.apply_rotation(env, agent_id, now_unix)?;
         let to_save = next.clone();
-        delivery::access(queue, move |spool| spool.save_trust_state(&to_save))
-            .await
-            .map_err(|e| format!("持久化信任轮换状态 trust-state.json 失败：{e}"))?;
-        policy_ctl.refresh_self_defense_inodes();
+        delivery::access(queue, move |spool| {
+            let _fs_guard = policy::acquire_self_defense_fs_read();
+            spool.save_trust_state(&to_save)
+        })
+        .await
+        .map_err(|e| format!("持久化信任轮换状态 trust-state.json 失败：{e}"))?;
+        policy_ctl.refresh_self_defense_inodes_async().await;
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = next;
         queue
             .health
@@ -222,6 +230,7 @@ impl HotConfig {
         config_json: &str,
         config_version: u64,
         queue: &delivery::Queue,
+        policy_ctl: &policy::PolicyController,
     ) -> Result<(u64, &'static str), String> {
         let parsed = collector::Config::parse_strict(config_json, config_version)?;
 
@@ -246,9 +255,13 @@ impl HotConfig {
         };
 
         let to_save = next_session.clone();
-        delivery::access(queue, move |spool| spool.save_session(&to_save))
-            .await
-            .map_err(|err| format!("持久化热配置失败：{err}"))?;
+        delivery::access(queue, move |spool| {
+            let _fs_guard = policy::acquire_self_defense_fs_read();
+            spool.save_session(&to_save)
+        })
+        .await
+        .map_err(|err| format!("持久化热配置失败：{err}"))?;
+        policy_ctl.refresh_self_defense_inodes_async().await;
 
         respond::exec::set_allowed(parsed.allow_remote_exec);
         queue
@@ -266,14 +279,21 @@ impl HotConfig {
         agent_id: &str,
         group: &str,
         queue: &delivery::Queue,
+        policy_ctl: &policy::PolicyController,
     ) -> Result<(u64, &'static str), String> {
         let bundle = trust.verify_policy_bundle_with_context(
             env,
             host_scope_ctx(agent_id, group),
             POLICY_KIND_AGENT_CONFIG,
         )?;
-        self.apply_config_json(agent_id, &bundle.raw_policy, bundle.policy_version, queue)
-            .await
+        self.apply_config_json(
+            agent_id,
+            &bundle.raw_policy,
+            bundle.policy_version,
+            queue,
+            policy_ctl,
+        )
+        .await
     }
 
     /// 注册/轮询响应携带的 DSSE 配置包追平：仅当版本严格高于当前版本或本地尚无配置时应用。
@@ -284,6 +304,7 @@ impl HotConfig {
         agent_id: &str,
         group: &str,
         queue: &delivery::Queue,
+        policy_ctl: &policy::PolicyController,
     ) {
         let bundle = match trust.verify_policy_bundle_with_context(
             env,
@@ -301,7 +322,13 @@ impl HotConfig {
             return;
         }
         if let Err(e) = self
-            .apply_config_json(agent_id, &bundle.raw_policy, bundle.policy_version, queue)
+            .apply_config_json(
+                agent_id,
+                &bundle.raw_policy,
+                bundle.policy_version,
+                queue,
+                policy_ctl,
+            )
             .await
         {
             eprintln!("采集配置包未生效（保持当前运行配置）：{e}");
@@ -316,9 +343,10 @@ impl HotConfig {
         cmd: &pb::Command,
         trust: &TrustState,
         queue: &delivery::Queue,
+        policy_ctl: &policy::PolicyController,
     ) -> pb::CommandResult {
         let applied = if let Some(ref bundle_env) = cmd.dsse_bundle {
-            self.apply_signed_bundle(bundle_env, trust, agent_id, group, queue)
+            self.apply_signed_bundle(bundle_env, trust, agent_id, group, queue, policy_ctl)
                 .await
         } else if trust.policy_signer.is_some() {
             Err(
@@ -326,8 +354,14 @@ impl HotConfig {
                     .into(),
             )
         } else {
-            self.apply_config_json(agent_id, &cmd.config_json, cmd.config_version, queue)
-                .await
+            self.apply_config_json(
+                agent_id,
+                &cmd.config_json,
+                cmd.config_version,
+                queue,
+                policy_ctl,
+            )
+            .await
         };
 
         match applied {
@@ -443,6 +477,7 @@ fn load_bootstrap_root_trust_json() -> Result<Option<String>, String> {
 /// 初始化 `ControlMode::Static` 本地静态会话：复用或生成稳定 UUID `agent_id`，严格解析可选静态配置并持久化。
 async fn init_static_session(
     queue: &delivery::Queue,
+    policy_ctl: &policy::PolicyController,
     cached: Option<pb::RegisterResponse>,
     static_config_path: Option<&Path>,
 ) -> Result<pb::RegisterResponse, String> {
@@ -472,9 +507,13 @@ async fn init_static_session(
         ..Default::default()
     };
     let to_save = session.clone();
-    delivery::access(queue, move |spool| spool.save_session(&to_save))
-        .await
-        .map_err(|e| format!("持久化静态会话失败：{e}"))?;
+    delivery::access(queue, move |spool| {
+        let _fs_guard = policy::acquire_self_defense_fs_read();
+        spool.save_session(&to_save)
+    })
+    .await
+    .map_err(|e| format!("持久化静态会话失败：{e}"))?;
+    policy_ctl.refresh_self_defense_inodes_async().await;
     Ok(session)
 }
 
@@ -571,9 +610,12 @@ async fn agent() {
             }
             if trust_state != before {
                 let to_save = trust_state.clone();
-                delivery::access(&queue, move |spool| spool.save_trust_state(&to_save))
-                    .await
-                    .unwrap_or_else(|err| exit(&format!("持久化离线根信任配置失败：{err}")));
+                delivery::access(&queue, move |spool| {
+                    let _fs_guard = policy::acquire_self_defense_fs_read();
+                    spool.save_trust_state(&to_save)
+                })
+                .await
+                .unwrap_or_else(|err| exit(&format!("持久化离线根信任配置失败：{err}")));
             }
         }
         Ok(None) => {}
@@ -609,6 +651,13 @@ async fn agent() {
     status::provision();
     respond::netblock::restore();
     respond::restore_isolation();
+    let initial_isolated = tokio::task::spawn_blocking(respond::host_isolation_state)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    queue.health.set_host_isolated(initial_isolated);
+    policy_ctl.refresh_self_defense_inodes_async().await;
     tokio::spawn(status::serve(queue.health.clone()));
 
     // 5. 构造独立于控制面的数据面导出器（otlp-grpc / otlp-http / jsonl）
@@ -643,7 +692,14 @@ async fn agent() {
     // 6. 按控制面模式分派主循环
     match control_mode {
         ControlMode::Static => {
-            run_static_mode(&queue, cached, &mut exporter, keepalive_interval_secs).await;
+            run_static_mode(
+                &queue,
+                &policy_ctl,
+                cached,
+                &mut exporter,
+                keepalive_interval_secs,
+            )
+            .await;
         }
         ControlMode::Grpc => {
             let ep = control_endpoint.expect("gRPC 控制面端点已解析");
@@ -680,12 +736,13 @@ async fn agent() {
 
 async fn run_static_mode(
     queue: &delivery::Queue,
+    policy_ctl: &policy::PolicyController,
     cached: Option<pb::RegisterResponse>,
     exporter: &mut delivery::DataExporter,
     keepalive_interval_secs: u64,
 ) -> ! {
     let static_cfg_path = non_empty_env_str(xdr_proto::STATIC_CONFIG_PATH_ENV).map(PathBuf::from);
-    let session = init_static_session(queue, cached, static_cfg_path.as_deref())
+    let session = init_static_session(queue, policy_ctl, cached, static_cfg_path.as_deref())
         .await
         .unwrap_or_else(|err| exit(&err));
     eprintln!("静态模式就绪：本机身份 {}", session.agent_id);
@@ -733,7 +790,7 @@ async fn run_grpc_mode(
     tokio::pin!(stopping);
 
     loop {
-        refresh_collection(queue, &hot_config, &mut collector_task).await;
+        refresh_collection(queue, &hot_config, &policy_ctl, &mut collector_task).await;
         let registration = tokio::select! {
             result = register(control_endpoint, explicit_group) => result,
             received = &mut stopping => {
@@ -761,7 +818,11 @@ async fn run_grpc_mode(
                     continue;
                 }
                 if identity.as_ref().is_some_and(|id| id != &agent_id) {
-                    let retired = delivery::access(queue, |spool| spool.retire_identity()).await;
+                    let retired = delivery::access(queue, |spool| {
+                        let _fs_guard = policy::acquire_self_defense_fs_read();
+                        spool.retire_identity()
+                    })
+                    .await;
                     exit(&format!(
                         "服务端注册身份已变化（{} → {}），旧身份缓存移入隔离区：{retired:?}；重启后以新身份运行",
                         identity.as_deref().unwrap_or_default(),
@@ -791,7 +852,14 @@ async fn run_grpc_mode(
                 let trust_snap = trust.snapshot();
                 if let Some(ref cfg_env) = raw_session.config_bundle_dsse {
                     hot_config
-                        .sync_signed_bundle(cfg_env, &trust_snap, &agent_id, effective_group, queue)
+                        .sync_signed_bundle(
+                            cfg_env,
+                            &trust_snap,
+                            &agent_id,
+                            effective_group,
+                            queue,
+                            &policy_ctl,
+                        )
                         .await;
                 }
                 if let Some(ref pol_env) = raw_session.policy_bundle_dsse {
@@ -817,14 +885,21 @@ async fn run_grpc_mode(
                     .await
                     .unwrap_or(false);
                     if stale {
-                        let retired =
-                            delivery::access(queue, |spool| spool.retire_identity()).await;
+                        let retired = delivery::access(queue, |spool| {
+                            let _fs_guard = policy::acquire_self_defense_fs_read();
+                            spool.retire_identity()
+                        })
+                        .await;
                         eprintln!("检测到残留旧身份缓存，已移入隔离区：{retired:?}");
                     }
                     let snapshot = session.clone();
-                    delivery::access(queue, move |spool| spool.save_session(&snapshot))
-                        .await
-                        .unwrap_or_else(|err| exit(&format!("无法保存注册身份：{err}")));
+                    delivery::access(queue, move |spool| {
+                        let _fs_guard = policy::acquire_self_defense_fs_read();
+                        spool.save_session(&snapshot)
+                    })
+                    .await
+                    .unwrap_or_else(|err| exit(&format!("无法保存注册身份：{err}")));
+                    policy_ctl.refresh_self_defense_inodes_async().await;
                     identity = Some(agent_id.clone());
                     collector_task = Some(start_collection(queue, session.clone()));
                 }
@@ -903,7 +978,7 @@ async fn run_grpc_mode(
                             }
                             _ = tokio::time::sleep(Duration::from_millis(250)) => {
                                 reconcile_collector_stop(&hot_config, &mut collector_task);
-                                refresh_collection(queue, &hot_config, &mut collector_task).await;
+                                refresh_collection(queue, &hot_config, &policy_ctl, &mut collector_task).await;
                             }
                         }
                     }
@@ -956,7 +1031,7 @@ async fn run_https_json_mode(
     tokio::pin!(stopping);
 
     loop {
-        refresh_collection(queue, &hot_config, &mut collector_task).await;
+        refresh_collection(queue, &hot_config, &policy_ctl, &mut collector_task).await;
         let enrolled = tokio::select! {
             res = https_json_enroll(
                 &http_client,
@@ -992,7 +1067,11 @@ async fn run_https_json_mode(
         };
 
         if identity.as_ref().is_some_and(|id| id != &agent_id) {
-            let retired = delivery::access(queue, |spool| spool.retire_identity()).await;
+            let retired = delivery::access(queue, |spool| {
+                let _fs_guard = policy::acquire_self_defense_fs_read();
+                spool.retire_identity()
+            })
+            .await;
             exit(&format!(
                 "HTTPS-JSON 控制面注册身份已变化（{} → {}），旧身份缓存移入隔离区：{retired:?}；重启后以新身份运行",
                 identity.as_deref().unwrap_or_default(),
@@ -1011,13 +1090,21 @@ async fn run_https_json_mode(
             .await
             .unwrap_or(false);
             if stale {
-                let retired = delivery::access(queue, |spool| spool.retire_identity()).await;
+                let retired = delivery::access(queue, |spool| {
+                    let _fs_guard = policy::acquire_self_defense_fs_read();
+                    spool.retire_identity()
+                })
+                .await;
                 eprintln!("检测到残留旧身份缓存，已移入隔离区：{retired:?}");
             }
             let snapshot = session.clone();
-            delivery::access(queue, move |spool| spool.save_session(&snapshot))
-                .await
-                .unwrap_or_else(|err| exit(&format!("无法保存注册身份：{err}")));
+            delivery::access(queue, move |spool| {
+                let _fs_guard = policy::acquire_self_defense_fs_read();
+                spool.save_session(&snapshot)
+            })
+            .await
+            .unwrap_or_else(|err| exit(&format!("无法保存注册身份：{err}")));
+            policy_ctl.refresh_self_defense_inodes_async().await;
             identity = Some(agent_id.clone());
             collector_task = Some(start_collection(queue, session.clone()));
         }
@@ -1099,7 +1186,7 @@ async fn run_https_json_mode(
                     }
                     _ = tokio::time::sleep(Duration::from_millis(250)) => {
                         reconcile_collector_stop(&hot_config, &mut collector_task);
-                        refresh_collection(queue, &hot_config, &mut collector_task).await;
+                        refresh_collection(queue, &hot_config, &policy_ctl, &mut collector_task).await;
                     }
                 }
             }
@@ -1255,6 +1342,7 @@ async fn https_json_enroll(
                         &parsed.agent_id,
                         effective_group,
                         queue,
+                        policy_ctl,
                     )
                     .await;
             }
@@ -1293,6 +1381,7 @@ async fn https_json_control_loop(
     let max_poll = keepalive_interval_secs.clamp(1, 300);
     let mut interval_secs = initial_poll_secs.clamp(1, max_poll);
     loop {
+        ctx.queue.health.refresh_host_isolated().await;
         match https_json_poll_once(&http_client, &control_endpoint, &ctx).await {
             Ok(PollOutcome::Continue { next_poll_secs }) => {
                 interval_secs = next_poll_secs.clamp(1, max_poll);
@@ -1380,6 +1469,7 @@ async fn https_json_poll_once(
                         &ctx.agent_id,
                         &ctx.group,
                         &ctx.queue,
+                        &ctx.policy_ctl,
                     )
                     .await;
             }
@@ -1539,6 +1629,7 @@ pub(crate) struct Collection {
 async fn refresh_collection(
     queue: &delivery::Queue,
     hot_config: &HotConfig,
+    policy_ctl: &policy::PolicyController,
     collection: &mut Option<Collection>,
 ) {
     if !collection
@@ -1553,9 +1644,13 @@ async fn refresh_collection(
         Ok(Ok(())) if was_reconfiguring => {
             if let Some(session) = hot_config.snapshot() {
                 let snapshot = session.clone();
-                delivery::access(queue, move |spool| spool.save_session(&snapshot))
-                    .await
-                    .unwrap_or_else(|err| exit(&format!("保存采集配置失败：{err}")));
+                delivery::access(queue, move |spool| {
+                    let _fs_guard = policy::acquire_self_defense_fs_read();
+                    spool.save_session(&snapshot)
+                })
+                .await
+                .unwrap_or_else(|err| exit(&format!("保存采集配置失败：{err}")));
+                policy_ctl.refresh_self_defense_inodes_async().await;
                 *collection = Some(start_collection(queue, session));
             }
         }
@@ -1745,6 +1840,7 @@ async fn dispatch_dsse_envelope(ctx: &DispatchCtx, env: pb::DsseEnvelope) -> boo
                             &ctx.agent_id,
                             &ctx.group,
                             &ctx.queue,
+                            &ctx.policy_ctl,
                         )
                         .await
                     {
@@ -1805,14 +1901,19 @@ async fn record_safety_rejection(
     let id = ctx.agent_id.clone();
     let cid = command_id.to_string();
     match delivery::access(&ctx.queue, move |s| {
+        let _fs_guard = policy::acquire_self_defense_fs_read();
         s.receipts.reserve(&id, &cid, expires_unix)
     })
     .await
     {
         Ok(true) => {
+            ctx.policy_ctl.refresh_self_defense_inodes_async().await;
             let retained = result.clone();
-            if let Err(err) =
-                delivery::access(&ctx.queue, move |s| s.receipts.finish(retained)).await
+            if let Err(err) = delivery::access(&ctx.queue, move |s| {
+                let _fs_guard = policy::acquire_self_defense_fs_read();
+                s.receipts.finish(retained)
+            })
+            .await
             {
                 eprintln!(
                     "记录安全门控失败回执写盘异常（command_id={command_id}, agent_id={}），不发送未持久化回执：{err}",
@@ -1820,6 +1921,7 @@ async fn record_safety_rejection(
                 );
                 return true;
             }
+            ctx.policy_ctl.refresh_self_defense_inodes_async().await;
             if let Some(tx) = &ctx.stream_tx {
                 let _ = tx.send(result).await;
             }
@@ -1969,11 +2071,14 @@ async fn run_command(ctx: DispatchCtx, cmd: pb::Command, expires_unix: i64) -> b
     let id = ctx.agent_id.clone();
     let command = cmd.id.clone();
     match delivery::access(&ctx.queue, move |s| {
+        let _fs_guard = policy::acquire_self_defense_fs_read();
         s.receipts.reserve(&id, &command, expires_unix)
     })
     .await
     {
-        Ok(true) => (),
+        Ok(true) => {
+            ctx.policy_ctl.refresh_self_defense_inodes_async().await;
+        }
         Ok(false) => {
             eprintln!("指令已有执行记录，不重复执行: {}", cmd.id);
             return true;
@@ -1995,6 +2100,7 @@ async fn run_command(ctx: DispatchCtx, cmd: pb::Command, expires_unix: i64) -> b
                     &cmd,
                     &ctx.trust.snapshot(),
                     &ctx.queue,
+                    &ctx.policy_ctl,
                 )
                 .await
         }
@@ -2012,11 +2118,32 @@ async fn run_command(ctx: DispatchCtx, cmd: pb::Command, expires_unix: i64) -> b
         }
         _ => respond::execute(&ctx.agent_id, &cmd).await,
     };
+    match cmd.kind() {
+        pb::CommandKind::IsolateHost | pb::CommandKind::UnisolateHost => {
+            let fallback = (result.status == pb::command_result::Status::Succeeded as i32)
+                .then_some(cmd.kind() == pb::CommandKind::IsolateHost);
+            ctx.queue
+                .health
+                .refresh_host_isolated_after_command(fallback)
+                .await;
+            ctx.policy_ctl.refresh_self_defense_inodes_async().await;
+        }
+        pb::CommandKind::BlockNetwork | pb::CommandKind::UnblockNetwork => {
+            ctx.policy_ctl.refresh_self_defense_inodes_async().await;
+        }
+        _ => {}
+    }
     eprintln!("执行指令 {}: {}", cmd.id, result.detail);
     loop {
         let retained = result.clone();
-        match delivery::access(&ctx.queue, move |s| s.receipts.finish(retained)).await {
+        match delivery::access(&ctx.queue, move |s| {
+            let _fs_guard = policy::acquire_self_defense_fs_read();
+            s.receipts.finish(retained)
+        })
+        .await
+        {
             Ok(()) => {
+                ctx.policy_ctl.refresh_self_defense_inodes_async().await;
                 if let Some(stream) = &ctx.stream_tx {
                     let _ = stream.send(result).await;
                 }
@@ -2900,7 +3027,8 @@ mod command_tests {
             spool::Spool::open(&spool_dir, 8 << 20).unwrap(),
             health::Health::new(),
         );
-        let s1 = init_static_session(&queue, None, Some(&cfg_file))
+        let pol = test_policy_controller(&dir);
+        let s1 = init_static_session(&queue, &pol, None, Some(&cfg_file))
             .await
             .unwrap();
         assert!(uuid::Uuid::parse_str(&s1.agent_id).is_ok());
@@ -2908,7 +3036,7 @@ mod command_tests {
 
         // 模拟重启：复用稳定 UUID
         let cached = delivery::access(&queue, |s| s.session()).await.unwrap();
-        let s2 = init_static_session(&queue, cached, Some(&cfg_file))
+        let s2 = init_static_session(&queue, &pol, cached, Some(&cfg_file))
             .await
             .unwrap();
         assert_eq!(s2.agent_id, s1.agent_id);
@@ -2917,7 +3045,7 @@ mod command_tests {
         let bad_cfg = dir.join("broken.json");
         std::fs::write(&bad_cfg, "{not-valid").unwrap();
         assert!(
-            init_static_session(&queue, Some(s2.clone()), Some(&bad_cfg))
+            init_static_session(&queue, &pol, Some(s2.clone()), Some(&bad_cfg))
                 .await
                 .is_err()
         );
@@ -3744,7 +3872,7 @@ mod command_tests {
                 "未注册态 agent_config 必须拒绝 scope={rejected_scope:?}"
             );
             assert!(
-                hot.apply_signed_bundle(&env, &trust_state, "", "dmz-web", &queue)
+                hot.apply_signed_bundle(&env, &trust_state, "", "dmz-web", &queue, &pol)
                     .await
                     .is_err(),
                 "HotConfig::apply_signed_bundle 未注册态必须拒绝 scope={rejected_scope:?}"
@@ -4129,6 +4257,109 @@ mod command_tests {
             );
         }
 
+        drop(queue);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn state_mutations_refresh_self_defense_inodes_across_session_safety_reject_and_commands()
+    {
+        use std::sync::atomic::Ordering;
+
+        let (dir, queue) = test_queue();
+        let backend = policy::SimulatedKernelBackend::new(std::process::id());
+        let pol = policy::PolicyController::with_path_and_backend(
+            dir.join("lsm-policy.dsse.json"),
+            backend.clone(),
+        );
+        let trust = TrustController::new(TrustState::default());
+        let agent_id = uuid::Uuid::new_v4().to_string();
+        let hot = HotConfig::new(None);
+        let exp = unix_secs(std::time::SystemTime::now()).unwrap() + 3600;
+
+        // 1. init_static_session (save_session) 必须刷新自保护 Inode
+        let before_static = backend.refresh_calls.load(Ordering::SeqCst);
+        let static_sess = init_static_session(&queue, &pol, None, None).await.unwrap();
+        assert!(uuid::Uuid::parse_str(&static_sess.agent_id).is_ok());
+        assert_eq!(
+            backend.refresh_calls.load(Ordering::SeqCst),
+            before_static + 1,
+            "init_static_session 写盘 session 后必须刷新 PROTECTED_INODES"
+        );
+
+        // 2. HotConfig::apply_config_json (save_session) 必须刷新自保护 Inode
+        let before_cfg = backend.refresh_calls.load(Ordering::SeqCst);
+        hot.apply_config_json(
+            &agent_id,
+            r#"{"configVersion":2,"collectNetwork":false}"#,
+            2,
+            &queue,
+            &pol,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            backend.refresh_calls.load(Ordering::SeqCst),
+            before_cfg + 1,
+            "HotConfig::apply_config_json 写盘 session 后必须刷新 PROTECTED_INODES"
+        );
+
+        let (stream_tx, mut streamed) = tokio::sync::mpsc::channel(8);
+        let ctx = make_ctx(
+            &agent_id,
+            hot.clone(),
+            pol.clone(),
+            trust,
+            queue.clone(),
+            Some(stream_tx),
+        );
+
+        // 3. record_safety_rejection (reserve + finish) 必须刷新自保护 Inode（共 2 次）
+        let before_reject = backend.refresh_calls.load(Ordering::SeqCst);
+        let rej_cid = uuid::Uuid::new_v4().to_string();
+        assert!(record_safety_rejection(&ctx, &rej_cid, exp, "missing allowlist".into()).await);
+        let rej_res = streamed.recv().await.unwrap();
+        assert_eq!(rej_res.command_id, rej_cid);
+        assert_eq!(
+            backend.refresh_calls.load(Ordering::SeqCst),
+            before_reject + 2,
+            "record_safety_rejection 在 reserve 与 finish 后必须各刷新一次 PROTECTED_INODES"
+        );
+
+        // 4. run_command (reserve + finish) 必须刷新自保护 Inode
+        let before_cmd = backend.refresh_calls.load(Ordering::SeqCst);
+        let cmd = pb::Command {
+            id: uuid::Uuid::new_v4().to_string(),
+            kind: pb::CommandKind::KillProcess as i32,
+            pid: 0,
+            ..Default::default()
+        };
+        assert!(run_command(ctx.clone(), cmd, exp).await);
+        let _ = streamed.recv().await.unwrap();
+        assert_eq!(
+            backend.refresh_calls.load(Ordering::SeqCst),
+            before_cmd + 2,
+            "普通指令在 reserve 与 finish 后必须各刷新一次 PROTECTED_INODES"
+        );
+
+        // 5. IsolateHost 与 BlockNetwork 在执行后（finish 前）还必须额外触发一次自保护刷新（reserve + post-exec + finish = 3 次）
+        for kind in [pb::CommandKind::IsolateHost, pb::CommandKind::BlockNetwork] {
+            let before = backend.refresh_calls.load(Ordering::SeqCst);
+            let c = pb::Command {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: kind as i32,
+                ..Default::default()
+            };
+            assert!(run_command(ctx.clone(), c, exp).await);
+            let _ = streamed.recv().await.unwrap();
+            assert_eq!(
+                backend.refresh_calls.load(Ordering::SeqCst),
+                before + 3,
+                "{kind:?} 必须在 reserve、执行后与 finish 各刷新一次 PROTECTED_INODES"
+            );
+        }
+
+        drop(ctx);
         drop(queue);
         std::fs::remove_dir_all(dir).unwrap();
     }

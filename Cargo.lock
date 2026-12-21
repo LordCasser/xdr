@@ -2645,6 +2645,7 @@ name = "xdr-agent"
 version = "0.1.3"
 dependencies = [
  "aya",
+ "aya-obj",
  "bytes",
  "ed25519-dalek",
  "ferrisetw",

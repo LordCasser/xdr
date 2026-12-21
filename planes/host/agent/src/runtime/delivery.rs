@@ -694,8 +694,20 @@ pub async fn upload_receipts_once(
     agent: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let id = agent.to_owned();
-    let pending = access(queue, move |s| s.receipts.pending(&id)).await?;
+    let (pending_res, quarantined_foreign) = access(queue, move |s| {
+        let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+        let before = s.receipts.stats().pending;
+        let res = s.receipts.pending(&id);
+        let moved = s.receipts.stats().pending != before;
+        Ok((res, moved))
+    })
+    .await?;
+    if quarantined_foreign {
+        crate::policy::refresh_loaded_self_defense_inodes_async().await;
+    }
+    let pending = pending_res?;
     let mut first: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    let mut dirty = false;
     for result in pending {
         let command = result.command_id.clone();
         let id = agent.to_owned();
@@ -706,25 +718,43 @@ pub async fn upload_receipts_once(
         .await;
         let outcome: Result<(), Box<dyn std::error::Error + Send + Sync>> = match sent {
             Ok(Ok(ack)) if ack.get_ref().command_id == command => {
-                access(queue, move |s| s.receipts.acknowledge(&id, &command))
-                    .await
-                    .map_err(Into::into)
+                let res = access(queue, move |s| {
+                    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+                    s.receipts.acknowledge(&id, &command)
+                })
+                .await;
+                if res.is_ok() {
+                    dirty = true;
+                }
+                res.map_err(Into::into)
             }
             Ok(Ok(_)) => Err(io::Error::other("服务端确认的指令不匹配，保留回执").into()),
             // 未实现独立回执接口的精简控制面：结果已顺着指令流回过一份，本地记录不再重传
             Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {
-                access(queue, move |s| s.receipts.acknowledge(&id, &command))
-                    .await
-                    .map_err(Into::into)
+                let res = access(queue, move |s| {
+                    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+                    s.receipts.acknowledge(&id, &command)
+                })
+                .await;
+                if res.is_ok() {
+                    dirty = true;
+                }
+                res.map_err(Into::into)
             }
             Ok(Err(status)) if receipt_rejected(status.code()) => {
                 eprintln!(
                     "服务端拒收回执 {command}（{}），移入隔离区",
                     status.message()
                 );
-                access(queue, move |s| s.receipts.reject(&id, &command))
-                    .await
-                    .map_err(Into::into)
+                let res = access(queue, move |s| {
+                    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+                    s.receipts.reject(&id, &command)
+                })
+                .await;
+                if res.is_ok() {
+                    dirty = true;
+                }
+                res.map_err(Into::into)
             }
             Ok(Err(status)) => Err(status.into()),
             Err(elapsed) => Err(elapsed.into()),
@@ -732,6 +762,9 @@ pub async fn upload_receipts_once(
         if let Err(err) = outcome {
             first.get_or_insert(err);
         }
+    }
+    if dirty {
+        crate::policy::refresh_loaded_self_defense_inodes_async().await;
     }
     first.map_or(Ok(()), Err)
 }
@@ -746,7 +779,18 @@ pub async fn upload_receipts_http_once(
     agent: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let id = agent.to_owned();
-    let pending = access(queue, move |s| s.receipts.pending(&id)).await?;
+    let (pending_res, quarantined_foreign) = access(queue, move |s| {
+        let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+        let before = s.receipts.stats().pending;
+        let res = s.receipts.pending(&id);
+        let moved = s.receipts.stats().pending != before;
+        Ok((res, moved))
+    })
+    .await?;
+    if quarantined_foreign {
+        crate::policy::refresh_loaded_self_defense_inodes_async().await;
+    }
+    let pending = pending_res?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -772,20 +816,52 @@ pub async fn upload_receipts_http_once(
     let ack: HttpReceiptsResponse = serde_json::from_slice(&resp.body)?;
 
     let mut settled = BTreeSet::new();
+    let mut dirty = false;
+    let mut settle_err: Option<io::Error> = None;
     for cmd_id in ack.acked_command_ids {
         if sent_ids.contains(&cmd_id) && settled.insert(cmd_id.clone()) {
             let id = agent.to_owned();
             let cid = cmd_id.clone();
-            access(queue, move |s| s.receipts.acknowledge(&id, &cid)).await?;
+            match access(queue, move |s| {
+                let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+                s.receipts.acknowledge(&id, &cid)
+            })
+            .await
+            {
+                Ok(()) => dirty = true,
+                Err(err) => {
+                    settle_err = Some(err);
+                    break;
+                }
+            }
         }
     }
-    for cmd_id in ack.rejected_command_ids {
-        if sent_ids.contains(&cmd_id) && settled.insert(cmd_id.clone()) {
-            eprintln!("HTTPS-JSON 控制面拒收回执 {cmd_id}，移入隔离区");
-            let id = agent.to_owned();
-            let cid = cmd_id.clone();
-            access(queue, move |s| s.receipts.reject(&id, &cid)).await?;
+    if settle_err.is_none() {
+        for cmd_id in ack.rejected_command_ids {
+            if sent_ids.contains(&cmd_id) && settled.insert(cmd_id.clone()) {
+                eprintln!("HTTPS-JSON 控制面拒收回执 {cmd_id}，移入隔离区");
+                let id = agent.to_owned();
+                let cid = cmd_id.clone();
+                match access(queue, move |s| {
+                    let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+                    s.receipts.reject(&id, &cid)
+                })
+                .await
+                {
+                    Ok(()) => dirty = true,
+                    Err(err) => {
+                        settle_err = Some(err);
+                        break;
+                    }
+                }
+            }
         }
+    }
+    if dirty {
+        crate::policy::refresh_loaded_self_defense_inodes_async().await;
+    }
+    if let Some(err) = settle_err {
+        return Err(err.into());
     }
 
     if settled.len() < sent_ids.len() {

@@ -626,26 +626,51 @@ mod platform {
     pub fn save() -> String {
         let write = || -> Result<(), String> {
             let table = nft(&["list", "table", "inet", TABLE], None)?;
-            let path = saved();
-            let tmp = path.with_extension("nft.tmp");
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&tmp)
-                    .map_err(|e| e.to_string())?;
-                f.write_all(table.as_bytes()).map_err(|e| e.to_string())?;
-                f.sync_all().map_err(|e| e.to_string())?;
-            }
-            std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+            save_table_atomic(&saved(), &table)
         };
         match write() {
             Ok(()) => String::new(),
             Err(e) => format!("；规则未能落盘（{e}），主机重启后不会保留"),
         }
+    }
+
+    fn save_table_atomic(path: &std::path::Path, table: &str) -> Result<(), String> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let parent = path
+            .parent()
+            .ok_or_else(|| "网络封锁状态目录无效".to_string())?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err("网络封锁状态路径不能为符号链接或非普通文件".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+
+        let _fs_guard = crate::policy::acquire_self_defense_fs_read();
+        let tmp = path.with_extension(format!("nft.tmp.{}", uuid::Uuid::new_v4()));
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(table.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, path)?;
+            if let Ok(dir_fd) = std::fs::File::open(parent) {
+                let _ = dir_fd.sync_all();
+            }
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_res.map_err(|e| e.to_string())
     }
 
     /// 内核里没有封锁表、落盘副本在：原样载入。表已存在（agent 重启而主机没重启）不动它

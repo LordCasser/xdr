@@ -6,7 +6,27 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// 周期性核对主机防火墙隔离状态的缓存 TTL，避免高频心跳重复派生 `nft` / WFP 会话
+const HOST_ISOLATION_PROBE_TTL: Duration = Duration::from_secs(5);
+/// 单次异步隔离态探测超时上限，超时时保留上次已知值，绝不误清为 `false`
+const HOST_ISOLATION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct HostIsolationProbeState {
+    in_flight: bool,
+    last_probe: Option<Instant>,
+}
+
+struct HostIsolationInFlightGuard(Arc<Mutex<HostIsolationProbeState>>);
+
+impl Drop for HostIsolationInFlightGuard {
+    fn drop(&mut self) {
+        let mut st = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = false;
+    }
+}
 
 /// 降级原因上限（字节）
 #[cfg(target_os = "linux")]
@@ -89,6 +109,9 @@ pub struct Health {
     active_lsm_rules: AtomicU64,
     lsm_kernel_attached: AtomicBool,
     ima_exec_block_available: AtomicBool,
+    host_isolated: AtomicBool,
+    host_isolation_gen: AtomicU64,
+    host_isolation_probe: Arc<Mutex<HostIsolationProbeState>>,
     lsm_degrade_reason: Mutex<Option<String>>,
     policy_integrity_tampered: AtomicBool,
     bytes: AtomicU64,
@@ -121,6 +144,7 @@ struct Snapshot {
     active_lsm_rules: u64,
     lsm_kernel_attached: bool,
     ima_exec_block_available: bool,
+    host_isolated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     lsm_degrade_reason: Option<String>,
     policy_integrity_tampered: bool,
@@ -158,6 +182,9 @@ impl Health {
             active_lsm_rules: AtomicU64::new(0),
             lsm_kernel_attached: AtomicBool::new(false),
             ima_exec_block_available: AtomicBool::new(false),
+            host_isolated: AtomicBool::new(false),
+            host_isolation_gen: AtomicU64::new(0),
+            host_isolation_probe: Arc::new(Mutex::new(HostIsolationProbeState::default())),
             lsm_degrade_reason: Mutex::new(None),
             policy_integrity_tampered: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
@@ -302,6 +329,127 @@ impl Health {
     pub fn set_ima_exec_block_available(&self, available: bool) {
         self.ima_exec_block_available
             .store(available, Ordering::Relaxed);
+    }
+
+    /// 显式设置主机隔离状态并递增防 ABA 单调代次，自动作废任意在途的旧代次周期探测结果。
+    pub fn set_host_isolated(&self, isolated: bool) {
+        let _guard = self
+            .host_isolation_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.host_isolation_gen.fetch_add(1, Ordering::AcqRel);
+        self.host_isolated.store(isolated, Ordering::Release);
+    }
+
+    /// 无阻塞读取最近一次确认的主机隔离状态（用于同步生成 `Health` 快照，绝不阻塞异步运行时）。
+    pub fn host_isolated(&self) -> bool {
+        self.host_isolated.load(Ordering::Acquire)
+    }
+
+    /// 异步核对本机防火墙隔离状态：
+    /// - `force == false` 时受单飞槽位与 5 秒 TTL 节流保护；
+    /// - `force == true` 时立即递增代次作废旧在途周期探测并强制发起一次新探测；
+    /// - 若探测在途期间有更新代次的写入到达（`host_isolation_gen` 已前进），丢弃过时结果防止 ABA 覆写；
+    /// - 若探测返回 `None`（`Unknown`）或超时，若有 `fallback_on_unknown`（仅在隔离指令明确成功时传入）则使用兜底值，否则保留上次已知值绝不误清为 `false`。
+    pub async fn refresh_host_isolated_with<F>(
+        &self,
+        force: bool,
+        fallback_on_unknown: Option<bool>,
+        probe: F,
+    ) where
+        F: FnOnce() -> Option<bool> + Send + 'static,
+    {
+        self.refresh_host_isolated_with_timeout(
+            force,
+            fallback_on_unknown,
+            HOST_ISOLATION_PROBE_TIMEOUT,
+            probe,
+        )
+        .await;
+    }
+
+    async fn refresh_host_isolated_with_timeout<F>(
+        &self,
+        force: bool,
+        fallback_on_unknown: Option<bool>,
+        timeout: Duration,
+        probe: F,
+    ) where
+        F: FnOnce() -> Option<bool> + Send + 'static,
+    {
+        let (start_gen, in_flight_guard) = {
+            let mut st = self
+                .host_isolation_probe
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if force {
+                let next_gen = self.host_isolation_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                (next_gen, None)
+            } else {
+                if st.in_flight {
+                    return;
+                }
+                if st
+                    .last_probe
+                    .is_some_and(|at| at.elapsed() < HOST_ISOLATION_PROBE_TTL)
+                {
+                    return;
+                }
+                st.in_flight = true;
+                let cur_gen = self.host_isolation_gen.load(Ordering::Acquire);
+                (
+                    cur_gen,
+                    Some(HostIsolationInFlightGuard(Arc::clone(
+                        &self.host_isolation_probe,
+                    ))),
+                )
+            }
+        };
+
+        let probed = match tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                let _guard = in_flight_guard;
+                probe()
+            }),
+        )
+        .await
+        {
+            Ok(Ok(val)) => val,
+            Ok(Err(_)) | Err(_) => None,
+        };
+
+        let mut st = self
+            .host_isolation_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.host_isolation_gen.load(Ordering::Acquire) != start_gen {
+            return;
+        }
+        let resolved = probed.or(fallback_on_unknown);
+        if let Some(isolated) = resolved {
+            if force {
+                self.host_isolation_gen.fetch_add(1, Ordering::AcqRel);
+            }
+            self.host_isolated.store(isolated, Ordering::Release);
+            st.last_probe = Some(Instant::now());
+        }
+    }
+
+    /// 周期性单飞异步刷新本机隔离状态（用于 gRPC 心跳循环与 HTTPS-JSON 外层轮询循环）。
+    pub async fn refresh_host_isolated(&self) {
+        self.refresh_host_isolated_with(false, None, crate::respond::host_isolation_state)
+            .await;
+    }
+
+    /// 在 `IsolateHost` / `UnisolateHost` 指令执行完成后立即强制刷新本机隔离状态（早于回执落盘与回传）。
+    pub async fn refresh_host_isolated_after_command(&self, fallback_on_unknown: Option<bool>) {
+        self.refresh_host_isolated_with(
+            true,
+            fallback_on_unknown,
+            crate::respond::host_isolation_state,
+        )
+        .await;
     }
 
     pub fn applied_policy_version(&self) -> u64 {
@@ -470,6 +618,7 @@ impl Health {
             active_lsm_rules: self.active_lsm_rules.load(Ordering::Relaxed),
             lsm_kernel_attached: self.lsm_kernel_attached.load(Ordering::Relaxed),
             ima_exec_block_available: self.ima_exec_block_available.load(Ordering::Relaxed),
+            host_isolated: self.host_isolated(),
             lsm_degrade_reason,
             policy_integrity_tampered: self.policy_integrity_tampered.load(Ordering::Relaxed),
             queue_bytes: self.bytes.load(Ordering::Relaxed),
@@ -506,6 +655,7 @@ pub async fn report(
         .min(keepalive_interval)
         .max(Duration::from_millis(250));
     loop {
+        health.refresh_host_isolated().await;
         if let Err(err) = send(&mut client, &agent_id, &health, Duration::from_secs(5)).await {
             if err.code() == tonic::Code::Unimplemented {
                 eprintln!("服务端尚不支持采集状态上报");
@@ -663,5 +813,184 @@ mod tests {
         assert_eq!(value["capabilities"]["process"]["state"], "degraded");
         assert_eq!(value["capabilities"]["process"]["rebuilds"], 2);
         assert_eq!(value["capabilities"]["files"]["state"], "unavailable");
+    }
+
+    #[tokio::test]
+    async fn host_isolated_serializes_blocks_aba_and_preserves_unknown_or_timeout() {
+        use std::sync::atomic::AtomicUsize;
+
+        let health = Health::new();
+        assert!(!health.host_isolated());
+        let initial: serde_json::Value = serde_json::from_str(&health.json()).unwrap();
+        assert_eq!(initial["hostIsolated"], false);
+
+        // 1. 反 ABA：周期探测在 set_host_isolated(true) 之前启动并在之后返回 Some(false)，
+        //    因 generation 已前进，过时探测结果必须被丢弃，绝不覆写 true -> false。
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<Option<bool>>();
+        let h_stale = health.clone();
+        let stale_probe = tokio::spawn(async move {
+            h_stale
+                .refresh_host_isolated_with(false, None, move || {
+                    let _ = entered_tx.send(());
+                    release_rx.recv().unwrap_or(None)
+                })
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("周期探测应在超时内启动")
+            .expect("周期探测通道不应提前关闭");
+
+        // 在途期间 IsolateHost / 显式设置将 host_isolated 置为 true 并推进 generation
+        health.set_host_isolated(true);
+        assert!(health.host_isolated());
+        assert_eq!(health.snapshot_json()["hostIsolated"], true);
+
+        // 放行旧代次探测返回 Some(false)
+        release_tx.send(Some(false)).unwrap();
+        stale_probe.await.unwrap();
+        assert!(
+            health.host_isolated(),
+            "过时代次周期探测返回的 false 绝不能覆写更新代次的 true"
+        );
+        assert_eq!(health.snapshot_json()["hostIsolated"], true);
+
+        // 2. 探测返回 None（TableState::Unknown）与超时均必须保留上次已知的 true，绝不误清为 false
+        health
+            .refresh_host_isolated_with_timeout(true, None, Duration::from_millis(50), || None)
+            .await;
+        assert!(
+            health.host_isolated(),
+            "Unknown(None) 且无兜底值时必须保留上次已知的 true"
+        );
+
+        let (hang_tx, hang_rx) = std::sync::mpsc::channel::<()>();
+        health
+            .refresh_host_isolated_with_timeout(true, None, Duration::from_millis(40), move || {
+                let _ = hang_rx.recv_timeout(Duration::from_secs(2));
+                Some(false)
+            })
+            .await;
+        assert!(
+            health.host_isolated(),
+            "探测超时且无兜底值时必须保留上次已知的 true"
+        );
+        let _ = hang_tx.send(());
+
+        // 3. 指令成功后 force 刷新遇到 None / 超时时，按 fallback_on_unknown 兜底收敛
+        health
+            .refresh_host_isolated_with_timeout(
+                true,
+                Some(false),
+                Duration::from_millis(50),
+                || None,
+            )
+            .await;
+        assert!(
+            !health.host_isolated(),
+            "UnisolateHost 成功但探测 Unknown 时应按 fallback=false 兜底"
+        );
+
+        health
+            .refresh_host_isolated_with_timeout(true, Some(true), Duration::from_millis(50), || {
+                None
+            })
+            .await;
+        assert!(
+            health.host_isolated(),
+            "IsolateHost 成功但探测 Unknown 时应按 fallback=true 兜底"
+        );
+        let snap: serde_json::Value = serde_json::from_str(&health.json()).unwrap();
+        assert_eq!(snap["hostIsolated"], true);
+
+        // 4. 反 ABA（force 刷新 vs 在途周期探测）与周期 TTL 节流验证
+        let h2 = Health::new();
+        let (p_enter_tx, p_enter_rx) = tokio::sync::oneshot::channel::<()>();
+        let (p_rel_tx, p_rel_rx) = std::sync::mpsc::channel::<Option<bool>>();
+        let h2_bg = h2.clone();
+        let bg_probe = tokio::spawn(async move {
+            h2_bg
+                .refresh_host_isolated_with(false, None, move || {
+                    let _ = p_enter_tx.send(());
+                    p_rel_rx.recv().unwrap_or(None)
+                })
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), p_enter_rx)
+            .await
+            .expect("后台周期探测应启动")
+            .expect("后台周期探测通道不应提前关闭");
+
+        // 周期探测在途期间，命令完成触发的 force 刷新不得被 in_flight 阻塞或跳过，且立即作废旧探测
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c1 = Arc::clone(&calls);
+        h2.refresh_host_isolated_with(true, Some(true), move || {
+            c1.fetch_add(1, Ordering::SeqCst);
+            Some(true)
+        })
+        .await;
+        assert!(h2.host_isolated());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 放行旧周期探测返回 Some(false)，不得覆写已生效的 true
+        p_rel_tx.send(Some(false)).unwrap();
+        bg_probe.await.unwrap();
+        assert!(
+            h2.host_isolated(),
+            "force 刷新推进代次后，旧在途周期探测返回 false 绝不能覆写 true"
+        );
+
+        // 5s TTL 内重复周期刷新应直接节流跳过，不重复调用 probe
+        let c2 = Arc::clone(&calls);
+        h2.refresh_host_isolated_with(false, None, move || {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Some(false)
+        })
+        .await;
+        assert!(h2.host_isolated());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // force 刷新绕过 TTL 立即生效
+        let c3 = Arc::clone(&calls);
+        h2.refresh_host_isolated_with(true, Some(false), move || {
+            c3.fetch_add(1, Ordering::SeqCst);
+            Some(false)
+        })
+        .await;
+        assert!(!h2.host_isolated());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn periodic_probe_returning_none_does_not_throttle_next_periodic_retry() {
+        use std::sync::atomic::AtomicUsize;
+
+        let health = Health::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&calls);
+        health
+            .refresh_host_isolated_with(false, None, move || {
+                c1.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .await;
+        assert!(!health.host_isolated());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 首次周期探测返回 None（Unknown）不得写入 5s 节流时间戳，紧随其后的二次周期探测必须立即执行并收敛为 true
+        let c2 = Arc::clone(&calls);
+        health
+            .refresh_host_isolated_with(false, None, move || {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Some(true)
+            })
+            .await;
+        assert!(
+            health.host_isolated(),
+            "前一次周期探测返回 None 后，紧接着的周期探测不得被 5s TTL 节流，必须立即更新为 true"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

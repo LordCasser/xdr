@@ -8,8 +8,13 @@ pub fn isolate(_cmd: &Command) -> Outcome {
     Outcome::unsupported("本平台未实现主机隔离")
 }
 
+pub fn active_state() -> Option<bool> {
+    Some(false)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn active() -> bool {
-    false
+    active_state() == Some(true)
 }
 
 pub fn unisolate(_cmd: &Command) -> Outcome {

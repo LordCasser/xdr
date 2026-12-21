@@ -39,6 +39,33 @@ pub const CLEAN_STREAK_FOR_ANOMALY_DECAY: u32 = 3;
 /// Default offline probe IP claim expiration (24h).
 pub const DEFAULT_OFFLINE_IP_TTL_MS: u64 = 24 * 3600 * 1000;
 
+/// Normalizes isolation flags strictly according to the authenticated [`pb::ProbeLayer`].
+///
+/// Invariants:
+/// - `!isolation_reported` -> `(false, false, false, false)`
+/// - `ProbeLayer::Application` -> `(workload_isolated, workload_isolated, false, true)`
+/// - `ProbeLayer::Host` -> `(host_isolated, false, host_isolated, true)`
+/// - `ProbeLayer::Master | ProbeLayer::Network | ProbeLayer::Cloud | ProbeLayer::Unspecified`
+///   -> `(false, false, false, false)` (fail-closed)
+pub fn normalize_layer_isolation(
+    layer: pb::ProbeLayer,
+    workload_isolated: bool,
+    host_isolated: bool,
+    isolation_reported: bool,
+) -> (bool, bool, bool, bool) {
+    if !isolation_reported {
+        return (false, false, false, false);
+    }
+    match layer {
+        pb::ProbeLayer::Application => (workload_isolated, workload_isolated, false, true),
+        pb::ProbeLayer::Host => (host_isolated, false, host_isolated, true),
+        pb::ProbeLayer::Master
+        | pb::ProbeLayer::Network
+        | pb::ProbeLayer::Cloud
+        | pb::ProbeLayer::Unspecified => (false, false, false, false),
+    }
+}
+
 /// Probe health state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -269,6 +296,16 @@ pub struct ProbeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopping: Option<StoppingReport>,
     pub clock: ClockCalibrator,
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default)]
+    pub workload_isolated: bool,
+    #[serde(default)]
+    pub host_isolated: bool,
+    #[serde(default)]
+    pub isolation_reported: bool,
+    #[serde(skip)]
+    pub last_isolation_cmd_dispatched_ms: u64,
 }
 
 impl ProbeRecord {
@@ -319,6 +356,8 @@ pub struct ParsedHealthUpdate {
     pub explicit_degraded: bool,
     pub stopping: Option<(bool, String)>,
     pub keepalive_interval_secs: Option<u64>,
+    pub workload_isolated: Option<bool>,
+    pub host_isolated: Option<bool>,
 }
 
 impl ParsedHealthUpdate {
@@ -472,6 +511,15 @@ impl ParsedHealthUpdate {
             .or_else(|| obj.get("keepaliveIntervalSecs"))
             .and_then(|x| x.as_u64())
             .filter(|&v| v > 0);
+
+        out.workload_isolated = obj
+            .get("workloadIsolated")
+            .or_else(|| obj.get("workload_isolated"))
+            .and_then(|x| x.as_bool());
+        out.host_isolated = obj
+            .get("hostIsolated")
+            .or_else(|| obj.get("host_isolated"))
+            .and_then(|x| x.as_bool());
 
         out
     }
@@ -762,8 +810,16 @@ impl FleetRegistry {
             .unwrap_or(self.default_keepalive_secs);
 
         let record = if let Some(existing) = self.probes.get_mut(&agent_id) {
+            let layer_changed = existing.probe_layer != input.probe_layer;
             existing.cert_fp = peer.cert_fp.clone().or_else(|| existing.cert_fp.clone());
             existing.probe_layer = input.probe_layer;
+            if layer_changed {
+                existing.isolated = false;
+                existing.workload_isolated = false;
+                existing.host_isolated = false;
+                existing.isolation_reported = false;
+                existing.last_isolation_cmd_dispatched_ms = 0;
+            }
             existing.hostname = input.hostname;
             existing.os = input.os;
             existing.arch = input.arch;
@@ -815,6 +871,11 @@ impl FleetRegistry {
                 effective_keepalive_secs: effective_keepalive,
                 stopping: None,
                 clock: ClockCalibrator::default(),
+                isolated: false,
+                workload_isolated: false,
+                host_isolated: false,
+                isolation_reported: false,
+                last_isolation_cmd_dispatched_ms: 0,
             };
             self.probes.insert(agent_id, rec.clone());
             rec
@@ -975,7 +1036,103 @@ impl FleetRegistry {
             probe.degraded_reason = None;
         }
 
+        let prev_reported = probe.isolation_reported;
+        let prev_isolated = probe.isolated;
+        let layer = probe.probe_layer_enum();
+        match layer {
+            pb::ProbeLayer::Application => {
+                if let Some(v) = update.workload_isolated {
+                    probe.workload_isolated = v;
+                    probe.isolation_reported = true;
+                }
+            }
+            pb::ProbeLayer::Host => {
+                if let Some(v) = update.host_isolated {
+                    probe.host_isolated = v;
+                    probe.isolation_reported = true;
+                }
+            }
+            pb::ProbeLayer::Master
+            | pb::ProbeLayer::Network
+            | pb::ProbeLayer::Cloud
+            | pb::ProbeLayer::Unspecified => {}
+        }
+        let (isolated, workload_isolated, host_isolated, isolation_reported) =
+            normalize_layer_isolation(
+                layer,
+                probe.workload_isolated,
+                probe.host_isolated,
+                probe.isolation_reported,
+            );
+        probe.isolated = isolated;
+        probe.workload_isolated = workload_isolated;
+        probe.host_isolated = host_isolated;
+        probe.isolation_reported = isolation_reported;
+        if prev_reported && probe.isolation_reported && prev_isolated != probe.isolated {
+            probe.last_isolation_cmd_dispatched_ms =
+                probe.last_isolation_cmd_dispatched_ms.max(now_ms);
+        }
+
         Ok(probe.clone())
+    }
+
+    /// Advances a direct probe's isolation watermark monotonically to at least `watermark`.
+    pub fn advance_isolation_watermark(&mut self, agent_id: &str, watermark: u64) {
+        if let Some(probe) = self.probes.get_mut(agent_id) {
+            probe.last_isolation_cmd_dispatched_ms =
+                probe.last_isolation_cmd_dispatched_ms.max(watermark);
+        }
+    }
+
+    /// Records a probe-confirmed isolation transition from an authenticated `Succeeded` OpenC2
+    /// terminal receipt for a direct probe.
+    ///
+    /// Returns:
+    /// - `None` if `agent_id` is not registered directly in `self.probes`;
+    /// - `Some(false)` if `transition.dispatched_at_ms < probe.last_isolation_cmd_dispatched_ms`,
+    ///   if the probe's authenticated `ProbeLayer` does not match `transition.state`, or if the
+    ///   normalized isolation fields did not change;
+    /// - `Some(true)` if any of `(isolated, workload_isolated, host_isolated, isolation_reported)`
+    ///   changed.
+    pub fn record_isolation_receipt(
+        &mut self,
+        agent_id: &str,
+        transition: crate::rollout::IsolationTransition,
+    ) -> Option<bool> {
+        let probe = self.probes.get_mut(agent_id)?;
+        if transition.dispatched_at_ms < probe.last_isolation_cmd_dispatched_ms {
+            return Some(false);
+        }
+        let layer = probe.probe_layer_enum();
+        let prev = (
+            probe.isolated,
+            probe.workload_isolated,
+            probe.host_isolated,
+            probe.isolation_reported,
+        );
+        match (layer, transition.state) {
+            (pb::ProbeLayer::Application, crate::rollout::IsolationTargetState::Workload(v)) => {
+                probe.workload_isolated = v;
+                probe.isolation_reported = true;
+            }
+            (pb::ProbeLayer::Host, crate::rollout::IsolationTargetState::Host(v)) => {
+                probe.host_isolated = v;
+                probe.isolation_reported = true;
+            }
+            _ => return Some(false),
+        }
+        probe.last_isolation_cmd_dispatched_ms = transition.dispatched_at_ms;
+        let next = normalize_layer_isolation(
+            layer,
+            probe.workload_isolated,
+            probe.host_isolated,
+            probe.isolation_reported,
+        );
+        probe.isolated = next.0;
+        probe.workload_isolated = next.1;
+        probe.host_isolated = next.2;
+        probe.isolation_reported = next.3;
+        Some(prev != next)
     }
 
     /// Updates `last_data_seen_ms` when a direct child sends data or a hop-local keepalive.
@@ -1882,5 +2039,392 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ok_default.group, xdr_proto::DEFAULT_GROUP);
+    }
+
+    #[test]
+    fn normalize_layer_isolation_enforces_strict_layer_and_reported_invariants() {
+        for layer in [
+            pb::ProbeLayer::Unspecified,
+            pb::ProbeLayer::Host,
+            pb::ProbeLayer::Application,
+            pb::ProbeLayer::Network,
+            pb::ProbeLayer::Cloud,
+            pb::ProbeLayer::Master,
+        ] {
+            // !isolation_reported MUST always normalize to all false
+            assert_eq!(
+                normalize_layer_isolation(layer, true, true, false),
+                (false, false, false, false),
+                "unreported layer {layer:?} must normalize to all false"
+            );
+        }
+
+        // Application: only workload_isolated counts; host_isolated is always cleared
+        assert_eq!(
+            normalize_layer_isolation(pb::ProbeLayer::Application, true, true, true),
+            (true, true, false, true)
+        );
+        assert_eq!(
+            normalize_layer_isolation(pb::ProbeLayer::Application, false, true, true),
+            (false, false, false, true)
+        );
+
+        // Host: only host_isolated counts; workload_isolated is always cleared
+        assert_eq!(
+            normalize_layer_isolation(pb::ProbeLayer::Host, true, true, true),
+            (true, false, true, true)
+        );
+        assert_eq!(
+            normalize_layer_isolation(pb::ProbeLayer::Host, true, false, true),
+            (false, false, false, true)
+        );
+
+        // Master / Network / Cloud / Unspecified: strictly fail-closed!
+        for denied in [
+            pb::ProbeLayer::Master,
+            pb::ProbeLayer::Network,
+            pb::ProbeLayer::Cloud,
+            pb::ProbeLayer::Unspecified,
+        ] {
+            assert_eq!(
+                normalize_layer_isolation(denied, true, true, true),
+                (false, false, false, false),
+                "disallowed layer {denied:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn health_isolation_strict_bool_parsing_layer_gating_reregister_and_receipt_ordering() {
+        // 1. Strict .as_bool() parsing in ParsedHealthUpdate::from_json
+        let strict_non_bools = serde_json::json!({
+            "workloadIsolated": "true",
+            "hostIsolated": 1
+        });
+        let p_bad = ParsedHealthUpdate::from_json(&strict_non_bools);
+        assert_eq!(p_bad.workload_isolated, None);
+        assert_eq!(p_bad.host_isolated, None);
+
+        let snake = serde_json::json!({
+            "workload_isolated": true,
+            "host_isolated": false
+        });
+        let p_snake = ParsedHealthUpdate::from_json(&snake);
+        assert_eq!(p_snake.workload_isolated, Some(true));
+        assert_eq!(p_snake.host_isolated, Some(false));
+
+        let camel = serde_json::json!({
+            "workloadIsolated": false,
+            "hostIsolated": true
+        });
+        let p_camel = ParsedHealthUpdate::from_json(&camel);
+        assert_eq!(p_camel.workload_isolated, Some(false));
+        assert_eq!(p_camel.host_isolated, Some(true));
+
+        let mut reg = FleetRegistry::new(8, 30, 60);
+        let now = 1_700_000_000_000u64;
+        let peer_app = peer_with_fp("10.1.0.1", &"a".repeat(64));
+        let peer_host = peer_with_fp("10.1.0.2", &"b".repeat(64));
+        let peer_net = peer_with_fp("10.1.0.3", &"c".repeat(64));
+        let peer_master = peer_with_fp("10.1.0.4", &"d".repeat(64));
+        let peer_cloud = peer_with_fp("10.1.0.5", &"e".repeat(64));
+
+        // 2. Fresh registrations start with all 4 bools false & last_isolation_cmd_dispatched_ms == 0
+        let app = reg
+            .register(
+                &peer_app,
+                RegistrationInput {
+                    requested_agent_id: Some("app-1".into()),
+                    hostname: "app-1".into(),
+                    probe_layer: pb::ProbeLayer::Application as i32,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            !app.isolated
+                && !app.workload_isolated
+                && !app.host_isolated
+                && !app.isolation_reported
+        );
+        assert_eq!(app.last_isolation_cmd_dispatched_ms, 0);
+
+        reg.register(
+            &peer_host,
+            RegistrationInput {
+                requested_agent_id: Some("host-1".into()),
+                hostname: "host-1".into(),
+                probe_layer: pb::ProbeLayer::Host as i32,
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        for (peer, id, layer) in [
+            (&peer_net, "net-1", pb::ProbeLayer::Network),
+            (&peer_master, "master-1", pb::ProbeLayer::Master),
+            (&peer_cloud, "cloud-1", pb::ProbeLayer::Cloud),
+        ] {
+            reg.register(
+                peer,
+                RegistrationInput {
+                    requested_agent_id: Some(id.into()),
+                    hostname: id.into(),
+                    probe_layer: layer as i32,
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        }
+
+        // 3. Cross-layer Health & disallowed-layer Health MUST be ignored without setting isolation_reported
+        let app_cross = reg
+            .record_health(
+                "app-1",
+                ParsedHealthUpdate {
+                    host_isolated: Some(true),
+                    ..Default::default()
+                },
+                now + 100,
+            )
+            .unwrap();
+        assert!(!app_cross.isolation_reported && !app_cross.isolated && !app_cross.host_isolated);
+
+        let host_cross = reg
+            .record_health(
+                "host-1",
+                ParsedHealthUpdate {
+                    workload_isolated: Some(true),
+                    ..Default::default()
+                },
+                now + 100,
+            )
+            .unwrap();
+        assert!(
+            !host_cross.isolation_reported && !host_cross.isolated && !host_cross.workload_isolated
+        );
+
+        for id in ["net-1", "master-1", "cloud-1"] {
+            let p = reg
+                .record_health(
+                    id,
+                    ParsedHealthUpdate {
+                        workload_isolated: Some(true),
+                        host_isolated: Some(true),
+                        ..Default::default()
+                    },
+                    now + 100,
+                )
+                .unwrap();
+            assert!(
+                !p.isolated && !p.workload_isolated && !p.host_isolated && !p.isolation_reported,
+                "disallowed layer probe {id} must ignore isolation health fields"
+            );
+        }
+
+        // 4. record_isolation_receipt: unknown -> None; layer mismatch -> Some(false) without mutating
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "missing-agent",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Workload(true),
+                    dispatched_at_ms: 1000,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "app-1",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Host(true),
+                    dispatched_at_ms: 1000,
+                },
+            ),
+            Some(false)
+        );
+        assert!(!reg.get("app-1").unwrap().isolation_reported);
+        assert_eq!(
+            reg.get("app-1").unwrap().last_isolation_cmd_dispatched_ms,
+            0
+        );
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "net-1",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Workload(true),
+                    dispatched_at_ms: 1000,
+                },
+            ),
+            Some(false)
+        );
+        assert!(!reg.get("net-1").unwrap().isolation_reported);
+
+        // 5. Out-of-order late receipt cannot clobber newer state
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "app-1",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Workload(false),
+                    dispatched_at_ms: 2000,
+                },
+            ),
+            Some(true)
+        );
+        let a_after_allow = reg.get("app-1").unwrap();
+        assert!(
+            !a_after_allow.isolated
+                && !a_after_allow.workload_isolated
+                && a_after_allow.isolation_reported
+        );
+        assert_eq!(a_after_allow.last_isolation_cmd_dispatched_ms, 2000);
+
+        // Delayed older Contain (t=1000 < 2000) MUST be ignored!
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "app-1",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Workload(true),
+                    dispatched_at_ms: 1000,
+                },
+            ),
+            Some(false)
+        );
+        assert!(!reg.get("app-1").unwrap().isolated);
+
+        // Newer Contain (t=3000 >= 2000) succeeds
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "app-1",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Workload(true),
+                    dispatched_at_ms: 3000,
+                },
+            ),
+            Some(true)
+        );
+        assert!(reg.get("app-1").unwrap().isolated && reg.get("app-1").unwrap().workload_isolated);
+
+        // 6. Re-register same layer preserves isolation fields; changing layer resets all 5!
+        let same_layer = reg
+            .register(
+                &peer_app,
+                RegistrationInput {
+                    requested_agent_id: Some("app-1".into()),
+                    hostname: "app-1".into(),
+                    probe_layer: pb::ProbeLayer::Application as i32,
+                    ..Default::default()
+                },
+                now + 500,
+            )
+            .unwrap();
+        assert!(
+            same_layer.isolated && same_layer.workload_isolated && same_layer.isolation_reported
+        );
+        assert_eq!(same_layer.last_isolation_cmd_dispatched_ms, 3000);
+
+        let changed_layer = reg
+            .register(
+                &peer_app,
+                RegistrationInput {
+                    requested_agent_id: Some("app-1".into()),
+                    hostname: "app-1".into(),
+                    probe_layer: pb::ProbeLayer::Host as i32,
+                    ..Default::default()
+                },
+                now + 600,
+            )
+            .unwrap();
+        assert!(
+            !changed_layer.isolated
+                && !changed_layer.workload_isolated
+                && !changed_layer.host_isolated
+                && !changed_layer.isolation_reported
+        );
+        assert_eq!(changed_layer.last_isolation_cmd_dispatched_ms, 0);
+
+        // Host Health.hostIsolated=true works cleanly (initial report: prev_reported == false -> watermark stays 0)
+        let h_iso = reg
+            .record_health(
+                "host-1",
+                ParsedHealthUpdate {
+                    host_isolated: Some(true),
+                    ..Default::default()
+                },
+                now + 700,
+            )
+            .unwrap();
+        assert!(
+            h_iso.isolated
+                && h_iso.host_isolated
+                && !h_iso.workload_isolated
+                && h_iso.isolation_reported
+        );
+        assert_eq!(
+            h_iso.last_isolation_cmd_dispatched_ms, 0,
+            "initial Health report (prev_reported == false) must not advance watermark"
+        );
+
+        // 7. Same-value Health (in-flight pre-command heartbeat) MUST NOT advance watermark;
+        //    authoritative transition (true -> false) MUST advance watermark to now_ms and reject older receipts!
+        let h_same = reg
+            .record_health(
+                "host-1",
+                ParsedHealthUpdate {
+                    host_isolated: Some(true),
+                    ..Default::default()
+                },
+                now + 800,
+            )
+            .unwrap();
+        assert_eq!(
+            h_same.last_isolation_cmd_dispatched_ms, 0,
+            "same-value Health must preserve watermark so in-flight pre-command heartbeats do not block receipts"
+        );
+
+        let h_uniso = reg
+            .record_health(
+                "host-1",
+                ParsedHealthUpdate {
+                    host_isolated: Some(false),
+                    ..Default::default()
+                },
+                now + 900,
+            )
+            .unwrap();
+        assert!(!h_uniso.isolated && !h_uniso.host_isolated && h_uniso.isolation_reported);
+        assert_eq!(
+            h_uniso.last_isolation_cmd_dispatched_ms,
+            now + 900,
+            "authoritative Health transition (true -> false) must advance watermark to now_ms"
+        );
+
+        // Delayed pre-transition Contain receipt (< now + 900) MUST be rejected!
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "host-1",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Host(true),
+                    dispatched_at_ms: now + 850,
+                },
+            ),
+            Some(false)
+        );
+        assert!(!reg.get("host-1").unwrap().isolated);
+
+        // Newer post-transition Contain receipt (>= now + 900) MUST succeed!
+        assert_eq!(
+            reg.record_isolation_receipt(
+                "host-1",
+                crate::rollout::IsolationTransition {
+                    state: crate::rollout::IsolationTargetState::Host(true),
+                    dispatched_at_ms: now + 901,
+                },
+            ),
+            Some(true)
+        );
+        assert!(reg.get("host-1").unwrap().isolated && reg.get("host-1").unwrap().host_isolated);
     }
 }

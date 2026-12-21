@@ -112,8 +112,14 @@ struct super_block {
     u32 s_dev;
 } __attribute__((preserve_access_index));
 
+#define XDR_S_IFMT 0170000u
+#define XDR_S_IFDIR 0040000u
+
 struct inode {
     u16 i_mode;
+    /* 扁平 CO-RE 字段声明：aya-obj 的 BTF 重定位器会递归穿透目标 vmlinux
+     * struct inode 中的匿名 union { const unsigned int i_nlink; unsigned int __i_nlink; }。 */
+    u32 __i_nlink;
     u64 i_ino;
     struct super_block *i_sb;
 } __attribute__((preserve_access_index));

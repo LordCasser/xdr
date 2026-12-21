@@ -148,6 +148,14 @@ pub struct SubtreeNodeSummary {
     pub signer_key_epoch: u64,
     #[serde(default)]
     pub root_trust_version: u64,
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default)]
+    pub workload_isolated: bool,
+    #[serde(default)]
+    pub host_isolated: bool,
+    #[serde(default)]
+    pub isolation_reported: bool,
 }
 
 /// Subtree routing entry mapping any descendant `agent_id` to its direct child Master hop.
@@ -181,6 +189,16 @@ pub struct SubtreeRouteEntry {
     pub signer_key_epoch: u64,
     #[serde(default)]
     pub root_trust_version: u64,
+    #[serde(default)]
+    pub isolated: bool,
+    #[serde(default)]
+    pub workload_isolated: bool,
+    #[serde(default)]
+    pub host_isolated: bool,
+    #[serde(default)]
+    pub isolation_reported: bool,
+    #[serde(skip)]
+    pub last_isolation_cmd_dispatched_ms: u64,
 }
 
 /// Connection / reconciliation state of a direct child sub-Master.
@@ -1099,6 +1117,25 @@ impl CascadeManager {
             } else {
                 node.hop_path.clone()
             };
+            let node_layer =
+                pb::ProbeLayer::try_from(node.probe_layer).unwrap_or(pb::ProbeLayer::Unspecified);
+            let (isolated, workload_isolated, host_isolated, isolation_reported) =
+                crate::fleet::normalize_layer_isolation(
+                    node_layer,
+                    node.workload_isolated,
+                    node.host_isolated,
+                    node.isolation_reported,
+                );
+            let last_isolation_cmd_dispatched_ms = match self.routes.get(&node.agent_id) {
+                Some(prev) if prev.probe_layer == node.probe_layer => {
+                    if prev.isolation_reported && isolation_reported && prev.isolated != isolated {
+                        prev.last_isolation_cmd_dispatched_ms.max(now_ms)
+                    } else {
+                        prev.last_isolation_cmd_dispatched_ms
+                    }
+                }
+                _ => 0,
+            };
             let new_entry = SubtreeRouteEntry {
                 agent_id: node.agent_id.clone(),
                 via_child_master_id: child_master_id.to_string(),
@@ -1121,6 +1158,11 @@ impl CascadeManager {
                 network_policy_version: node.network_policy_version,
                 signer_key_epoch: node.signer_key_epoch,
                 root_trust_version: node.root_trust_version,
+                isolated,
+                workload_isolated,
+                host_isolated,
+                isolation_reported,
+                last_isolation_cmd_dispatched_ms,
             };
             let entry_changed = match self.routes.get(&node.agent_id) {
                 None => true,
@@ -1139,6 +1181,10 @@ impl CascadeManager {
                         || prev.network_policy_version != new_entry.network_policy_version
                         || prev.signer_key_epoch != new_entry.signer_key_epoch
                         || prev.root_trust_version != new_entry.root_trust_version
+                        || prev.isolated != new_entry.isolated
+                        || prev.workload_isolated != new_entry.workload_isolated
+                        || prev.host_isolated != new_entry.host_isolated
+                        || prev.isolation_reported != new_entry.isolation_reported
                 }
             };
             if entry_changed {
@@ -1267,6 +1313,13 @@ impl CascadeManager {
             } else {
                 vec![self.master_node_id.clone()]
             };
+            let (isolated, workload_isolated, host_isolated, isolation_reported) =
+                crate::fleet::normalize_layer_isolation(
+                    p.probe_layer_enum(),
+                    p.workload_isolated,
+                    p.host_isolated,
+                    p.isolation_reported,
+                );
             out.push(SubtreeNodeSummary {
                 agent_id: p.agent_id,
                 probe_layer: p.probe_layer,
@@ -1281,6 +1334,10 @@ impl CascadeManager {
                 network_policy_version: p.network_policy_version,
                 signer_key_epoch: p.signer_key_epoch,
                 root_trust_version: p.root_trust_version,
+                isolated,
+                workload_isolated,
+                host_isolated,
+                isolation_reported,
             });
         }
         for r in self.routes.values() {
@@ -1300,6 +1357,15 @@ impl CascadeManager {
             } else {
                 "healthy".into()
             };
+            let r_layer =
+                pb::ProbeLayer::try_from(r.probe_layer).unwrap_or(pb::ProbeLayer::Unspecified);
+            let (isolated, workload_isolated, host_isolated, isolation_reported) =
+                crate::fleet::normalize_layer_isolation(
+                    r_layer,
+                    r.workload_isolated,
+                    r.host_isolated,
+                    r.isolation_reported,
+                );
             out.push(SubtreeNodeSummary {
                 agent_id: r.agent_id.clone(),
                 probe_layer: r.probe_layer,
@@ -1314,9 +1380,75 @@ impl CascadeManager {
                 network_policy_version: r.network_policy_version,
                 signer_key_epoch: r.signer_key_epoch,
                 root_trust_version: r.root_trust_version,
+                isolated,
+                workload_isolated,
+                host_isolated,
+                isolation_reported,
             });
         }
         (out, max_depth)
+    }
+
+    /// Records an isolation state transition confirmed by a bubbled `Succeeded` OpenC2 receipt
+    /// for a descendant probe routed through `via_child_master_id`.
+    ///
+    /// Returns `true` iff any of `(isolated, workload_isolated, host_isolated, isolation_reported)`
+    /// changed. Ignores unknown routes, wrong branch owners, mismatched layers, or out-of-order
+    /// receipts with `transition.dispatched_at_ms < route.last_isolation_cmd_dispatched_ms`.
+    pub fn record_route_isolation_receipt(
+        &mut self,
+        agent_id: &str,
+        via_child_master_id: &str,
+        transition: crate::rollout::IsolationTransition,
+    ) -> bool {
+        let Some(route) = self.routes.get_mut(agent_id) else {
+            return false;
+        };
+        if route.via_child_master_id != via_child_master_id {
+            return false;
+        }
+        if transition.dispatched_at_ms < route.last_isolation_cmd_dispatched_ms {
+            return false;
+        }
+        let layer =
+            pb::ProbeLayer::try_from(route.probe_layer).unwrap_or(pb::ProbeLayer::Unspecified);
+        let prev = (
+            route.isolated,
+            route.workload_isolated,
+            route.host_isolated,
+            route.isolation_reported,
+        );
+        match (layer, transition.state) {
+            (pb::ProbeLayer::Application, crate::rollout::IsolationTargetState::Workload(v)) => {
+                route.workload_isolated = v;
+                route.isolation_reported = true;
+            }
+            (pb::ProbeLayer::Host, crate::rollout::IsolationTargetState::Host(v)) => {
+                route.host_isolated = v;
+                route.isolation_reported = true;
+            }
+            _ => return false,
+        }
+        route.last_isolation_cmd_dispatched_ms = transition.dispatched_at_ms;
+        let next = crate::fleet::normalize_layer_isolation(
+            layer,
+            route.workload_isolated,
+            route.host_isolated,
+            route.isolation_reported,
+        );
+        route.isolated = next.0;
+        route.workload_isolated = next.1;
+        route.host_isolated = next.2;
+        route.isolation_reported = next.3;
+        prev != next
+    }
+
+    /// Advances a descendant route's isolation watermark monotonically to at least `watermark`.
+    pub fn advance_route_isolation_watermark(&mut self, agent_id: &str, watermark: u64) {
+        if let Some(route) = self.routes.get_mut(agent_id) {
+            route.last_isolation_cmd_dispatched_ms =
+                route.last_isolation_cmd_dispatched_ms.max(watermark);
+        }
     }
 
     /// Read-only validation of an incoming `xdr.watchdog.*` alert forwarded by direct child Master
@@ -1982,6 +2114,11 @@ mod tests {
             effective_keepalive_secs: 2,
             stopping: None,
             clock: Default::default(),
+            isolated: false,
+            workload_isolated: false,
+            host_isolated: false,
+            isolation_reported: false,
+            last_isolation_cmd_dispatched_ms: 0,
         };
 
         // 1. HOST probe receiving RST -> HostAliveProbeSilent!
@@ -2306,6 +2443,11 @@ mod tests {
             effective_keepalive_secs: 5,
             stopping: None,
             clock: Default::default(),
+            isolated: false,
+            workload_isolated: false,
+            host_isolated: false,
+            isolation_reported: false,
+            last_isolation_cmd_dispatched_ms: 0,
         };
         let ev = checker
             .check_probe(
@@ -2747,5 +2889,344 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[test]
+    fn subtree_isolation_normalizes_spoofs_tracks_receipt_ordering_and_forwards_across_3_tiers() {
+        let dir_b = std::env::temp_dir().join(format!("xdr-cas-iso-b-{}", uuid::Uuid::new_v4()));
+        let dir_c = std::env::temp_dir().join(format!("xdr-cas-iso-c-{}", uuid::Uuid::new_v4()));
+        let dir_d = std::env::temp_dir().join(format!("xdr-cas-iso-d-{}", uuid::Uuid::new_v4()));
+
+        let cas_b =
+            CascadeManager::open("B", &dir_b, Vec::new(), BackcheckConfig::default()).unwrap();
+        let mut cas_c = CascadeManager::open(
+            "C",
+            &dir_c,
+            vec![SubMasterAllowEntry {
+                cert_sha256: String::new(),
+                master_node_id: "B".into(),
+                allowed_zone_scope: String::new(),
+                max_descendants: 100,
+            }],
+            BackcheckConfig::default(),
+        )
+        .unwrap();
+        let mut cas_d = CascadeManager::open(
+            "D",
+            &dir_d,
+            vec![SubMasterAllowEntry {
+                cert_sha256: String::new(),
+                master_node_id: "C".into(),
+                allowed_zone_scope: String::new(),
+                max_descendants: 100,
+            }],
+            BackcheckConfig::default(),
+        )
+        .unwrap();
+
+        let mut fleet_b = FleetRegistry::new(8, 30, 60);
+        let mut fleet_c = FleetRegistry::new(8, 30, 60);
+        let mut fleet_d = FleetRegistry::new(8, 30, 60);
+        let peer_b = PeerIdentity::plaintext("10.0.9.2:50000".parse().unwrap());
+        let peer_c = PeerIdentity::plaintext("10.0.9.3:50000".parse().unwrap());
+        let peer_leaf = PeerIdentity::plaintext("10.0.9.10:50000".parse().unwrap());
+
+        cas_c.authorize_sub_master(&peer_b, "B", "").unwrap();
+        cas_d.authorize_sub_master(&peer_c, "C", "").unwrap();
+
+        // 1. Register leaf-app (Application) and leaf-host (Host) on B, confirm isolation on B
+        fleet_b
+            .register(
+                &peer_leaf,
+                crate::fleet::RegistrationInput {
+                    requested_agent_id: Some("leaf-app".into()),
+                    hostname: "leaf-app".into(),
+                    probe_layer: pb::ProbeLayer::Application as i32,
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        fleet_b
+            .register(
+                &peer_leaf,
+                crate::fleet::RegistrationInput {
+                    requested_agent_id: Some("leaf-host".into()),
+                    hostname: "leaf-host".into(),
+                    probe_layer: pb::ProbeLayer::Host as i32,
+                    ..Default::default()
+                },
+                1000,
+            )
+            .unwrap();
+        fleet_b
+            .record_health(
+                "leaf-app",
+                crate::fleet::ParsedHealthUpdate {
+                    workload_isolated: Some(true),
+                    ..Default::default()
+                },
+                1100,
+            )
+            .unwrap();
+        fleet_b
+            .record_health(
+                "leaf-host",
+                crate::fleet::ParsedHealthUpdate {
+                    host_isolated: Some(true),
+                    ..Default::default()
+                },
+                1100,
+            )
+            .unwrap();
+
+        // 2. B -> C -> D 3-tier propagation preserves all 4 isolation booleans in BOTH direct and transitive loops!
+        let (b_summary, _) = cas_b.build_subtree_summary(&fleet_b);
+        let (_, changed_c1) = cas_c
+            .update_subtree_report_tracked("B", None, &["B".into()], &b_summary, &mut fleet_c, 1200)
+            .unwrap();
+        assert!(changed_c1);
+        let c_app = cas_c.get_route("leaf-app").unwrap();
+        assert!(
+            c_app.isolated
+                && c_app.workload_isolated
+                && !c_app.host_isolated
+                && c_app.isolation_reported
+        );
+        let c_host = cas_c.get_route("leaf-host").unwrap();
+        assert!(
+            c_host.isolated
+                && !c_host.workload_isolated
+                && c_host.host_isolated
+                && c_host.isolation_reported
+        );
+
+        // Identical summary -> changed == false
+        let (_, changed_c_same) = cas_c
+            .update_subtree_report_tracked("B", None, &["B".into()], &b_summary, &mut fleet_c, 1300)
+            .unwrap();
+        assert!(!changed_c_same);
+
+        // C builds subtree summary from its transitive self.routes and forwards to D!
+        let (c_summary, _) = cas_c.build_subtree_summary(&fleet_c);
+        let (_, changed_d) = cas_d
+            .update_subtree_report_tracked("C", None, &["C".into()], &c_summary, &mut fleet_d, 1400)
+            .unwrap();
+        assert!(changed_d);
+        let d_app = cas_d.get_route("leaf-app").unwrap();
+        assert!(
+            d_app.isolated
+                && d_app.workload_isolated
+                && !d_app.host_isolated
+                && d_app.isolation_reported,
+            "3+ tier build_subtree_summary must forward all 4 isolation fields from transitive routes"
+        );
+        let d_host = cas_d.get_route("leaf-host").unwrap();
+        assert!(
+            d_host.isolated
+                && !d_host.workload_isolated
+                && d_host.host_isolated
+                && d_host.isolation_reported,
+            "3+ tier build_subtree_summary must forward host isolation fields from transitive routes"
+        );
+
+        // 3. record_route_isolation_receipt enforces owner, layer, and out-of-order dispatched_at_ms
+        // Wrong branch owner rejected
+        assert!(!cas_c.record_route_isolation_receipt(
+            "leaf-app",
+            "WRONG-SUB",
+            crate::rollout::IsolationTransition {
+                state: crate::rollout::IsolationTargetState::Workload(false),
+                dispatched_at_ms: 2000,
+            },
+        ));
+        // Wrong layer rejected
+        assert!(!cas_c.record_route_isolation_receipt(
+            "leaf-app",
+            "B",
+            crate::rollout::IsolationTransition {
+                state: crate::rollout::IsolationTargetState::Host(false),
+                dispatched_at_ms: 2000,
+            },
+        ));
+        // Valid Allow at t=2000 updates route and sets last_isolation_cmd_dispatched_ms = 2000
+        assert!(cas_c.record_route_isolation_receipt(
+            "leaf-app",
+            "B",
+            crate::rollout::IsolationTransition {
+                state: crate::rollout::IsolationTargetState::Workload(false),
+                dispatched_at_ms: 2000,
+            },
+        ));
+        assert!(!cas_c.get_route("leaf-app").unwrap().isolated);
+        assert_eq!(
+            cas_c
+                .get_route("leaf-app")
+                .unwrap()
+                .last_isolation_cmd_dispatched_ms,
+            2000
+        );
+        // Same-layer subtree update preserves last_isolation_cmd_dispatched_ms == 2000
+        let mut b_summary_uniso = b_summary.clone();
+        for n in &mut b_summary_uniso {
+            if n.agent_id == "leaf-app" {
+                n.isolated = false;
+                n.workload_isolated = false;
+            }
+        }
+        let _ = cas_c
+            .update_subtree_report_tracked(
+                "B",
+                None,
+                &["B".into()],
+                &b_summary_uniso,
+                &mut fleet_c,
+                2100,
+            )
+            .unwrap();
+        assert_eq!(
+            cas_c
+                .get_route("leaf-app")
+                .unwrap()
+                .last_isolation_cmd_dispatched_ms,
+            2000
+        );
+        // Delayed older Contain (t=1500 < 2000) MUST be rejected!
+        assert!(!cas_c.record_route_isolation_receipt(
+            "leaf-app",
+            "B",
+            crate::rollout::IsolationTransition {
+                state: crate::rollout::IsolationTargetState::Workload(true),
+                dispatched_at_ms: 1500,
+            },
+        ));
+        assert!(!cas_c.get_route("leaf-app").unwrap().isolated);
+
+        // Authoritative SubtreeNodeSummary transition (false -> true at t=2150) advances route
+        // watermark to 2150 and rejects delayed Allow receipt (t=2120 < 2150), while newer Allow
+        // receipt (t=2151) succeeds!
+        let _ = cas_c
+            .update_subtree_report_tracked("B", None, &["B".into()], &b_summary, &mut fleet_c, 2150)
+            .unwrap();
+        let app_after_transition = cas_c.get_route("leaf-app").unwrap();
+        assert!(app_after_transition.isolated);
+        assert_eq!(
+            app_after_transition.last_isolation_cmd_dispatched_ms, 2150,
+            "SubtreeNodeSummary isolation transition must advance route watermark to now_ms"
+        );
+        assert!(!cas_c.record_route_isolation_receipt(
+            "leaf-app",
+            "B",
+            crate::rollout::IsolationTransition {
+                state: crate::rollout::IsolationTargetState::Workload(false),
+                dispatched_at_ms: 2120,
+            },
+        ));
+        assert!(cas_c.get_route("leaf-app").unwrap().isolated);
+        assert!(cas_c.record_route_isolation_receipt(
+            "leaf-app",
+            "B",
+            crate::rollout::IsolationTransition {
+                state: crate::rollout::IsolationTargetState::Workload(false),
+                dispatched_at_ms: 2151,
+            },
+        ));
+        assert!(!cas_c.get_route("leaf-app").unwrap().isolated);
+
+        // 4. Malicious SubtreeNodeSummary spoofing from B is stripped fail-closed by C!
+        let spoofed = vec![
+            SubtreeNodeSummary {
+                agent_id: "spoof-net".into(),
+                probe_layer: pb::ProbeLayer::Network as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                hop_path: vec!["B".into()],
+                isolated: true,
+                workload_isolated: true,
+                host_isolated: true,
+                isolation_reported: true,
+                ..Default::default()
+            },
+            SubtreeNodeSummary {
+                agent_id: "spoof-master".into(),
+                probe_layer: pb::ProbeLayer::Master as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                hop_path: vec!["B".into()],
+                isolated: true,
+                workload_isolated: true,
+                host_isolated: true,
+                isolation_reported: true,
+                ..Default::default()
+            },
+            SubtreeNodeSummary {
+                agent_id: "spoof-host-cross".into(),
+                probe_layer: pb::ProbeLayer::Host as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                hop_path: vec!["B".into()],
+                isolated: true,
+                workload_isolated: true,
+                host_isolated: false,
+                isolation_reported: true,
+                ..Default::default()
+            },
+            SubtreeNodeSummary {
+                agent_id: "spoof-unreported".into(),
+                probe_layer: pb::ProbeLayer::Application as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                hop_path: vec!["B".into()],
+                isolated: true,
+                workload_isolated: true,
+                host_isolated: false,
+                isolation_reported: false,
+                ..Default::default()
+            },
+            // Changing leaf-app's probe_layer resets last_isolation_cmd_dispatched_ms to 0
+            SubtreeNodeSummary {
+                agent_id: "leaf-app".into(),
+                probe_layer: pb::ProbeLayer::Host as i32,
+                hop_depth: 0,
+                health_state: "healthy".into(),
+                hop_path: vec!["B".into()],
+                isolated: false,
+                workload_isolated: false,
+                host_isolated: false,
+                isolation_reported: false,
+                ..Default::default()
+            },
+        ];
+        let (_, changed_spoof) = cas_c
+            .update_subtree_report_tracked("B", None, &["B".into()], &spoofed, &mut fleet_c, 2200)
+            .unwrap();
+        assert!(changed_spoof);
+        for id in ["spoof-net", "spoof-master", "spoof-unreported"] {
+            let r = cas_c.get_route(id).unwrap();
+            assert!(
+                !r.isolated && !r.workload_isolated && !r.host_isolated && !r.isolation_reported,
+                "spoofed node {id} must be stripped to all false"
+            );
+        }
+        let r_cross = cas_c.get_route("spoof-host-cross").unwrap();
+        assert!(
+            !r_cross.isolated
+                && !r_cross.workload_isolated
+                && !r_cross.host_isolated
+                && r_cross.isolation_reported,
+            "Host node spoofing workload_isolated must strip isolated & workload_isolated"
+        );
+        assert_eq!(
+            cas_c
+                .get_route("leaf-app")
+                .unwrap()
+                .last_isolation_cmd_dispatched_ms,
+            0,
+            "probe_layer change in SubtreeNodeSummary must reset last_isolation_cmd_dispatched_ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
+        let _ = std::fs::remove_dir_all(&dir_d);
     }
 }
