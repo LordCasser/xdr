@@ -22,14 +22,15 @@
   - `master/ctl/`（`xdr-ctl`）：`#![forbid(unsafe_code)]` 离线零信任密钥仪式、三平面防自锁预检、策略/指令签名、双签轮换与原样字节 `root-recover --cosign` 工具。
   - `master/server/`（`xdr-master`）：`#![forbid(unsafe_code)]` 四通道物理隔离、持久化 mTLS 身份绑定、零私钥加密预检与前向单调分环健康熔断、全表配额隔离跨机/跨面双向因果缝合、确定性误报消减与 `>=90%` `RegionalHoldBuffer` 噪声折损、北向分层 `xdr-spool` 导出，以及支持隔离网域 **`A -> B -> C -> D` 的级联看门狗与反 SSRF 同域 `ActiveBackChecker`**。
 
-详细四层架构与依赖 DAG 见 [`docs/architecture.md`](docs/architecture.md)，开放协议与 DSSE/TUF-lite 验签规范见 [`docs/protocol.md`](docs/protocol.md)，全方向演进调研与 10 轮独立对抗审查台账见 [`docs/research/README.md`](docs/research/README.md) 与 [`docs/research/08-adversarial-reviews-and-remediations.md`](docs/research/08-adversarial-reviews-and-remediations.md)。
+详细四层架构与依赖 DAG 见 [`docs/architecture.md`](docs/architecture.md)，开放协议与 DSSE/TUF-lite 验签规范见 [`docs/protocol.md`](docs/protocol.md)，版本管理与发布规范见 [`docs/release.md`](docs/release.md) 与 [`CHANGELOG.md`](CHANGELOG.md)，全方向演进调研与 11 轮独立对抗审查台账见 [`docs/research/README.md`](docs/research/README.md) 与 [`docs/research/08-adversarial-reviews-and-remediations.md`](docs/research/08-adversarial-reviews-and-remediations.md)。
 
 ## 目录结构
 
 ```text
 .
 ├── Cargo.toml                         # 根虚拟 Cargo Workspace（14 个 Rust crate）
-├── AGENTS.md                          # 四层架构红线（含双门禁对抗审查红线 #6）与验证门禁
+├── AGENTS.md                          # 四层架构红线（含双门禁对抗审查与版本发布铁律）与验证门禁
+├── CHANGELOG.md                       # 面向版本的全仓变更日志（SemVer 2.0.0）
 ├── proto/                             # Tier 0: OTLP Logs v1 + xdr.agent.v1
 ├── crates/                            # Tier 1: 7 个跨面共享纯 Rust 核心库
 │   ├── xdr-proto/
@@ -47,7 +48,7 @@
 ├── master/                            # Tier 3: 100% 确定性多级控制汇聚面
 │   ├── ctl/                           # xdr-ctl 离线零信任 CLI
 │   └── server/                        # xdr-master 多级级联控制与关联节点
-├── docs/                              # architecture.md / protocol.md / research/
+├── docs/                              # architecture.md / protocol.md / release.md / research/
 └── openspec/                          # 8 大正交权威规格（specs/，含 gateway-wire-protection）
 ```
 

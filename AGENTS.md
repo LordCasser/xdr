@@ -38,6 +38,7 @@
 | 进行中的立项与演进变更 | `openspec/changes/<change-name>/` | 规格变更四件套 |
 | Monorepo 四层架构与多防护面规范 | `docs/architecture.md` | 架构契约文档，与代码同提交更新 |
 | 开放数据/控制协议、环境变量与 DSSE/TUF-lite 验签规范 | `proto/**` + `docs/protocol.md` | 实现契约文档，与代码同提交更新 |
+| 版本管理、全仓锁步清单与发布门禁规范 | `docs/release.md` + `CHANGELOG.md` | 发布治理文档，每次发版同步更新 |
 | 全方向演进深度调研与双门禁对抗审查台账 | `docs/research/**` | 调研与审查记录 |
 
 本仓库当前划分为 **8 个正交权威能力面（capabilities）**：
@@ -124,6 +125,14 @@ cargo clippy -p xdr-lsm-policy --features aya-pod --target x86_64-unknown-linux-
 
 # 8. OpenSpec 规格校验、中性命名与无归档反链红线检查
 openspec validate --all
-! rg -i 'sky''xdr|sky''net' proto/ crates/ planes/ master/ openspec/specs/ openspec/config.yaml docs/ README.md Cargo.toml AGENTS.md
-! rg 'openspec/changes/''archive' openspec/specs/ openspec/config.yaml docs/ README.md AGENTS.md
+! rg -i 'sky''xdr|sky''net' proto/ crates/ planes/ master/ openspec/specs/ openspec/config.yaml docs/ README.md CHANGELOG.md Cargo.toml AGENTS.md
+! rg 'openspec/changes/''archive' openspec/specs/ openspec/config.yaml docs/ README.md CHANGELOG.md AGENTS.md
 ```
+
+## 4. 版本管理与发布铁律
+
+完整发布规范与流水线以 `docs/release.md` 为唯一权威，发版 MUST 遵守以下红线：
+1. **五轴正交解耦**：Monorepo 锁步发布版本（`vMAJOR.MINOR.PATCH`）与线级协议包版本（`v1`）、二进制 ABI（TLV `WireVersion` / `KernelClause 584B`）、运行期四平面策略版本轴及 TUF-lite 信任纪元严格解耦，严禁混用。
+2. **SemVer 与 Cargo `0.y.z` 对齐**：`0.y.z` 演进期内，新增独立防护面或不兼容变更递增 `MINOR`（`0.(y+1).0`），100% 向后兼容的增量特性、Schema 扩充与安全加固递增 `PATCH`（`0.y.(z+1)`）；`1.0.0+` 后按标准 `MAJOR.MINOR.PATCH` 递增；正式 Tag 严禁残留 `-SNAPSHOT`/`-dev`。
+3. **7 处多语言清单 + 嵌入式 Wasm 锁步升级**：发版 MUST 同步更新 `Cargo.toml`（及 `Cargo.lock`）、`planes/app/rasp-python/{pyproject.toml,xdr_rasp/__init__.py}`、`planes/app/rasp-node/package.json`、`planes/app/rasp-java/{pom.xml,rasp-agent/pom.xml,rasp-bootstrap-spy/pom.xml}`，并隔离重编 `.dylib` / `.node` / 入库 `xdr_appsec_ffi.wasm`。
+4. **清零门禁与不可变附注 Tag**：发版前 `openspec/changes/` 除 `archive/` 外 MUST 清零、同步更新 `CHANGELOG.md` 并完整通过 §3 全部 8 项门禁与二进制 `version` 自检；使用品牌中性提交 `chore(release): vX.Y.Z` 与附注标签 `git tag -a vX.Y.Z -m "XDR Monorepo vX.Y.Z"`；**已发布的版本 Tag 严格不可变（严禁 `git tag -f` 覆盖或迁移）**；生产分发与在线自升级 MUST 附带离线 `xdr-ctl` 签发的 `release-manifest` CNCF DSSE v1 签名清单。
